@@ -1,0 +1,2380 @@
+{
+  "status": "complete",
+  "cells": [
+    {
+      "trial": 0,
+      "concurrency": 1,
+      "mode": "layer",
+      "throughput": 22.070269749080342,
+      "duration_s": 463.9725801460445,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 194763911168,
+        "VmRSS_bytes": 184047419392,
+        "npu_allocated_bytes": 45046865408,
+        "npu_peak_allocated_bytes": 45271364096,
+        "npu_reserved_bytes": 46147829760,
+        "npu_peak_reserved_bytes": 46250590208,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial0_layer/layer_c1",
+      "software_throughput": 20.17160086748137,
+      "software_tpot_ms": 42.76557007220154,
+      "software_ttft_ms": 1785.718321800232,
+      "math_throughput": 22.608475823234972,
+      "math_tpot_ms": 42.65985617900738,
+      "math_ttft_ms": 847.0202863682061,
+      "math_tail_tpot_ms": 42.95415113864142
+    },
+    {
+      "trial": 0,
+      "concurrency": 4,
+      "mode": "layer",
+      "throughput": 41.088340692373144,
+      "duration_s": 249.21911733224988,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 194763911168,
+        "VmRSS_bytes": 184568565760,
+        "npu_allocated_bytes": 45046869504,
+        "npu_peak_allocated_bytes": 45277203968,
+        "npu_reserved_bytes": 46407876608,
+        "npu_peak_reserved_bytes": 46407876608,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial0_layer/layer_c4",
+      "software_throughput": 35.589934337238375,
+      "software_tpot_ms": 91.67837487058895,
+      "software_ttft_ms": 5393.240210600197,
+      "math_throughput": 42.76131019121743,
+      "math_tpot_ms": 89.58687762130205,
+      "math_ttft_ms": 2114.1811728011817,
+      "math_tail_tpot_ms": 89.89527323164789
+    },
+    {
+      "trial": 0,
+      "concurrency": 8,
+      "mode": "layer",
+      "throughput": 55.048180190539576,
+      "duration_s": 186.01886501163244,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 194763911168,
+        "VmRSS_bytes": 185231712256,
+        "npu_allocated_bytes": 45046874624,
+        "npu_peak_allocated_bytes": 45431508480,
+        "npu_reserved_bytes": 46911193088,
+        "npu_peak_reserved_bytes": 46911193088,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial0_layer/layer_c8",
+      "software_throughput": 45.867692913828094,
+      "software_tpot_ms": 135.3596189771505,
+      "software_ttft_ms": 10131.135754752904,
+      "math_throughput": 57.9898540716298,
+      "math_tpot_ms": 130.88682645051549,
+      "math_ttft_ms": 3748.0316194705665,
+      "math_tail_tpot_ms": 130.9891052411071
+    },
+    {
+      "trial": 0,
+      "concurrency": 1,
+      "mode": "static",
+      "throughput": 22.183852372491298,
+      "duration_s": 461.59701336175203,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260119785472,
+        "VmRSS_bytes": 130420596736,
+        "npu_allocated_bytes": 41358043136,
+        "npu_peak_allocated_bytes": 42074518016,
+        "npu_reserved_bytes": 44463816704,
+        "npu_peak_reserved_bytes": 44463816704,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial0_pool/static_c1",
+      "software_throughput": 22.291004420130367,
+      "software_tpot_ms": 39.80995850527988,
+      "software_ttft_ms": 1332.734692376107,
+      "math_throughput": 22.16323915251843,
+      "math_tpot_ms": 43.797998486812105,
+      "math_ttft_ms": 720.385578693822,
+      "math_tail_tpot_ms": 43.78152820199669,
+      "hit_rate": 0.4718964607484879,
+      "swaps": 0,
+      "graph_replays": 10240,
+      "routes": 5079040,
+      "memory": {
+        "host_ready_bytes": 65229815808,
+        "npu_allocated_bytes": 41358037504,
+        "npu_peak_allocated_bytes": 42074518016,
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260119785472,
+        "VmRSS_bytes": 130420596736
+      },
+      "control_ms_per_replay": 0.0859887080078125,
+      "export_ms_per_replay": 0.0,
+      "selection_ms_per_replay": 0.0,
+      "weight_copy_bytes": 0,
+      "prepared_source_fraction": 0.0,
+      "evicted_insertions": 0,
+      "zero_reuse_evictions": 0,
+      "control_timer_scope": "Host controller timers before measured replays; excludes logging and the untimed final counter flush; not total update latency.",
+      "software_hit_rate": 0.639522547497297,
+      "math_hit_rate": 0.43077719859018226,
+      "phase_counter_scope": "Only update windows fully contained in the client phase; first crossing and post-finish flush windows excluded."
+    },
+    {
+      "trial": 0,
+      "concurrency": 1,
+      "mode": "dynamic",
+      "throughput": 23.386084902491124,
+      "duration_s": 437.86722072958946,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260119785472,
+        "VmRSS_bytes": 130439311360,
+        "npu_allocated_bytes": 41358043136,
+        "npu_peak_allocated_bytes": 42075219456,
+        "npu_reserved_bytes": 45212499968,
+        "npu_peak_reserved_bytes": 45212499968,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial0_pool/dynamic_c1",
+      "software_throughput": 22.246356294432122,
+      "software_tpot_ms": 39.92596843517294,
+      "software_ttft_ms": 1326.22161321342,
+      "math_throughput": 23.696338916472346,
+      "math_tpot_ms": 40.900204959006544,
+      "math_ttft_ms": 706.5437119454145,
+      "math_tail_tpot_ms": 39.50573926984739,
+      "hit_rate": 0.618468253843246,
+      "swaps": 2543,
+      "graph_replays": 10240,
+      "routes": 5079040,
+      "memory": {
+        "host_ready_bytes": 65229815808,
+        "npu_allocated_bytes": 41358037504,
+        "npu_peak_allocated_bytes": 42075219456,
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260119785472,
+        "VmRSS_bytes": 130440122368
+      },
+      "control_ms_per_replay": 0.4455387119140625,
+      "export_ms_per_replay": 0.2829719169921875,
+      "selection_ms_per_replay": 0.01736922265625,
+      "weight_copy_bytes": 20248952832,
+      "prepared_source_fraction": 0.5772709398348408,
+      "evicted_insertions": 492,
+      "zero_reuse_evictions": 4,
+      "control_timer_scope": "Host controller timers before measured replays; excludes logging and the untimed final counter flush; not total update latency.",
+      "software_hit_rate": 0.6428850156087409,
+      "math_hit_rate": 0.6136877816873567,
+      "phase_counter_scope": "Only update windows fully contained in the client phase; first crossing and post-finish flush windows excluded."
+    },
+    {
+      "trial": 0,
+      "concurrency": 4,
+      "mode": "dynamic",
+      "throughput": 50.786496356644584,
+      "duration_s": 201.6283999606967,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260119785472,
+        "VmRSS_bytes": 130885828608,
+        "npu_allocated_bytes": 41358047232,
+        "npu_peak_allocated_bytes": 42130059264,
+        "npu_reserved_bytes": 45596278784,
+        "npu_peak_reserved_bytes": 45596278784,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial0_pool/dynamic_c4",
+      "software_throughput": 44.897844231994064,
+      "software_tpot_ms": 71.8574660282363,
+      "software_ttft_ms": 4482.754539698362,
+      "math_throughput": 52.54241963271213,
+      "math_tpot_ms": 72.96757044912172,
+      "math_ttft_ms": 1690.840671537444,
+      "math_tail_tpot_ms": 68.86058425851559,
+      "hit_rate": 0.6183507119455645,
+      "swaps": 2546,
+      "graph_replays": 2560,
+      "routes": 5079040,
+      "memory": {
+        "host_ready_bytes": 65229815808,
+        "npu_allocated_bytes": 41358037504,
+        "npu_peak_allocated_bytes": 42130059264,
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260119785472,
+        "VmRSS_bytes": 130885910528
+      },
+      "control_ms_per_replay": 1.77431273046875,
+      "export_ms_per_replay": 1.1333708359375,
+      "selection_ms_per_replay": 0.07401534765625,
+      "weight_copy_bytes": 20272840704,
+      "prepared_source_fraction": 0.5887666928515318,
+      "evicted_insertions": 477,
+      "zero_reuse_evictions": 3,
+      "control_timer_scope": "Host controller timers before measured replays; excludes logging and the untimed final counter flush; not total update latency.",
+      "software_hit_rate": 0.6295188805047811,
+      "math_hit_rate": 0.6153201249653972,
+      "phase_counter_scope": "Only update windows fully contained in the client phase; first crossing and post-finish flush windows excluded."
+    },
+    {
+      "trial": 0,
+      "concurrency": 4,
+      "mode": "static",
+      "throughput": 46.80502077441537,
+      "duration_s": 218.77994776144624,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260119785472,
+        "VmRSS_bytes": 130885459968,
+        "npu_allocated_bytes": 41358047232,
+        "npu_peak_allocated_bytes": 42137684992,
+        "npu_reserved_bytes": 45988446208,
+        "npu_peak_reserved_bytes": 45988446208,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial0_pool/static_c4",
+      "software_throughput": 45.9498536771074,
+      "software_tpot_ms": 69.84917860952955,
+      "software_ttft_ms": 4472.751562017947,
+      "math_throughput": 47.05081462575842,
+      "math_tpot_ms": 81.58349589883932,
+      "math_ttft_ms": 1837.5238054431975,
+      "math_tail_tpot_ms": 81.38824295919615,
+      "hit_rate": 0.4775589481476814,
+      "swaps": 0,
+      "graph_replays": 2560,
+      "routes": 5079040,
+      "memory": {
+        "host_ready_bytes": 65229815808,
+        "npu_allocated_bytes": 41358037504,
+        "npu_peak_allocated_bytes": 42137684992,
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260119785472,
+        "VmRSS_bytes": 130885459968
+      },
+      "control_ms_per_replay": 0.348209265625,
+      "export_ms_per_replay": 0.0,
+      "selection_ms_per_replay": 0.0,
+      "weight_copy_bytes": 0,
+      "prepared_source_fraction": 0.0,
+      "evicted_insertions": 0,
+      "zero_reuse_evictions": 0,
+      "control_timer_scope": "Host controller timers before measured replays; excludes logging and the untimed final counter flush; not total update latency.",
+      "software_hit_rate": 0.6401483119755416,
+      "math_hit_rate": 0.43713937839612116,
+      "phase_counter_scope": "Only update windows fully contained in the client phase; first crossing and post-finish flush windows excluded."
+    },
+    {
+      "trial": 0,
+      "concurrency": 8,
+      "mode": "static",
+      "throughput": 64.63039859065113,
+      "duration_s": 158.4393756389618,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260119785472,
+        "VmRSS_bytes": 131360976896,
+        "npu_allocated_bytes": 41358052352,
+        "npu_peak_allocated_bytes": 42228619776,
+        "npu_reserved_bytes": 45988446208,
+        "npu_peak_reserved_bytes": 45988446208,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial0_pool/static_c8",
+      "software_throughput": 61.95452842062908,
+      "software_tpot_ms": 96.07820254659242,
+      "software_ttft_ms": 8554.09841472283,
+      "math_throughput": 65.38989507679442,
+      "math_tpot_ms": 116.09737795855989,
+      "math_ttft_ms": 3311.897470150143,
+      "math_tail_tpot_ms": 115.89988974723127,
+      "hit_rate": 0.47611773090977827,
+      "swaps": 0,
+      "graph_replays": 1280,
+      "routes": 5079040,
+      "memory": {
+        "host_ready_bytes": 65229815808,
+        "npu_allocated_bytes": 41358037504,
+        "npu_peak_allocated_bytes": 42228619776,
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260119785472,
+        "VmRSS_bytes": 131360976896
+      },
+      "control_ms_per_replay": 0.7382936796874999,
+      "export_ms_per_replay": 0.0,
+      "selection_ms_per_replay": 0.0,
+      "weight_copy_bytes": 0,
+      "prepared_source_fraction": 0.0,
+      "evicted_insertions": 0,
+      "zero_reuse_evictions": 0,
+      "control_timer_scope": "Host controller timers before measured replays; excludes logging and the untimed final counter flush; not total update latency.",
+      "software_hit_rate": 0.6442051997267582,
+      "math_hit_rate": 0.4345222787554599,
+      "phase_counter_scope": "Only update windows fully contained in the client phase; first crossing and post-finish flush windows excluded."
+    },
+    {
+      "trial": 0,
+      "concurrency": 8,
+      "mode": "dynamic",
+      "throughput": 72.28141094931168,
+      "duration_s": 141.6685129068792,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260119785472,
+        "VmRSS_bytes": 131361259520,
+        "npu_allocated_bytes": 41358052352,
+        "npu_peak_allocated_bytes": 42228619776,
+        "npu_reserved_bytes": 45988446208,
+        "npu_peak_reserved_bytes": 45988446208,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial0_pool/dynamic_c8",
+      "software_throughput": 62.89016149670222,
+      "software_tpot_ms": 93.89643644658375,
+      "software_ttft_ms": 8618.436516728252,
+      "math_throughput": 75.15579299445209,
+      "math_tpot_ms": 100.53059889719896,
+      "math_ttft_ms": 3126.8864886369556,
+      "math_tail_tpot_ms": 93.95591510503522,
+      "hit_rate": 0.6292500157510081,
+      "swaps": 2552,
+      "graph_replays": 1280,
+      "routes": 5079040,
+      "memory": {
+        "host_ready_bytes": 65229815808,
+        "npu_allocated_bytes": 41358037504,
+        "npu_peak_allocated_bytes": 42228619776,
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260119785472,
+        "VmRSS_bytes": 131361390592
+      },
+      "control_ms_per_replay": 3.768747359375,
+      "export_ms_per_replay": 2.333439640625,
+      "selection_ms_per_replay": 0.182774359375,
+      "weight_copy_bytes": 20320616448,
+      "prepared_source_fraction": 0.5869905956112853,
+      "evicted_insertions": 409,
+      "zero_reuse_evictions": 3,
+      "control_timer_scope": "Host controller timers before measured replays; excludes logging and the untimed final counter flush; not total update latency.",
+      "software_hit_rate": 0.6547246176374878,
+      "math_hit_rate": 0.6226108003101855,
+      "phase_counter_scope": "Only update windows fully contained in the client phase; first crossing and post-finish flush windows excluded."
+    },
+    {
+      "trial": 1,
+      "concurrency": 4,
+      "mode": "dynamic",
+      "throughput": 51.31342796827571,
+      "duration_s": 199.5579014196992,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260109455360,
+        "VmRSS_bytes": 196757139456,
+        "npu_allocated_bytes": 41358047232,
+        "npu_peak_allocated_bytes": 42176461312,
+        "npu_reserved_bytes": 44145049600,
+        "npu_peak_reserved_bytes": 44145049600,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial1_pool/dynamic_c4",
+      "software_throughput": 43.94381369588584,
+      "software_tpot_ms": 71.4898020339509,
+      "software_ttft_ms": 5071.577691473067,
+      "math_throughput": 53.59480311716185,
+      "math_tpot_ms": 71.68096943426724,
+      "math_ttft_ms": 1582.9061474651098,
+      "math_tail_tpot_ms": 67.5531743684831,
+      "hit_rate": 0.6205091907132056,
+      "swaps": 2545,
+      "graph_replays": 2560,
+      "routes": 5079040,
+      "memory": {
+        "host_ready_bytes": 65229815808,
+        "npu_allocated_bytes": 41358037504,
+        "npu_peak_allocated_bytes": 42176461312,
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260109455360,
+        "VmRSS_bytes": 196757139456
+      },
+      "control_ms_per_replay": 1.8909460351562501,
+      "export_ms_per_replay": 1.27088223828125,
+      "selection_ms_per_replay": 0.07025015625,
+      "weight_copy_bytes": 20264878080,
+      "prepared_source_fraction": 0.5465618860510806,
+      "evicted_insertions": 385,
+      "zero_reuse_evictions": 4,
+      "control_timer_scope": "Host controller timers before measured replays; excludes logging and the untimed final counter flush; not total update latency.",
+      "software_hit_rate": 0.6187497967413574,
+      "math_hit_rate": 0.6200987661644324,
+      "phase_counter_scope": "Only update windows fully contained in the client phase; first crossing and post-finish flush windows excluded."
+    },
+    {
+      "trial": 1,
+      "concurrency": 4,
+      "mode": "static",
+      "throughput": 45.55659085085054,
+      "duration_s": 224.7753795608878,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260109455360,
+        "VmRSS_bytes": 196759400448,
+        "npu_allocated_bytes": 41358047232,
+        "npu_peak_allocated_bytes": 42194209792,
+        "npu_reserved_bytes": 44528828416,
+        "npu_peak_reserved_bytes": 44528828416,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial1_pool/static_c4",
+      "software_throughput": 43.86298773071538,
+      "software_tpot_ms": 71.70889084683914,
+      "software_ttft_ms": 5058.595472946763,
+      "math_throughput": 46.0279250044335,
+      "math_tpot_ms": 83.68920944239251,
+      "math_ttft_ms": 1728.714937577024,
+      "math_tail_tpot_ms": 83.86599054239298,
+      "hit_rate": 0.46386049332157253,
+      "swaps": 0,
+      "graph_replays": 2560,
+      "routes": 5079040,
+      "memory": {
+        "host_ready_bytes": 65229815808,
+        "npu_allocated_bytes": 41358037504,
+        "npu_peak_allocated_bytes": 42194209792,
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260109455360,
+        "VmRSS_bytes": 196759400448
+      },
+      "control_ms_per_replay": 0.34953779687500003,
+      "export_ms_per_replay": 0.0,
+      "selection_ms_per_replay": 0.0,
+      "weight_copy_bytes": 0,
+      "prepared_source_fraction": 0.0,
+      "evicted_insertions": 0,
+      "zero_reuse_evictions": 0,
+      "control_timer_scope": "Host controller timers before measured replays; excludes logging and the untimed final counter flush; not total update latency.",
+      "software_hit_rate": 0.6232608395134009,
+      "math_hit_rate": 0.4237006149648026,
+      "phase_counter_scope": "Only update windows fully contained in the client phase; first crossing and post-finish flush windows excluded."
+    },
+    {
+      "trial": 1,
+      "concurrency": 8,
+      "mode": "static",
+      "throughput": 62.18636995852106,
+      "duration_s": 164.66630882024765,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260109455360,
+        "VmRSS_bytes": 197125177344,
+        "npu_allocated_bytes": 41358051328,
+        "npu_peak_allocated_bytes": 42261763584,
+        "npu_reserved_bytes": 44528828416,
+        "npu_peak_reserved_bytes": 44528828416,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial1_pool/static_c8",
+      "software_throughput": 57.3595312025659,
+      "software_tpot_ms": 101.79074464329318,
+      "software_ttft_ms": 9745.327065233141,
+      "math_throughput": 63.5736125286985,
+      "math_tpot_ms": 120.00528812306383,
+      "math_ttft_ms": 3104.5075356960297,
+      "math_tail_tpot_ms": 119.96886209783429,
+      "hit_rate": 0.46712055821572585,
+      "swaps": 0,
+      "graph_replays": 1280,
+      "routes": 5079040,
+      "memory": {
+        "host_ready_bytes": 65229815808,
+        "npu_allocated_bytes": 41358037504,
+        "npu_peak_allocated_bytes": 42261763584,
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260109455360,
+        "VmRSS_bytes": 197125177344
+      },
+      "control_ms_per_replay": 0.844874578125,
+      "export_ms_per_replay": 0.0,
+      "selection_ms_per_replay": 0.0,
+      "weight_copy_bytes": 0,
+      "prepared_source_fraction": 0.0,
+      "evicted_insertions": 0,
+      "zero_reuse_evictions": 0,
+      "control_timer_scope": "Host controller timers before measured replays; excludes logging and the untimed final counter flush; not total update latency.",
+      "software_hit_rate": 0.6325161830720187,
+      "math_hit_rate": 0.4257479329852045,
+      "phase_counter_scope": "Only update windows fully contained in the client phase; first crossing and post-finish flush windows excluded."
+    },
+    {
+      "trial": 1,
+      "concurrency": 8,
+      "mode": "dynamic",
+      "throughput": 70.09751261732607,
+      "duration_s": 146.082216296345,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260109455360,
+        "VmRSS_bytes": 197125705728,
+        "npu_allocated_bytes": 41358051328,
+        "npu_peak_allocated_bytes": 42261763584,
+        "npu_reserved_bytes": 44528828416,
+        "npu_peak_reserved_bytes": 44528828416,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial1_pool/dynamic_c8",
+      "software_throughput": 57.38983493878621,
+      "software_tpot_ms": 101.69933002222987,
+      "software_ttft_ms": 9750.07721921429,
+      "math_throughput": 74.27495988681098,
+      "math_tpot_ms": 102.22665849734105,
+      "math_ttft_ms": 2906.7952388431877,
+      "math_tail_tpot_ms": 95.57411520889507,
+      "hit_rate": 0.6211599042338709,
+      "swaps": 2552,
+      "graph_replays": 1280,
+      "routes": 5079040,
+      "memory": {
+        "host_ready_bytes": 65229815808,
+        "npu_allocated_bytes": 41358037504,
+        "npu_peak_allocated_bytes": 42261763584,
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260109455360,
+        "VmRSS_bytes": 197125705728
+      },
+      "control_ms_per_replay": 4.0152629765625,
+      "export_ms_per_replay": 2.5771067031249997,
+      "selection_ms_per_replay": 0.1470193203125,
+      "weight_copy_bytes": 20320616448,
+      "prepared_source_fraction": 0.5454545454545454,
+      "evicted_insertions": 377,
+      "zero_reuse_evictions": 0,
+      "control_timer_scope": "Host controller timers before measured replays; excludes logging and the untimed final counter flush; not total update latency.",
+      "software_hit_rate": 0.6193549567423404,
+      "math_hit_rate": 0.6210525170520185,
+      "phase_counter_scope": "Only update windows fully contained in the client phase; first crossing and post-finish flush windows excluded."
+    },
+    {
+      "trial": 1,
+      "concurrency": 1,
+      "mode": "dynamic",
+      "throughput": 23.208173844107808,
+      "duration_s": 441.22385797277093,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260109455360,
+        "VmRSS_bytes": 197192151040,
+        "npu_allocated_bytes": 41358043136,
+        "npu_peak_allocated_bytes": 42261763584,
+        "npu_reserved_bytes": 44916801536,
+        "npu_peak_reserved_bytes": 44916801536,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial1_pool/dynamic_c1",
+      "software_throughput": 21.685248113780975,
+      "software_tpot_ms": 40.41441655261259,
+      "software_ttft_ms": 1499.433864839375,
+      "math_throughput": 23.62980435894381,
+      "math_tpot_ms": 40.916961157118536,
+      "math_ttft_ms": 758.8132391683757,
+      "math_tail_tpot_ms": 39.44931742908349,
+      "hit_rate": 0.6160538211945564,
+      "swaps": 2539,
+      "graph_replays": 10240,
+      "routes": 5079040,
+      "memory": {
+        "host_ready_bytes": 65229815808,
+        "npu_allocated_bytes": 41358037504,
+        "npu_peak_allocated_bytes": 42261763584,
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260109455360,
+        "VmRSS_bytes": 197192151040
+      },
+      "control_ms_per_replay": 0.471043521484375,
+      "export_ms_per_replay": 0.301738763671875,
+      "selection_ms_per_replay": 0.0190017978515625,
+      "weight_copy_bytes": 20217102336,
+      "prepared_source_fraction": 0.5490350531705396,
+      "evicted_insertions": 472,
+      "zero_reuse_evictions": 12,
+      "control_timer_scope": "Host controller timers before measured replays; excludes logging and the untimed final counter flush; not total update latency.",
+      "software_hit_rate": 0.6257082872658689,
+      "math_hit_rate": 0.6135161420404678,
+      "phase_counter_scope": "Only update windows fully contained in the client phase; first crossing and post-finish flush windows excluded."
+    },
+    {
+      "trial": 1,
+      "concurrency": 1,
+      "mode": "static",
+      "throughput": 22.180470262889006,
+      "duration_s": 461.6673983298242,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260109455360,
+        "VmRSS_bytes": 197234737152,
+        "npu_allocated_bytes": 41358043136,
+        "npu_peak_allocated_bytes": 42261763584,
+        "npu_reserved_bytes": 44916801536,
+        "npu_peak_reserved_bytes": 44916801536,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial1_pool/static_c1",
+      "software_throughput": 21.88922389568501,
+      "software_tpot_ms": 40.018609146057976,
+      "software_ttft_ms": 1490.3503432869911,
+      "math_throughput": 22.260523001039623,
+      "math_tpot_ms": 43.585540437906864,
+      "math_ttft_ms": 727.9908652417362,
+      "math_tail_tpot_ms": 43.260973515517556,
+      "hit_rate": 0.45978255733366935,
+      "swaps": 0,
+      "graph_replays": 10240,
+      "routes": 5079040,
+      "memory": {
+        "host_ready_bytes": 65229815808,
+        "npu_allocated_bytes": 41358037504,
+        "npu_peak_allocated_bytes": 42261763584,
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260109455360,
+        "VmRSS_bytes": 197234737152
+      },
+      "control_ms_per_replay": 0.08893740624999999,
+      "export_ms_per_replay": 0.0,
+      "selection_ms_per_replay": 0.0,
+      "weight_copy_bytes": 0,
+      "prepared_source_fraction": 0.0,
+      "evicted_insertions": 0,
+      "zero_reuse_evictions": 0,
+      "control_timer_scope": "Host controller timers before measured replays; excludes logging and the untimed final counter flush; not total update latency.",
+      "software_hit_rate": 0.6215825115643825,
+      "math_hit_rate": 0.41997601200289403,
+      "phase_counter_scope": "Only update windows fully contained in the client phase; first crossing and post-finish flush windows excluded."
+    },
+    {
+      "trial": 1,
+      "concurrency": 4,
+      "mode": "layer",
+      "throughput": 40.64418660486762,
+      "duration_s": 251.94254960864782,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 194760945664,
+        "VmRSS_bytes": 184843776000,
+        "npu_allocated_bytes": 45046869504,
+        "npu_peak_allocated_bytes": 45370236928,
+        "npu_reserved_bytes": 46391099392,
+        "npu_peak_reserved_bytes": 46391099392,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial1_layer/layer_c4",
+      "software_throughput": 34.14419772507721,
+      "software_tpot_ms": 92.68130332633268,
+      "software_ttft_ms": 6355.539985001087,
+      "math_throughput": 42.697988737207645,
+      "math_tpot_ms": 89.98752601304385,
+      "math_ttft_ms": 1980.4256304632872,
+      "math_tail_tpot_ms": 90.20286851057713
+    },
+    {
+      "trial": 1,
+      "concurrency": 8,
+      "mode": "layer",
+      "throughput": 54.85763770253025,
+      "duration_s": 186.66498283296824,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 194760945664,
+        "VmRSS_bytes": 185335721984,
+        "npu_allocated_bytes": 45046873600,
+        "npu_peak_allocated_bytes": 45478104064,
+        "npu_reserved_bytes": 46948941824,
+        "npu_peak_reserved_bytes": 46948941824,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial1_layer/layer_c8",
+      "software_throughput": 43.909388197508456,
+      "software_tpot_ms": 137.44756073928346,
+      "software_ttft_ms": 11589.816718362272,
+      "math_throughput": 58.54715032044877,
+      "math_tpot_ms": 130.11733347134492,
+      "math_ttft_ms": 3468.945261090994,
+      "math_tail_tpot_ms": 130.58698205040392
+    },
+    {
+      "trial": 1,
+      "concurrency": 1,
+      "mode": "layer",
+      "throughput": 21.478285844380466,
+      "duration_s": 476.7605792284012,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 194760945664,
+        "VmRSS_bytes": 185416216576,
+        "npu_allocated_bytes": 45046865408,
+        "npu_peak_allocated_bytes": 45478104064,
+        "npu_reserved_bytes": 46951038976,
+        "npu_peak_reserved_bytes": 46951038976,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial1_layer/layer_c1",
+      "software_throughput": 17.844793606735855,
+      "software_tpot_ms": 47.84355989346901,
+      "software_ttft_ms": 2145.692407153547,
+      "math_throughput": 22.636575748215876,
+      "math_tpot_ms": 42.68485841244721,
+      "math_ttft_ms": 806.1617575585842,
+      "math_tail_tpot_ms": 42.70826275105025
+    },
+    {
+      "trial": 2,
+      "concurrency": 8,
+      "mode": "layer",
+      "throughput": 54.5898177307047,
+      "duration_s": 187.5807691924274,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 194765430784,
+        "VmRSS_bytes": 184921055232,
+        "npu_allocated_bytes": 45046874624,
+        "npu_peak_allocated_bytes": 45413249024,
+        "npu_reserved_bytes": 46380613632,
+        "npu_peak_reserved_bytes": 46380613632,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial2_layer/layer_c8",
+      "software_throughput": 45.81993229300507,
+      "software_tpot_ms": 136.3217406139216,
+      "software_ttft_ms": 9931.993140373379,
+      "math_throughput": 57.37476935717091,
+      "math_tpot_ms": 132.7170487693757,
+      "math_ttft_ms": 3569.844679441303,
+      "math_tail_tpot_ms": 132.76946201096717
+    },
+    {
+      "trial": 2,
+      "concurrency": 1,
+      "mode": "layer",
+      "throughput": 21.89055365902361,
+      "duration_s": 467.7816815190017,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 194765430784,
+        "VmRSS_bytes": 184994689024,
+        "npu_allocated_bytes": 45046865408,
+        "npu_peak_allocated_bytes": 45413249024,
+        "npu_reserved_bytes": 46382710784,
+        "npu_peak_reserved_bytes": 46382710784,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial2_layer/layer_c1",
+      "software_throughput": 19.922996888198398,
+      "software_tpot_ms": 43.62554618102663,
+      "software_ttft_ms": 1724.7930401936173,
+      "math_throughput": 22.450908554860163,
+      "math_tpot_ms": 43.01511068917709,
+      "math_ttft_ms": 824.44978505373,
+      "math_tail_tpot_ms": 42.82474208809071
+    },
+    {
+      "trial": 2,
+      "concurrency": 4,
+      "mode": "layer",
+      "throughput": 41.05935494613306,
+      "duration_s": 249.39505292847753,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 194765430784,
+        "VmRSS_bytes": 185176150016,
+        "npu_allocated_bytes": 45046868992,
+        "npu_peak_allocated_bytes": 45413249024,
+        "npu_reserved_bytes": 46382710784,
+        "npu_peak_reserved_bytes": 46382710784,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial2_layer/layer_c4",
+      "software_throughput": 35.667384604847335,
+      "software_tpot_ms": 92.36756491602637,
+      "software_ttft_ms": 5155.066716019064,
+      "math_throughput": 42.695055867591364,
+      "math_tpot_ms": 89.91580869257086,
+      "math_ttft_ms": 2020.3536169137806,
+      "math_tail_tpot_ms": 89.86124170419201
+    },
+    {
+      "trial": 2,
+      "concurrency": 8,
+      "mode": "static",
+      "throughput": 64.39537783537399,
+      "duration_s": 159.01762431114912,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260113567744,
+        "VmRSS_bytes": 130913546240,
+        "npu_allocated_bytes": 41358052352,
+        "npu_peak_allocated_bytes": 42224633344,
+        "npu_reserved_bytes": 43918557184,
+        "npu_peak_reserved_bytes": 43918557184,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial2_pool/static_c8",
+      "software_throughput": 62.35197993714317,
+      "software_tpot_ms": 97.62842827567867,
+      "software_ttft_ms": 7948.18302616477,
+      "math_throughput": 64.98033460462966,
+      "math_tpot_ms": 117.23292165585299,
+      "math_ttft_ms": 3126.557671232149,
+      "math_tail_tpot_ms": 118.27799814539996,
+      "hit_rate": 0.46376874369959675,
+      "swaps": 0,
+      "graph_replays": 1280,
+      "routes": 5079040,
+      "memory": {
+        "host_ready_bytes": 65229815808,
+        "npu_allocated_bytes": 41358037504,
+        "npu_peak_allocated_bytes": 42224633344,
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260113567744,
+        "VmRSS_bytes": 130913546240
+      },
+      "control_ms_per_replay": 0.6599908515624999,
+      "export_ms_per_replay": 0.0,
+      "selection_ms_per_replay": 0.0,
+      "weight_copy_bytes": 0,
+      "prepared_source_fraction": 0.0,
+      "evicted_insertions": 0,
+      "zero_reuse_evictions": 0,
+      "control_timer_scope": "Host controller timers before measured replays; excludes logging and the untimed final counter flush; not total update latency.",
+      "software_hit_rate": 0.6383195221521046,
+      "math_hit_rate": 0.42052371146664136,
+      "phase_counter_scope": "Only update windows fully contained in the client phase; first crossing and post-finish flush windows excluded."
+    },
+    {
+      "trial": 2,
+      "concurrency": 8,
+      "mode": "dynamic",
+      "throughput": 71.86945898800666,
+      "duration_s": 142.48054937645793,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260113567744,
+        "VmRSS_bytes": 130920194048,
+        "npu_allocated_bytes": 41358052352,
+        "npu_peak_allocated_bytes": 42224633344,
+        "npu_reserved_bytes": 43918557184,
+        "npu_peak_reserved_bytes": 43918557184,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial2_pool/dynamic_c8",
+      "software_throughput": 62.11321768488283,
+      "software_tpot_ms": 98.41881744454012,
+      "software_ttft_ms": 7872.760767582804,
+      "math_throughput": 74.8768942108066,
+      "math_tpot_ms": 101.29666530505304,
+      "math_ttft_ms": 2938.7799229007214,
+      "math_tail_tpot_ms": 94.2275181864689,
+      "hit_rate": 0.6129380749117943,
+      "swaps": 2549,
+      "graph_replays": 1280,
+      "routes": 5079040,
+      "memory": {
+        "host_ready_bytes": 65229815808,
+        "npu_allocated_bytes": 41358037504,
+        "npu_peak_allocated_bytes": 42224633344,
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260113567744,
+        "VmRSS_bytes": 130920194048
+      },
+      "control_ms_per_replay": 3.926667359375,
+      "export_ms_per_replay": 2.4971580078125,
+      "selection_ms_per_replay": 0.14448809375,
+      "weight_copy_bytes": 20296728576,
+      "prepared_source_fraction": 0.551981169085916,
+      "evicted_insertions": 384,
+      "zero_reuse_evictions": 3,
+      "control_timer_scope": "Host controller timers before measured replays; excludes logging and the untimed final counter flush; not total update latency.",
+      "software_hit_rate": 0.6247489674125146,
+      "math_hit_rate": 0.6092607648120015,
+      "phase_counter_scope": "Only update windows fully contained in the client phase; first crossing and post-finish flush windows excluded."
+    },
+    {
+      "trial": 2,
+      "concurrency": 1,
+      "mode": "dynamic",
+      "throughput": 23.348646476592645,
+      "duration_s": 438.5693196505308,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260113567744,
+        "VmRSS_bytes": 130987040768,
+        "npu_allocated_bytes": 41358043136,
+        "npu_peak_allocated_bytes": 42224633344,
+        "npu_reserved_bytes": 44660948992,
+        "npu_peak_reserved_bytes": 44660948992,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial2_pool/dynamic_c1",
+      "software_throughput": 22.37031729269188,
+      "software_tpot_ms": 39.82402153641863,
+      "software_ttft_ms": 1288.4546723216772,
+      "math_throughput": 23.613563318477468,
+      "math_tpot_ms": 40.8563162838045,
+      "math_ttft_ms": 804.7170166391879,
+      "math_tail_tpot_ms": 39.67287156862114,
+      "hit_rate": 0.611997542842742,
+      "swaps": 2539,
+      "graph_replays": 10240,
+      "routes": 5079040,
+      "memory": {
+        "host_ready_bytes": 65229815808,
+        "npu_allocated_bytes": 41358037504,
+        "npu_peak_allocated_bytes": 42224633344,
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260113567744,
+        "VmRSS_bytes": 130987040768
+      },
+      "control_ms_per_replay": 0.482136662109375,
+      "export_ms_per_replay": 0.3113783740234375,
+      "selection_ms_per_replay": 0.017624583984375,
+      "weight_copy_bytes": 20217102336,
+      "prepared_source_fraction": 0.5380070894052776,
+      "evicted_insertions": 453,
+      "zero_reuse_evictions": 4,
+      "control_timer_scope": "Host controller timers before measured replays; excludes logging and the untimed final counter flush; not total update latency.",
+      "software_hit_rate": 0.6219085868522463,
+      "math_hit_rate": 0.6096007491821264,
+      "phase_counter_scope": "Only update windows fully contained in the client phase; first crossing and post-finish flush windows excluded."
+    },
+    {
+      "trial": 2,
+      "concurrency": 1,
+      "mode": "static",
+      "throughput": 22.133168724700216,
+      "duration_s": 462.65404323115945,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260113567744,
+        "VmRSS_bytes": 131033608192,
+        "npu_allocated_bytes": 41358043136,
+        "npu_peak_allocated_bytes": 42224633344,
+        "npu_reserved_bytes": 44660948992,
+        "npu_peak_reserved_bytes": 44660948992,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial2_pool/static_c1",
+      "software_throughput": 22.878326958172288,
+      "software_tpot_ms": 38.99176574366935,
+      "software_ttft_ms": 1246.5940080583096,
+      "math_throughput": 21.960467173609388,
+      "math_tpot_ms": 44.097611045924154,
+      "math_ttft_ms": 780.5990050546825,
+      "math_tail_tpot_ms": 43.94129625341168,
+      "hit_rate": 0.45954668598790327,
+      "swaps": 0,
+      "graph_replays": 10240,
+      "routes": 5079040,
+      "memory": {
+        "host_ready_bytes": 65229815808,
+        "npu_allocated_bytes": 41358037504,
+        "npu_peak_allocated_bytes": 42224633344,
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260113567744,
+        "VmRSS_bytes": 131033608192
+      },
+      "control_ms_per_replay": 0.0910527216796875,
+      "export_ms_per_replay": 0.0,
+      "selection_ms_per_replay": 0.0,
+      "weight_copy_bytes": 0,
+      "prepared_source_fraction": 0.0,
+      "evicted_insertions": 0,
+      "zero_reuse_evictions": 0,
+      "control_timer_scope": "Host controller timers before measured replays; excludes logging and the untimed final counter flush; not total update latency.",
+      "software_hit_rate": 0.630623709412549,
+      "math_hit_rate": 0.41809635920123034,
+      "phase_counter_scope": "Only update windows fully contained in the client phase; first crossing and post-finish flush windows excluded."
+    },
+    {
+      "trial": 2,
+      "concurrency": 4,
+      "mode": "static",
+      "throughput": 45.936159998472945,
+      "duration_s": 222.9180671684444,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260113567744,
+        "VmRSS_bytes": 131123695616,
+        "npu_allocated_bytes": 41358046720,
+        "npu_peak_allocated_bytes": 42224633344,
+        "npu_reserved_bytes": 44660948992,
+        "npu_peak_reserved_bytes": 44660948992,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial2_pool/static_c4",
+      "software_throughput": 45.84883050092088,
+      "software_tpot_ms": 71.32465491327,
+      "software_ttft_ms": 4145.418056286871,
+      "math_throughput": 45.984698618976275,
+      "math_tpot_ms": 83.73516780659631,
+      "math_ttft_ms": 1747.0407197251916,
+      "math_tail_tpot_ms": 83.60794084620483,
+      "hit_rate": 0.457269287109375,
+      "swaps": 0,
+      "graph_replays": 2560,
+      "routes": 5079040,
+      "memory": {
+        "host_ready_bytes": 65229815808,
+        "npu_allocated_bytes": 41358037504,
+        "npu_peak_allocated_bytes": 42224633344,
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260113567744,
+        "VmRSS_bytes": 131123695616
+      },
+      "control_ms_per_replay": 0.38010643359374996,
+      "export_ms_per_replay": 0.0,
+      "selection_ms_per_replay": 0.0,
+      "weight_copy_bytes": 0,
+      "prepared_source_fraction": 0.0,
+      "evicted_insertions": 0,
+      "zero_reuse_evictions": 0,
+      "control_timer_scope": "Host controller timers before measured replays; excludes logging and the untimed final counter flush; not total update latency.",
+      "software_hit_rate": 0.6324514148642055,
+      "math_hit_rate": 0.4131557482401329,
+      "phase_counter_scope": "Only update windows fully contained in the client phase; first crossing and post-finish flush windows excluded."
+    },
+    {
+      "trial": 2,
+      "concurrency": 4,
+      "mode": "dynamic",
+      "throughput": 51.04270621111124,
+      "duration_s": 200.6163222938776,
+      "allocator_memory": {
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260113567744,
+        "VmRSS_bytes": 131123974144,
+        "npu_allocated_bytes": 41358046720,
+        "npu_peak_allocated_bytes": 42224633344,
+        "npu_reserved_bytes": 45040533504,
+        "npu_peak_reserved_bytes": 45040533504,
+        "peak_scope": "Process lifetime including loading, capture and preceding cells"
+      },
+      "result_path": "results/formal_trial2_pool/dynamic_c4",
+      "software_throughput": 46.472192809004824,
+      "software_tpot_ms": 70.16095446568785,
+      "software_ttft_ms": 4142.70797977224,
+      "math_throughput": 52.364027219547715,
+      "math_tpot_ms": 73.34326640219808,
+      "math_ttft_ms": 1631.6833081655204,
+      "math_tail_tpot_ms": 69.67997226186111,
+      "hit_rate": 0.6164586221018145,
+      "swaps": 2537,
+      "graph_replays": 2560,
+      "routes": 5079040,
+      "memory": {
+        "host_ready_bytes": 65229815808,
+        "npu_allocated_bytes": 41358037504,
+        "npu_peak_allocated_bytes": 42224633344,
+        "VmLck_bytes": 0,
+        "VmHWM_bytes": 260113567744,
+        "VmRSS_bytes": 131123974144
+      },
+      "control_ms_per_replay": 1.9846329140624999,
+      "export_ms_per_replay": 1.2499744140625,
+      "selection_ms_per_replay": 0.090040546875,
+      "weight_copy_bytes": 20201177088,
+      "prepared_source_fraction": 0.5494678754434371,
+      "evicted_insertions": 444,
+      "zero_reuse_evictions": 5,
+      "control_timer_scope": "Host controller timers before measured replays; excludes logging and the untimed final counter flush; not total update latency.",
+      "software_hit_rate": 0.6334672894916578,
+      "math_hit_rate": 0.6116740153432458,
+      "phase_counter_scope": "Only update windows fully contained in the client phase; first crossing and post-finish flush windows excluded."
+    }
+  ],
+  "aggregate": [
+    {
+      "concurrency": 1,
+      "mode": "layer",
+      "throughput": {
+        "mean": 21.813036417494803,
+        "sd": 0.30350935390298,
+        "trials": [
+          22.070269749080342,
+          21.478285844380466,
+          21.89055365902361
+        ]
+      },
+      "software_throughput": {
+        "mean": 19.31313045413854,
+        "sd": 1.2776778966974327,
+        "trials": [
+          20.17160086748137,
+          17.844793606735855,
+          19.922996888198398
+        ]
+      },
+      "math_throughput": {
+        "mean": 22.565320042103668,
+        "sd": 0.10007443607603535,
+        "trials": [
+          22.608475823234972,
+          22.636575748215876,
+          22.450908554860163
+        ]
+      },
+      "software_tpot_ms": {
+        "mean": 44.74489204889906,
+        "sd": 2.7177557902001297,
+        "trials": [
+          42.76557007220154,
+          47.84355989346901,
+          43.62554618102663
+        ]
+      },
+      "math_tpot_ms": {
+        "mean": 42.78660842687723,
+        "sd": 0.19828323385087854,
+        "trials": [
+          42.65985617900738,
+          42.68485841244721,
+          43.01511068917709
+        ]
+      },
+      "math_tail_tpot_ms": {
+        "mean": 42.829051992594124,
+        "sd": 0.12300083839416742,
+        "trials": [
+          42.95415113864142,
+          42.70826275105025,
+          42.82474208809071
+        ]
+      },
+      "software_ttft_ms": {
+        "mean": 1885.4012563824654,
+        "sd": 227.46776664400545,
+        "trials": [
+          1785.718321800232,
+          2145.692407153547,
+          1724.7930401936173
+        ]
+      },
+      "math_ttft_ms": {
+        "mean": 825.8772763268402,
+        "sd": 20.46663486318111,
+        "trials": [
+          847.0202863682061,
+          806.1617575585842,
+          824.44978505373
+        ]
+      }
+    },
+    {
+      "concurrency": 1,
+      "mode": "static",
+      "throughput": {
+        "mean": 22.165830453360172,
+        "sd": 0.028336391012847788,
+        "trials": [
+          22.183852372491298,
+          22.180470262889006,
+          22.133168724700216
+        ]
+      },
+      "software_throughput": {
+        "mean": 22.35285175799589,
+        "sd": 0.49744350127046266,
+        "trials": [
+          22.291004420130367,
+          21.88922389568501,
+          22.878326958172288
+        ]
+      },
+      "math_throughput": {
+        "mean": 22.128076442389148,
+        "sd": 0.1530871876789096,
+        "trials": [
+          22.16323915251843,
+          22.260523001039623,
+          21.960467173609388
+        ]
+      },
+      "software_tpot_ms": {
+        "mean": 39.606777798335735,
+        "sd": 0.5427371767375124,
+        "trials": [
+          39.80995850527988,
+          40.018609146057976,
+          38.99176574366935
+        ]
+      },
+      "math_tpot_ms": {
+        "mean": 43.82704999021437,
+        "sd": 0.2572684770550955,
+        "trials": [
+          43.797998486812105,
+          43.585540437906864,
+          44.097611045924154
+        ]
+      },
+      "math_tail_tpot_ms": {
+        "mean": 43.66126599030864,
+        "sd": 0.35574851594070633,
+        "trials": [
+          43.78152820199669,
+          43.260973515517556,
+          43.94129625341168
+        ]
+      },
+      "software_ttft_ms": {
+        "mean": 1356.5596812404692,
+        "sd": 123.61233883322323,
+        "trials": [
+          1332.734692376107,
+          1490.3503432869911,
+          1246.5940080583096
+        ]
+      },
+      "math_ttft_ms": {
+        "mean": 742.9918163300803,
+        "sd": 32.7900225479468,
+        "trials": [
+          720.385578693822,
+          727.9908652417362,
+          780.5990050546825
+        ]
+      },
+      "hit_rate": {
+        "mean": 0.4637419013566868,
+        "sd": 0.007063040278714722,
+        "trials": [
+          0.4718964607484879,
+          0.45978255733366935,
+          0.45954668598790327
+        ]
+      },
+      "software_hit_rate": {
+        "mean": 0.6305762561580761,
+        "sd": 0.008970112105045612,
+        "trials": [
+          0.639522547497297,
+          0.6215825115643825,
+          0.630623709412549
+        ]
+      },
+      "math_hit_rate": {
+        "mean": 0.42294985659810225,
+        "sd": 0.006843517783964278,
+        "trials": [
+          0.43077719859018226,
+          0.41997601200289403,
+          0.41809635920123034
+        ]
+      },
+      "control_ms_per_replay": {
+        "mean": 0.08865961197916666,
+        "sd": 0.002543410281475466,
+        "trials": [
+          0.0859887080078125,
+          0.08893740624999999,
+          0.0910527216796875
+        ]
+      },
+      "export_ms_per_replay": {
+        "mean": 0.0,
+        "sd": 0.0,
+        "trials": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "selection_ms_per_replay": {
+        "mean": 0.0,
+        "sd": 0.0,
+        "trials": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "swaps": {
+        "mean": 0.0,
+        "sd": 0.0,
+        "trials": [
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "concurrency": 1,
+      "mode": "dynamic",
+      "throughput": {
+        "mean": 23.314301741063858,
+        "sd": 0.09379635823247402,
+        "trials": [
+          23.386084902491124,
+          23.208173844107808,
+          23.348646476592645
+        ]
+      },
+      "software_throughput": {
+        "mean": 22.100640566968327,
+        "sd": 0.3650407510075315,
+        "trials": [
+          22.246356294432122,
+          21.685248113780975,
+          22.37031729269188
+        ]
+      },
+      "math_throughput": {
+        "mean": 23.646568864631206,
+        "sd": 0.043860419446917,
+        "trials": [
+          23.696338916472346,
+          23.62980435894381,
+          23.613563318477468
+        ]
+      },
+      "software_tpot_ms": {
+        "mean": 40.054802174734725,
+        "sd": 0.3155790996307784,
+        "trials": [
+          39.92596843517294,
+          40.41441655261259,
+          39.82402153641863
+        ]
+      },
+      "math_tpot_ms": {
+        "mean": 40.891160799976525,
+        "sd": 0.03131769107451785,
+        "trials": [
+          40.900204959006544,
+          40.916961157118536,
+          40.8563162838045
+        ]
+      },
+      "math_tail_tpot_ms": {
+        "mean": 39.54264275585067,
+        "sd": 0.11625624192059733,
+        "trials": [
+          39.50573926984739,
+          39.44931742908349,
+          39.67287156862114
+        ]
+      },
+      "software_ttft_ms": {
+        "mean": 1371.370050124824,
+        "sd": 112.50262634939786,
+        "trials": [
+          1326.22161321342,
+          1499.433864839375,
+          1288.4546723216772
+        ]
+      },
+      "math_ttft_ms": {
+        "mean": 756.691322584326,
+        "sd": 49.12103761237506,
+        "trials": [
+          706.5437119454145,
+          758.8132391683757,
+          804.7170166391879
+        ]
+      },
+      "hit_rate": {
+        "mean": 0.6155065392935147,
+        "sd": 0.003269887356227532,
+        "trials": [
+          0.618468253843246,
+          0.6160538211945564,
+          0.611997542842742
+        ]
+      },
+      "software_hit_rate": {
+        "mean": 0.6301672965756188,
+        "sd": 0.011176525124670912,
+        "trials": [
+          0.6428850156087409,
+          0.6257082872658689,
+          0.6219085868522463
+        ]
+      },
+      "math_hit_rate": {
+        "mean": 0.612268224303317,
+        "sd": 0.0023116947643934513,
+        "trials": [
+          0.6136877816873567,
+          0.6135161420404678,
+          0.6096007491821264
+        ]
+      },
+      "control_ms_per_replay": {
+        "mean": 0.4662396318359375,
+        "sd": 0.018765940062795066,
+        "trials": [
+          0.4455387119140625,
+          0.471043521484375,
+          0.482136662109375
+        ]
+      },
+      "export_ms_per_replay": {
+        "mean": 0.2986963515625,
+        "sd": 0.014445549620887291,
+        "trials": [
+          0.2829719169921875,
+          0.301738763671875,
+          0.3113783740234375
+        ]
+      },
+      "selection_ms_per_replay": {
+        "mean": 0.017998534830729166,
+        "sd": 0.0008781827080421014,
+        "trials": [
+          0.01736922265625,
+          0.0190017978515625,
+          0.017624583984375
+        ]
+      },
+      "swaps": {
+        "mean": 2540.3333333333335,
+        "sd": 2.309401076758503,
+        "trials": [
+          2543,
+          2539,
+          2539
+        ]
+      }
+    },
+    {
+      "concurrency": 4,
+      "mode": "layer",
+      "throughput": {
+        "mean": 40.930627414457945,
+        "sd": 0.248488020677744,
+        "trials": [
+          41.088340692373144,
+          40.64418660486762,
+          41.05935494613306
+        ]
+      },
+      "software_throughput": {
+        "mean": 35.13383888905431,
+        "sd": 0.8579288205128847,
+        "trials": [
+          35.589934337238375,
+          34.14419772507721,
+          35.667384604847335
+        ]
+      },
+      "math_throughput": {
+        "mean": 42.71811826533881,
+        "sd": 0.03743403901363857,
+        "trials": [
+          42.76131019121743,
+          42.697988737207645,
+          42.695055867591364
+        ]
+      },
+      "software_tpot_ms": {
+        "mean": 92.24241437098267,
+        "sd": 0.5130432399210383,
+        "trials": [
+          91.67837487058895,
+          92.68130332633268,
+          92.36756491602637
+        ]
+      },
+      "math_tpot_ms": {
+        "mean": 89.83007077563893,
+        "sd": 0.21364228572825547,
+        "trials": [
+          89.58687762130205,
+          89.98752601304385,
+          89.91580869257086
+        ]
+      },
+      "math_tail_tpot_ms": {
+        "mean": 89.98646114880569,
+        "sd": 0.1881851372635628,
+        "trials": [
+          89.89527323164789,
+          90.20286851057713,
+          89.86124170419201
+        ]
+      },
+      "software_ttft_ms": {
+        "mean": 5634.615637206783,
+        "sd": 635.5946741534494,
+        "trials": [
+          5393.240210600197,
+          6355.539985001087,
+          5155.066716019064
+        ]
+      },
+      "math_ttft_ms": {
+        "mean": 2038.3201400594164,
+        "sd": 68.66391513730535,
+        "trials": [
+          2114.1811728011817,
+          1980.4256304632872,
+          2020.3536169137806
+        ]
+      }
+    },
+    {
+      "concurrency": 4,
+      "mode": "static",
+      "throughput": {
+        "mean": 46.099257207912956,
+        "sd": 0.6399959713219752,
+        "trials": [
+          46.80502077441537,
+          45.55659085085054,
+          45.936159998472945
+        ]
+      },
+      "software_throughput": {
+        "mean": 45.22055730291456,
+        "sd": 1.176774310584866,
+        "trials": [
+          45.9498536771074,
+          43.86298773071538,
+          45.84883050092088
+        ]
+      },
+      "math_throughput": {
+        "mean": 46.3544794163894,
+        "sd": 0.603431166708494,
+        "trials": [
+          47.05081462575842,
+          46.0279250044335,
+          45.984698618976275
+        ]
+      },
+      "software_tpot_ms": {
+        "mean": 70.96090812321289,
+        "sd": 0.9817668750051604,
+        "trials": [
+          69.84917860952955,
+          71.70889084683914,
+          71.32465491327
+        ]
+      },
+      "math_tpot_ms": {
+        "mean": 83.00262438260937,
+        "sd": 1.229216125380605,
+        "trials": [
+          81.58349589883932,
+          83.68920944239251,
+          83.73516780659631
+        ]
+      },
+      "math_tail_tpot_ms": {
+        "mean": 82.95405811593132,
+        "sd": 1.3621601375102292,
+        "trials": [
+          81.38824295919615,
+          83.86599054239298,
+          83.60794084620483
+        ]
+      },
+      "software_ttft_ms": {
+        "mean": 4558.921697083861,
+        "sd": 462.6469687649176,
+        "trials": [
+          4472.751562017947,
+          5058.595472946763,
+          4145.418056286871
+        ]
+      },
+      "math_ttft_ms": {
+        "mean": 1771.0931542484711,
+        "sd": 58.25574766881015,
+        "trials": [
+          1837.5238054431975,
+          1728.714937577024,
+          1747.0407197251916
+        ]
+      },
+      "hit_rate": {
+        "mean": 0.4662295761928763,
+        "sd": 0.010350217461516022,
+        "trials": [
+          0.4775589481476814,
+          0.46386049332157253,
+          0.457269287109375
+        ]
+      },
+      "software_hit_rate": {
+        "mean": 0.631953522117716,
+        "sd": 0.008454738578462647,
+        "trials": [
+          0.6401483119755416,
+          0.6232608395134009,
+          0.6324514148642055
+        ]
+      },
+      "math_hit_rate": {
+        "mean": 0.42466524720035226,
+        "sd": 0.012020878311388209,
+        "trials": [
+          0.43713937839612116,
+          0.4237006149648026,
+          0.4131557482401329
+        ]
+      },
+      "control_ms_per_replay": {
+        "mean": 0.3592844986979166,
+        "sd": 0.01804455536790245,
+        "trials": [
+          0.348209265625,
+          0.34953779687500003,
+          0.38010643359374996
+        ]
+      },
+      "export_ms_per_replay": {
+        "mean": 0.0,
+        "sd": 0.0,
+        "trials": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "selection_ms_per_replay": {
+        "mean": 0.0,
+        "sd": 0.0,
+        "trials": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "swaps": {
+        "mean": 0.0,
+        "sd": 0.0,
+        "trials": [
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "concurrency": 4,
+      "mode": "dynamic",
+      "throughput": {
+        "mean": 51.04754351201051,
+        "sd": 0.26349910900046114,
+        "trials": [
+          50.786496356644584,
+          51.31342796827571,
+          51.04270621111124
+        ]
+      },
+      "software_throughput": {
+        "mean": 45.10461691229491,
+        "sd": 1.2768090855343979,
+        "trials": [
+          44.897844231994064,
+          43.94381369588584,
+          46.472192809004824
+        ]
+      },
+      "math_throughput": {
+        "mean": 52.83374998980724,
+        "sd": 0.6650995115475884,
+        "trials": [
+          52.54241963271213,
+          53.59480311716185,
+          52.364027219547715
+        ]
+      },
+      "software_tpot_ms": {
+        "mean": 71.16940750929167,
+        "sd": 0.8924838144408271,
+        "trials": [
+          71.8574660282363,
+          71.4898020339509,
+          70.16095446568785
+        ]
+      },
+      "math_tpot_ms": {
+        "mean": 72.66393542852902,
+        "sd": 0.8717531024870337,
+        "trials": [
+          72.96757044912172,
+          71.68096943426724,
+          73.34326640219808
+        ]
+      },
+      "math_tail_tpot_ms": {
+        "mean": 68.6979102962866,
+        "sd": 1.0726902783701107,
+        "trials": [
+          68.86058425851559,
+          67.5531743684831,
+          69.67997226186111
+        ]
+      },
+      "software_ttft_ms": {
+        "mean": 4565.680070314556,
+        "sd": 469.9544850831592,
+        "trials": [
+          4482.754539698362,
+          5071.577691473067,
+          4142.70797977224
+        ]
+      },
+      "math_ttft_ms": {
+        "mean": 1635.1433757226914,
+        "sd": 54.05038780902004,
+        "trials": [
+          1690.840671537444,
+          1582.9061474651098,
+          1631.6833081655204
+        ]
+      },
+      "hit_rate": {
+        "mean": 0.6184395082535282,
+        "sd": 0.0020267437201402366,
+        "trials": [
+          0.6183507119455645,
+          0.6205091907132056,
+          0.6164586221018145
+        ]
+      },
+      "software_hit_rate": {
+        "mean": 0.6272453222459321,
+        "sd": 0.007617607799110625,
+        "trials": [
+          0.6295188805047811,
+          0.6187497967413574,
+          0.6334672894916578
+        ]
+      },
+      "math_hit_rate": {
+        "mean": 0.6156976354910252,
+        "sd": 0.004225043461017974,
+        "trials": [
+          0.6153201249653972,
+          0.6200987661644324,
+          0.6116740153432458
+        ]
+      },
+      "control_ms_per_replay": {
+        "mean": 1.8832972265625,
+        "sd": 0.10536851100497258,
+        "trials": [
+          1.77431273046875,
+          1.8909460351562501,
+          1.9846329140624999
+        ]
+      },
+      "export_ms_per_replay": {
+        "mean": 1.2180758294270833,
+        "sd": 0.07409781521707161,
+        "trials": [
+          1.1333708359375,
+          1.27088223828125,
+          1.2499744140625
+        ]
+      },
+      "selection_ms_per_replay": {
+        "mean": 0.07810201692708334,
+        "sd": 0.010509069395974227,
+        "trials": [
+          0.07401534765625,
+          0.07025015625,
+          0.090040546875
+        ]
+      },
+      "swaps": {
+        "mean": 2542.6666666666665,
+        "sd": 4.932882862316248,
+        "trials": [
+          2546,
+          2545,
+          2537
+        ]
+      }
+    },
+    {
+      "concurrency": 8,
+      "mode": "layer",
+      "throughput": {
+        "mean": 54.83187854125817,
+        "sd": 0.23026438486780687,
+        "trials": [
+          55.048180190539576,
+          54.85763770253025,
+          54.5898177307047
+        ]
+      },
+      "software_throughput": {
+        "mean": 45.19900446811388,
+        "sd": 1.117095727000608,
+        "trials": [
+          45.867692913828094,
+          43.909388197508456,
+          45.81993229300507
+        ]
+      },
+      "math_throughput": {
+        "mean": 57.97059124974982,
+        "sd": 0.5864278071460844,
+        "trials": [
+          57.9898540716298,
+          58.54715032044877,
+          57.37476935717091
+        ]
+      },
+      "software_tpot_ms": {
+        "mean": 136.37630677678519,
+        "sd": 1.045039855752868,
+        "trials": [
+          135.3596189771505,
+          137.44756073928346,
+          136.3217406139216
+        ]
+      },
+      "math_tpot_ms": {
+        "mean": 131.2404028970787,
+        "sd": 1.335437057811798,
+        "trials": [
+          130.88682645051549,
+          130.11733347134492,
+          132.7170487693757
+        ]
+      },
+      "math_tail_tpot_ms": {
+        "mean": 131.44851643415942,
+        "sd": 1.1615070717784508,
+        "trials": [
+          130.9891052411071,
+          130.58698205040392,
+          132.76946201096717
+        ]
+      },
+      "software_ttft_ms": {
+        "mean": 10550.981871162852,
+        "sd": 905.1507195115961,
+        "trials": [
+          10131.135754752904,
+          11589.816718362272,
+          9931.993140373379
+        ]
+      },
+      "math_ttft_ms": {
+        "mean": 3595.607186667621,
+        "sd": 141.315529728096,
+        "trials": [
+          3748.0316194705665,
+          3468.945261090994,
+          3569.844679441303
+        ]
+      }
+    },
+    {
+      "concurrency": 8,
+      "mode": "static",
+      "throughput": {
+        "mean": 63.73738212818207,
+        "sd": 1.3483463025796247,
+        "trials": [
+          64.63039859065113,
+          62.18636995852106,
+          64.39537783537399
+        ]
+      },
+      "software_throughput": {
+        "mean": 60.55534652011272,
+        "sd": 2.7747826193947147,
+        "trials": [
+          61.95452842062908,
+          57.3595312025659,
+          62.35197993714317
+        ]
+      },
+      "math_throughput": {
+        "mean": 64.64794740337419,
+        "sd": 0.9526707260634625,
+        "trials": [
+          65.38989507679442,
+          63.5736125286985,
+          64.98033460462966
+        ]
+      },
+      "software_tpot_ms": {
+        "mean": 98.4991251551881,
+        "sd": 2.9541274673979716,
+        "trials": [
+          96.07820254659242,
+          101.79074464329318,
+          97.62842827567867
+        ]
+      },
+      "math_tpot_ms": {
+        "mean": 117.77852924582557,
+        "sd": 2.010275154085898,
+        "trials": [
+          116.09737795855989,
+          120.00528812306383,
+          117.23292165585299
+        ]
+      },
+      "math_tail_tpot_ms": {
+        "mean": 118.04891666348851,
+        "sd": 2.044136184677779,
+        "trials": [
+          115.89988974723127,
+          119.96886209783429,
+          118.27799814539996
+        ]
+      },
+      "software_ttft_ms": {
+        "mean": 8749.20283537358,
+        "sd": 914.3199524826325,
+        "trials": [
+          8554.09841472283,
+          9745.327065233141,
+          7948.18302616477
+        ]
+      },
+      "math_ttft_ms": {
+        "mean": 3180.987559026107,
+        "sd": 113.90612688599111,
+        "trials": [
+          3311.897470150143,
+          3104.5075356960297,
+          3126.557671232149
+        ]
+      },
+      "hit_rate": {
+        "mean": 0.4690023442750337,
+        "sd": 0.006385938486946182,
+        "trials": [
+          0.47611773090977827,
+          0.46712055821572585,
+          0.46376874369959675
+        ]
+      },
+      "software_hit_rate": {
+        "mean": 0.6383469683169606,
+        "sd": 0.005844556660489134,
+        "trials": [
+          0.6442051997267582,
+          0.6325161830720187,
+          0.6383195221521046
+        ]
+      },
+      "math_hit_rate": {
+        "mean": 0.4269313077357686,
+        "sd": 0.007073913583377985,
+        "trials": [
+          0.4345222787554599,
+          0.4257479329852045,
+          0.42052371146664136
+        ]
+      },
+      "control_ms_per_replay": {
+        "mean": 0.747719703125,
+        "sd": 0.09280159225623529,
+        "trials": [
+          0.7382936796874999,
+          0.844874578125,
+          0.6599908515624999
+        ]
+      },
+      "export_ms_per_replay": {
+        "mean": 0.0,
+        "sd": 0.0,
+        "trials": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "selection_ms_per_replay": {
+        "mean": 0.0,
+        "sd": 0.0,
+        "trials": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "swaps": {
+        "mean": 0.0,
+        "sd": 0.0,
+        "trials": [
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "concurrency": 8,
+      "mode": "dynamic",
+      "throughput": {
+        "mean": 71.41612751821481,
+        "sd": 1.1603814231708924,
+        "trials": [
+          72.28141094931168,
+          70.09751261732607,
+          71.86945898800666
+        ]
+      },
+      "software_throughput": {
+        "mean": 60.797738040123754,
+        "sd": 2.976787376142382,
+        "trials": [
+          62.89016149670222,
+          57.38983493878621,
+          62.11321768488283
+        ]
+      },
+      "math_throughput": {
+        "mean": 74.76921569735656,
+        "sd": 0.45018078321190264,
+        "trials": [
+          75.15579299445209,
+          74.27495988681098,
+          74.8768942108066
+        ]
+      },
+      "software_tpot_ms": {
+        "mean": 98.00486130445125,
+        "sd": 3.9178829490750293,
+        "trials": [
+          93.89643644658375,
+          101.69933002222987,
+          98.41881744454012
+        ]
+      },
+      "math_tpot_ms": {
+        "mean": 101.35130756653102,
+        "sd": 0.8493490886338251,
+        "trials": [
+          100.53059889719896,
+          102.22665849734105,
+          101.29666530505304
+        ]
+      },
+      "math_tail_tpot_ms": {
+        "mean": 94.58584950013307,
+        "sd": 0.8665701886155669,
+        "trials": [
+          93.95591510503522,
+          95.57411520889507,
+          94.2275181864689
+        ]
+      },
+      "software_ttft_ms": {
+        "mean": 8747.091501175115,
+        "sd": 945.2477683966389,
+        "trials": [
+          8618.436516728252,
+          9750.07721921429,
+          7872.760767582804
+        ]
+      },
+      "math_ttft_ms": {
+        "mean": 2990.820550126955,
+        "sd": 118.91681849309849,
+        "trials": [
+          3126.8864886369556,
+          2906.7952388431877,
+          2938.7799229007214
+        ]
+      },
+      "hit_rate": {
+        "mean": 0.6211159982988911,
+        "sd": 0.008156059053479681,
+        "trials": [
+          0.6292500157510081,
+          0.6211599042338709,
+          0.6129380749117943
+        ]
+      },
+      "software_hit_rate": {
+        "mean": 0.6329428472641142,
+        "sd": 0.019055392366106434,
+        "trials": [
+          0.6547246176374878,
+          0.6193549567423404,
+          0.6247489674125146
+        ]
+      },
+      "math_hit_rate": {
+        "mean": 0.6176413607247352,
+        "sd": 0.007299510433417194,
+        "trials": [
+          0.6226108003101855,
+          0.6210525170520185,
+          0.6092607648120015
+        ]
+      },
+      "control_ms_per_replay": {
+        "mean": 3.9035592317708336,
+        "sd": 0.12487184050201784,
+        "trials": [
+          3.768747359375,
+          4.0152629765625,
+          3.926667359375
+        ]
+      },
+      "export_ms_per_replay": {
+        "mean": 2.469234783854166,
+        "sd": 0.12421026191106406,
+        "trials": [
+          2.333439640625,
+          2.5771067031249997,
+          2.4971580078125
+        ]
+      },
+      "selection_ms_per_replay": {
+        "mean": 0.15809392447916668,
+        "sd": 0.021411321233480135,
+        "trials": [
+          0.182774359375,
+          0.1470193203125,
+          0.14448809375
+        ]
+      },
+      "swaps": {
+        "mean": 2551.0,
+        "sd": 1.7320508075688772,
+        "trials": [
+          2552,
+          2552,
+          2549
+        ]
+      }
+    }
+  ],
+  "paired_contrasts": [
+    {
+      "concurrency": 1,
+      "baseline": "layer",
+      "comparison": "dynamic",
+      "metric": "throughput",
+      "geometric_mean_gain_pct": 6.888766453996227,
+      "ci95_gain_pct": [
+        4.279309132924642,
+        9.563522131636462
+      ],
+      "paired_gains_pct": [
+        5.9619350754224865,
+        8.054125046389338,
+        6.660831152472868
+      ]
+    },
+    {
+      "concurrency": 1,
+      "baseline": "layer",
+      "comparison": "dynamic",
+      "metric": "math_throughput",
+      "geometric_mean_gain_pct": 4.7922076452550995,
+      "ci95_gain_pct": [
+        3.8134201849692495,
+        5.7802234393219365
+      ],
+      "paired_gains_pct": [
+        4.811748928777249,
+        4.38771580019659,
+        5.1786535087267715
+      ]
+    },
+    {
+      "concurrency": 1,
+      "baseline": "static",
+      "comparison": "dynamic",
+      "metric": "throughput",
+      "geometric_mean_gain_pct": 5.180758062673332,
+      "ci95_gain_pct": [
+        4.003327685057958,
+        6.37151822814251
+      ],
+      "paired_gains_pct": [
+        5.419403761858033,
+        4.633371470659453,
+        5.491657191118682
+      ]
+    },
+    {
+      "concurrency": 1,
+      "baseline": "static",
+      "comparison": "dynamic",
+      "metric": "math_throughput",
+      "geometric_mean_gain_pct": 6.863873419426657,
+      "ci95_gain_pct": [
+        5.163642934048031,
+        8.59159233733537
+      ],
+      "paired_gains_pct": [
+        6.9173091234712825,
+        6.151164363210326,
+        7.5276000815440725
+      ]
+    },
+    {
+      "concurrency": 4,
+      "baseline": "layer",
+      "comparison": "dynamic",
+      "metric": "throughput",
+      "geometric_mean_gain_pct": 24.717655196860058,
+      "ci95_gain_pct": [
+        21.367837681657512,
+        28.159929474904427
+      ],
+      "paired_gains_pct": [
+        23.603181585942256,
+        26.25035030749101,
+        24.31443766731265
+      ]
+    },
+    {
+      "concurrency": 4,
+      "baseline": "layer",
+      "comparison": "dynamic",
+      "metric": "math_throughput",
+      "geometric_mean_gain_pct": 23.67348344898958,
+      "ci95_gain_pct": [
+        19.781294202977804,
+        27.692146008113987
+      ],
+      "paired_gains_pct": [
+        22.87373655707958,
+        25.520673695008412,
+        22.646583206126692
+      ]
+    },
+    {
+      "concurrency": 4,
+      "baseline": "static",
+      "comparison": "dynamic",
+      "metric": "throughput",
+      "geometric_mean_gain_pct": 10.740090834877348,
+      "ci95_gain_pct": [
+        5.658764938150243,
+        16.065787114732288
+      ],
+      "paired_gains_pct": [
+        8.506513866148246,
+        12.63667234511181,
+        11.116615347926452
+      ]
+    },
+    {
+      "concurrency": 4,
+      "baseline": "static",
+      "comparison": "dynamic",
+      "metric": "math_throughput",
+      "geometric_mean_gain_pct": 13.978070329622492,
+      "ci95_gain_pct": [
+        8.205870269656266,
+        20.05818615653595
+      ],
+      "paired_gains_pct": [
+        11.67164702807777,
+        16.4397550226292,
+        13.872720257296445
+      ]
+    },
+    {
+      "concurrency": 8,
+      "baseline": "layer",
+      "comparison": "dynamic",
+      "metric": "throughput",
+      "geometric_mean_gain_pct": 30.234874937886303,
+      "ci95_gain_pct": [
+        24.99604615701381,
+        35.693273279869736
+      ],
+      "paired_gains_pct": [
+        31.305722912405653,
+        27.780771380341275,
+        31.65359764076079
+      ]
+    },
+    {
+      "concurrency": 8,
+      "baseline": "layer",
+      "comparison": "dynamic",
+      "metric": "math_throughput",
+      "geometric_mean_gain_pct": 28.980679297434346,
+      "ci95_gain_pct": [
+        24.34076572040801,
+        33.79373639563445
+      ],
+      "paired_gains_pct": [
+        29.601624624919225,
+        26.863492894664343,
+        30.50491540049773
+      ]
+    },
+    {
+      "concurrency": 8,
+      "baseline": "static",
+      "comparison": "dynamic",
+      "metric": "throughput",
+      "geometric_mean_gain_pct": 12.054410736358605,
+      "ci95_gain_pct": [
+        10.603873397223571,
+        13.523971446986863
+      ],
+      "paired_gains_pct": [
+        11.838101768673415,
+        12.721666603279512,
+        11.60654910937873
+      ]
+    },
+    {
+      "concurrency": 8,
+      "baseline": "static",
+      "comparison": "dynamic",
+      "metric": "math_throughput",
+      "geometric_mean_gain_pct": 15.662989116682215,
+      "ci95_gain_pct": [
+        13.159087474007446,
+        18.222295266198998
+      ],
+      "paired_gains_pct": [
+        14.934873203556176,
+        16.833001826475822,
+        15.230084096045626
+      ]
+    }
+  ],
+  "captures": [
+    {
+      "suite": "formal_trial0_layer",
+      "captures": 1
+    },
+    {
+      "suite": "formal_trial0_pool",
+      "captures": 1
+    },
+    {
+      "suite": "formal_trial1_pool",
+      "captures": 1
+    },
+    {
+      "suite": "formal_trial1_layer",
+      "captures": 1
+    },
+    {
+      "suite": "formal_trial2_layer",
+      "captures": 1
+    },
+    {
+      "suite": "formal_trial2_pool",
+      "captures": 1
+    }
+  ],
+  "identical_initial_mapping_sha256": "bbf0da7f37637dc91f47af337d56f1fd337dac317a135eb09530808a2cd32f85",
+  "statistics": "Three independent paired trials; mean and sample SD; Student-t 95% interval (df=2) on paired log throughput ratios; requests are not independent replicates."
+}

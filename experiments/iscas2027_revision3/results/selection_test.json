@@ -1,0 +1,11 @@
+{
+  "passed": true,
+  "comparisons": 1600,
+  "covers": [
+    "tied scores",
+    "empty/full residency",
+    "cooldown",
+    "set and maintained-mask paths",
+    "limits 1 and 8"
+  ]
+}

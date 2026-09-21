@@ -1,0 +1,545 @@
+{
+  "static": {
+    "correct": 31,
+    "truncated": 1,
+    "correct_and_not_truncated": 30,
+    "explicit_answer_delimiters": 31,
+    "output_tokens": 20913,
+    "swaps": 0,
+    "graph_replays": 2806,
+    "predictions": [
+      "5.6E+3",
+      "235",
+      "12",
+      "9E+1",
+      "48",
+      "8.6E+2",
+      "98",
+      "32",
+      "1E+2",
+      "2.4E+2",
+      "5",
+      "7",
+      "2.2E+2",
+      "16",
+      "9",
+      "11",
+      "2.4E+2",
+      "21",
+      "17",
+      "43",
+      "78",
+      "4",
+      "8.4E+3",
+      "1E+1",
+      "17",
+      "7.5E+2",
+      "5",
+      "7.3E+3",
+      "7",
+      "2.5E+2",
+      "3",
+      "1.2E+2"
+    ],
+    "missing_answers": 0,
+    "complete_answers": [
+      {
+        "source_id": "gsm8k/test/249",
+        "prediction": "5.6E+3",
+        "gold": "5.6E+3",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1261",
+        "prediction": "235",
+        "gold": "235",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/924",
+        "prediction": "12",
+        "gold": "12",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1226",
+        "prediction": "9E+1",
+        "gold": "9E+1",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1277",
+        "prediction": "48",
+        "gold": "48",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/206",
+        "prediction": "8.6E+2",
+        "gold": "8.6E+2",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/739",
+        "prediction": "98",
+        "gold": "98",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1135",
+        "prediction": "32",
+        "gold": "32",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/688",
+        "prediction": "1E+2",
+        "gold": "1E+2",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/484",
+        "prediction": "2.4E+2",
+        "gold": "2.4E+2",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/191",
+        "prediction": "5",
+        "gold": "5",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/867",
+        "prediction": "7",
+        "gold": "7",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/485",
+        "prediction": "2.2E+2",
+        "gold": "2.2E+2",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/818",
+        "prediction": "16",
+        "gold": "16",
+        "correct": true,
+        "truncated": true
+      },
+      {
+        "source_id": "gsm8k/test/1148",
+        "prediction": "9",
+        "gold": "9",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/260",
+        "prediction": "11",
+        "gold": "11",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/454",
+        "prediction": "2.4E+2",
+        "gold": "1.5E+2",
+        "correct": false,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/569",
+        "prediction": "21",
+        "gold": "21",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1178",
+        "prediction": "17",
+        "gold": "17",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1271",
+        "prediction": "43",
+        "gold": "43",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1237",
+        "prediction": "78",
+        "gold": "78",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/92",
+        "prediction": "4",
+        "gold": "4",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/331",
+        "prediction": "8.4E+3",
+        "gold": "8.4E+3",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/499",
+        "prediction": "1E+1",
+        "gold": "1E+1",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/60",
+        "prediction": "17",
+        "gold": "17",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1127",
+        "prediction": "7.5E+2",
+        "gold": "7.5E+2",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/51",
+        "prediction": "5",
+        "gold": "5",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1158",
+        "prediction": "7.3E+3",
+        "gold": "7.3E+3",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/542",
+        "prediction": "7",
+        "gold": "7",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/213",
+        "prediction": "2.5E+2",
+        "gold": "2.5E+2",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/771",
+        "prediction": "3",
+        "gold": "3",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1167",
+        "prediction": "1.2E+2",
+        "gold": "1.2E+2",
+        "correct": true,
+        "truncated": false
+      }
+    ]
+  },
+  "dynamic": {
+    "correct": 31,
+    "truncated": 0,
+    "correct_and_not_truncated": 31,
+    "explicit_answer_delimiters": 32,
+    "output_tokens": 19359,
+    "swaps": 4693,
+    "graph_replays": 2682,
+    "predictions": [
+      "5.6E+3",
+      "235",
+      "12",
+      "9E+1",
+      "48",
+      "8.6E+2",
+      "98",
+      "32",
+      "1E+2",
+      "2.4E+2",
+      "5",
+      "7",
+      "2.2E+2",
+      "16",
+      "9",
+      "11",
+      "2.4E+2",
+      "21",
+      "17",
+      "43",
+      "78",
+      "4",
+      "8.4E+3",
+      "1E+1",
+      "17",
+      "7.5E+2",
+      "5",
+      "7.3E+3",
+      "7",
+      "2.5E+2",
+      "3",
+      "1.2E+2"
+    ],
+    "missing_answers": 0,
+    "complete_answers": [
+      {
+        "source_id": "gsm8k/test/249",
+        "prediction": "5.6E+3",
+        "gold": "5.6E+3",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1261",
+        "prediction": "235",
+        "gold": "235",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/924",
+        "prediction": "12",
+        "gold": "12",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1226",
+        "prediction": "9E+1",
+        "gold": "9E+1",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1277",
+        "prediction": "48",
+        "gold": "48",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/206",
+        "prediction": "8.6E+2",
+        "gold": "8.6E+2",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/739",
+        "prediction": "98",
+        "gold": "98",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1135",
+        "prediction": "32",
+        "gold": "32",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/688",
+        "prediction": "1E+2",
+        "gold": "1E+2",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/484",
+        "prediction": "2.4E+2",
+        "gold": "2.4E+2",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/191",
+        "prediction": "5",
+        "gold": "5",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/867",
+        "prediction": "7",
+        "gold": "7",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/485",
+        "prediction": "2.2E+2",
+        "gold": "2.2E+2",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/818",
+        "prediction": "16",
+        "gold": "16",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1148",
+        "prediction": "9",
+        "gold": "9",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/260",
+        "prediction": "11",
+        "gold": "11",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/454",
+        "prediction": "2.4E+2",
+        "gold": "1.5E+2",
+        "correct": false,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/569",
+        "prediction": "21",
+        "gold": "21",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1178",
+        "prediction": "17",
+        "gold": "17",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1271",
+        "prediction": "43",
+        "gold": "43",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1237",
+        "prediction": "78",
+        "gold": "78",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/92",
+        "prediction": "4",
+        "gold": "4",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/331",
+        "prediction": "8.4E+3",
+        "gold": "8.4E+3",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/499",
+        "prediction": "1E+1",
+        "gold": "1E+1",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/60",
+        "prediction": "17",
+        "gold": "17",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1127",
+        "prediction": "7.5E+2",
+        "gold": "7.5E+2",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/51",
+        "prediction": "5",
+        "gold": "5",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1158",
+        "prediction": "7.3E+3",
+        "gold": "7.3E+3",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/542",
+        "prediction": "7",
+        "gold": "7",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/213",
+        "prediction": "2.5E+2",
+        "gold": "2.5E+2",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/771",
+        "prediction": "3",
+        "gold": "3",
+        "correct": true,
+        "truncated": false
+      },
+      {
+        "source_id": "gsm8k/test/1167",
+        "prediction": "1.2E+2",
+        "gold": "1.2E+2",
+        "correct": true,
+        "truncated": false
+      }
+    ]
+  },
+  "prediction_agreement": 32,
+  "questions": 32,
+  "protocol": "Greedy natural-EOS generation, maximum 2048 new tokens; fixed numeric extraction; independent GSM8K test questions excluding all serving test IDs. Limited quality check, not evidence of accuracy improvement."
+}

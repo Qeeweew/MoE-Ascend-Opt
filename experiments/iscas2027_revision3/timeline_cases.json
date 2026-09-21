@@ -1,0 +1,41 @@
+[
+  {
+    "name": "dynamic_c1",
+    "policy": "dynamic",
+    "concurrency": 1,
+    "split": "development",
+    "requests_a": 8,
+    "requests_b": 8,
+    "output_a": 128,
+    "output_b": 256,
+    "interval": 16,
+    "tau": 2048,
+    "maintenance_tokens": 32
+  },
+  {
+    "name": "dynamic_c4",
+    "policy": "dynamic",
+    "concurrency": 4,
+    "split": "development",
+    "requests_a": 8,
+    "requests_b": 8,
+    "output_a": 128,
+    "output_b": 256,
+    "interval": 16,
+    "tau": 2048,
+    "maintenance_tokens": 32
+  },
+  {
+    "name": "dynamic_c8",
+    "policy": "dynamic",
+    "concurrency": 8,
+    "split": "development",
+    "requests_a": 8,
+    "requests_b": 8,
+    "output_a": 128,
+    "output_b": 256,
+    "interval": 16,
+    "tau": 2048,
+    "maintenance_tokens": 32
+  }
+]

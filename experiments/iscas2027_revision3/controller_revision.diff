@@ -1,0 +1,232 @@
+--- revision2/overlay/moe_ascend_npu/revision_policy.py
++++ revision3/overlay/moe_ascend_npu/revision_policy.py
+@@ -5,6 +5,7 @@
+ The legacy controller is untouched when AKMOE_POLICY is absent.
+ """
+ import hashlib
++from collections import deque
+ import json
+ import math
+ import os
+@@ -28,23 +29,34 @@
+     return owners
+ 
+ 
++def _extreme_ids(ids, flat, limit, largest):
++    """Select an exact deterministic prefix without sorting the whole pool."""
++    if len(ids) <= limit:
++        selected = ids
++    else:
++        values = flat[ids]
++        boundary = np.partition(values, len(values)-limit if largest else limit-1)[len(values)-limit if largest else limit-1]
++        selected = ids[values >= boundary] if largest else ids[values <= boundary]
++    key = -flat[selected] if largest else flat[selected]
++    return selected[np.lexsort((selected,key))][:limit]
++
++
+ def select_exchanges(scores, owners, cooldown, limit=8, hysteresis=1.10):
+-    """Pure frequency policy; deterministic ties, disjoint victims and inserts."""
++    """Same frequency ranking/tie rule as revision2, with bounded selection."""
+     flat = np.asarray(scores).reshape(-1)
+-    resident = np.zeros(flat.size, dtype=bool)
+-    resident[list(owners)] = True
+-    eligible = np.ones(flat.size, dtype=bool)
++    if isinstance(owners,np.ndarray) and owners.dtype == np.bool_:
++        resident = owners
++    else:
++        resident = np.zeros(flat.size,dtype=bool)
++        resident[list(owners)] = True
++    eligible = np.ones(flat.size,dtype=bool)
+     eligible[list(cooldown)] = False
+-    ids = np.arange(flat.size)
+-    candidates = ids[~resident & eligible]
+-    victims = ids[resident & eligible]
+-    candidates = candidates[np.lexsort((candidates, -flat[candidates]))]
+-    victims = victims[np.lexsort((victims, flat[victims]))]
+-    result = []
+-    for new, old in zip(candidates[:limit], victims[:limit]):
+-        if flat[new] <= 0 or flat[new] <= hysteresis * flat[old]:
+-            break
+-        result.append((int(new), int(old)))
++    candidates = _extreme_ids(np.flatnonzero(~resident & eligible),flat,limit,True)
++    victims = _extreme_ids(np.flatnonzero(resident & eligible),flat,limit,False)
++    result=[]
++    for new,old in zip(candidates,victims):
++        if flat[new] <= 0 or flat[new] <= hysteresis*flat[old]:break
++        result.append((int(new),int(old)))
+     return result
+ 
+ 
+@@ -56,12 +68,19 @@
+             raise ValueError(self.mode)
+         self.interval = int(os.environ.get('AKMOE_UPDATE_INTERVAL', '64'))
+         self.tau = float(os.environ.get('AKMOE_EMA_TOKENS', '2048'))
++        self.maintenance_tokens = int(os.environ.get('AKMOE_UPDATE_TOKENS','0'))
++        self.pending_tokens = self.prior_valid_tokens = 0
+         self.limit = min(8, manager.config.swap_per_update)
+         self.layers = sorted(manager.sources)
+         self.experts = manager.sources[self.layers[0]].num_experts
+         self.positions = {layer: i for i, layer in enumerate(self.layers)}
+         self.initial_owner_slot = dict(manager.owner_slot)
+         self.initial_slot_owner = list(manager.slot_owner)
++        self.resident_mask = np.zeros(len(self.layers)*self.experts,dtype=bool)
++        for layer,expert in manager.owner_slot:self.resident_mask[self.positions[layer]*self.experts+expert]=True
++        self.free_slots = deque(i for i,owner in enumerate(manager.slot_owner) if owner is None)
++        self.inserted = {}
++        self.evicted_reuse = []
+         self.counts = np.zeros((len(self.layers), self.experts), dtype=np.int64)
+         self.scores = np.zeros_like(self.counts, dtype=np.float64)
+         seed = os.environ.get('AKMOE_SEED_PROFILE')
+@@ -83,6 +102,7 @@
+         self.trace = Path(os.environ['AKMOE_METRICS_PATH'])
+         self.trace.parent.mkdir(parents=True, exist_ok=True)
+         self.table_host = manager.slot_table.cpu().pin_memory()
++        self.table_numpy = self.table_host.numpy()
+         self.done = torch.npu.Event()
+         self.inflight = False
+         self.pending_timing = None
+@@ -95,7 +115,7 @@
+             self.prepare_host_layouts(min(host_count,self.scores.size))
+         manager.reset_capture_stats()
+         self.emit({'event': 'controller', 'mode': self.mode, 'interval': self.interval,
+-                   'ema_token_time_constant': self.tau, 'swap_cap': self.limit,
++                   'ema_token_time_constant': self.tau, 'maintenance_tokens':self.maintenance_tokens, 'swap_cap': self.limit,
+                    'hysteresis': 1.1, 'cooldown_windows': 2,
+                    'addresses': self.addresses,
+                    'initial_owners_sha256': hashlib.sha256(json.dumps(sorted(manager.owner_slot)).encode()).hexdigest(),
+@@ -190,12 +210,13 @@
+                     raise ValueError(self.mode)
+                 self.interval = int(command['interval'])
+                 self.tau = float(command['tau'])
++                self.maintenance_tokens = int(command.get('maintenance_tokens',0))
+                 self.trace = Path(command['metrics_path'])
+                 self.start_flag = command['start_flag']
+                 self.finish_flag = command['finish_flag']
+                 self.control_version = version
+                 self.emit({'event':'reset', 'case':command['case'], 'mode':self.mode,
+-                           'interval':self.interval, 'tau':self.tau,
++                           'interval':self.interval, 'tau':self.tau, 'maintenance_tokens':self.maintenance_tokens,
+                            'initial_owners_sha256': hashlib.sha256(json.dumps(sorted(self.m.owner_slot)).encode()).hexdigest(),
+                            'initial_mapping_sha256': hashlib.sha256(self.table_host.numpy().tobytes()).hexdigest(),
+                            'addresses':self.addresses, 'reset_counters':True})
+@@ -218,6 +239,7 @@
+             torch.npu.current_stream().synchronize()
+             self.m.reset_capture_stats()
+             self.measurement_started = True
++            self.pending_tokens = self.prior_valid_tokens = 0
+         finish_flag = self.finish_flag
+         finishing = bool(finish_flag and Path(finish_flag).exists())
+         if finishing and self.flushed:
+@@ -229,8 +251,16 @@
+             if getattr(self.m,'_revision_from_graph',False):self.graph_replays+=1
+             else:self.eager_steps+=1
+         self.step += 1
+-        if self.step % self.interval and not finishing:
++        if self.maintenance_tokens:
++            # Account for the preceding measured replay, excluding the replay
++            # about to launch and the final untimed flushing request.
++            self.pending_tokens += self.prior_valid_tokens
++            self.prior_valid_tokens = 0 if finishing else int(valid_tokens)
++            if self.pending_tokens < self.maintenance_tokens and not finishing:return
++        elif self.step % self.interval and not finishing:
+             return
++        scheduled_tokens = self.pending_tokens
++        self.pending_tokens = 0
+         started = time.perf_counter_ns()
+         stats = np.stack([self.m.sources[layer].handle.take_routing_stats().numpy()
+                           for layer in self.layers])
+@@ -252,14 +282,16 @@
+                   'routes': int(totals.sum()), 'misses': int(misses.sum()),
+                   'hit_rate': 1-float(misses.sum())/max(int(totals.sum()), 1),
+                   'layer_routes': totals.tolist(), 'layer_misses': misses.tolist(),
+-                  'collect_ms': collect_ms, 'swaps': 0}
++                  'collect_ms': collect_ms, 'swaps': 0,
++                  'scheduled_tokens':scheduled_tokens,'monotonic_ns':time.monotonic_ns()}
+         if self.pending_timing is not None and self.done.query():
+             start, end = self.pending_timing
+             record['previous_copy_publish_ms'] = start.elapsed_time(end)
+             self.pending_timing = None
+         if self.mode == 'dynamic' and not finishing:
+-            resident = {self.positions[l]*self.experts+e for l, e in self.m.owner_slot}
+-            plan = select_exchanges(self.scores, resident, self.cooldown, self.limit)
++            selection_start=time.perf_counter_ns()
++            plan = select_exchanges(self.scores, self.resident_mask, self.cooldown, self.limit)
++            record['selection_ms']=(time.perf_counter_ns()-selection_start)/1e6
+             if plan:
+                 self.publish(plan, record)
+         if self.mode == 'calibrate':
+@@ -281,7 +313,11 @@
+                        'peak_allocated_bytes': torch.npu.max_memory_allocated(),
+                        'memory':self.memory_report(),
+                        'graph_replays':self.graph_replays,'eager_decode_steps':self.eager_steps,
+-                       'addresses_unchanged': self.addresses == [t.data_ptr() for t in self.tensors()]})
++                       'addresses_unchanged': self.addresses == [t.data_ptr() for t in self.tensors()],
++                       'evicted_insertions':self.evicted_reuse,
++                       'surviving_insertions':[{'flat_id':flat,'insert_step':v['step'],
++                           'route_reuses':int(self.counts.reshape(-1)[flat]-v['count'])}
++                           for flat,v in self.inserted.items()]})
+ 
+     def restore_initial(self):
+         """Reset between independent experiments, outside all timed regions.
+@@ -305,7 +341,12 @@
+         m.owner_slot=dict(self.initial_owner_slot)
+         m.slot_owner=list(self.initial_slot_owner)
+         self.table_host.fill_(-1)
+-        for owner,slot in m.owner_slot.items(): self.table_host[owner]=slot
++        for owner,slot in m.owner_slot.items(): self.table_numpy[owner]=slot
++        self.resident_mask.fill(False)
++        for layer,expert in m.owner_slot:self.resident_mask[self.positions[layer]*self.experts+expert]=True
++        self.free_slots=deque(i for i,owner in enumerate(m.slot_owner) if owner is None)
++        self.inserted.clear();self.evicted_reuse.clear()
++        self.pending_tokens=self.prior_valid_tokens=0
+         m.slot_table.copy_(self.table_host,non_blocking=True)
+         torch.npu.synchronize()
+         m.reset_capture_stats()
+@@ -325,11 +366,11 @@
+             begin = time.perf_counter_ns()
+             self.done.synchronize()
+             record['staging_wait_ms'] = (time.perf_counter_ns()-begin)/1e6
+-        free = [i for i, owner in enumerate(m.slot_owner) if owner is None]
+-        if len(free) < len(exchanges):
++        if len(self.free_slots) < len(exchanges):
+             raise RuntimeError('Insufficient spare slots')
+         rows = []
+-        for (new, old), slot in zip(exchanges, free):
++        for new, old in exchanges:
++            slot=self.free_slots.popleft()
+             nl, ne = divmod(new, self.experts)
+             ol, oe = divmod(old, self.experts)
+             rows.append([self.layers[nl], ne, slot, self.layers[ol], oe])
+@@ -344,18 +385,30 @@
+             victim = (vl, ve)
+             oldslot = m.owner_slot.pop(victim)
+             m.slot_owner[oldslot] = None
++            self.free_slots.append(oldslot)
+             m.slot_owner[slot] = (layer, expert)
+             m.owner_slot[layer, expert] = slot
+-            self.table_host[vl, ve] = -1
+-            self.table_host[layer, expert] = slot
++            self.table_numpy[vl, ve] = -1
++            self.table_numpy[layer, expert] = slot
+         # One fixed-address table copy replaces 2 * swaps tiny fill kernels.
+         m.slot_table.copy_(self.table_host, non_blocking=True)
+         end.record(torch.npu.current_stream())
+         self.done.record(torch.npu.current_stream())
+         self.inflight = True
+         self.pending_timing = (start, end)
++        flat_counts=self.counts.reshape(-1)
++        reuse=[]
+         for new, old in exchanges:
+             self.cooldown[new] = self.cooldown[old] = 3
++            self.resident_mask[old]=False;self.resident_mask[new]=True
++            previous=self.inserted.pop(old,None)
++            if previous is not None:
++                item={'flat_id':old,'insert_step':previous['step'],'evict_step':self.step,
++                      'route_reuses':int(flat_counts[old]-previous['count'])}
++                self.evicted_reuse.append(item);reuse.append(item)
++            self.inserted[new]={'step':self.step,'count':int(flat_counts[new])}
++        record['evicted_insertions']=reuse
++        record['weight_copy_bytes']=count*sum(math.prod(t.shape[1:])*t.element_size() for t in self.tensors()[1:])
+         self.swaps += count
+         record.update(swaps=count, plan=rows,
+                       copy_publish_submit_ms=(time.perf_counter_ns()-begin)/1e6)

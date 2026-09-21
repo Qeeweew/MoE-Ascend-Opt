@@ -155,3 +155,9 @@ MoE-Ascend-Opt/
 
 - [包架构与参数](moe_ascend_npu/docs/architecture.md)
 - [专家粒度动态缓存设计](docs/design/dynamic_offload.md)
+
+## AKMoE / ISCAS 2027
+
+[实验源码与结果入口](experiments/iscas2027_revision3/README.md) · [完整实验记录与已测扩展](https://github.com/Qeeweew/MoE-Ascend-Opt/releases/tag/iscas2027-v3)
+
+包含解码期专家替换、graph 执行集成及 C=1/4/8 的三轮实验；所有 CPU 测量固定四个 NUMA 节点。

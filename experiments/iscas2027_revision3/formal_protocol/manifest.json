@@ -1,0 +1,129 @@
+{
+  "frozen_at": 1789953301.2411838,
+  "trials": 3,
+  "concurrencies": [
+    1,
+    4,
+    8
+  ],
+  "jobs": [
+    {
+      "name": "formal_trial0_layer",
+      "mode": "layer",
+      "cases": "/home/xwj/workspace/MoE-Ascend-Opt/experiments/iscas2027_revision3/formal_protocol/trial0_layer.json"
+    },
+    {
+      "name": "formal_trial0_pool",
+      "mode": "pool",
+      "cases": "/home/xwj/workspace/MoE-Ascend-Opt/experiments/iscas2027_revision3/formal_protocol/trial0_pool.json"
+    },
+    {
+      "name": "formal_trial1_pool",
+      "mode": "pool",
+      "cases": "/home/xwj/workspace/MoE-Ascend-Opt/experiments/iscas2027_revision3/formal_protocol/trial1_pool.json"
+    },
+    {
+      "name": "formal_trial1_layer",
+      "mode": "layer",
+      "cases": "/home/xwj/workspace/MoE-Ascend-Opt/experiments/iscas2027_revision3/formal_protocol/trial1_layer.json"
+    },
+    {
+      "name": "formal_trial2_layer",
+      "mode": "layer",
+      "cases": "/home/xwj/workspace/MoE-Ascend-Opt/experiments/iscas2027_revision3/formal_protocol/trial2_layer.json"
+    },
+    {
+      "name": "formal_trial2_pool",
+      "mode": "pool",
+      "cases": "/home/xwj/workspace/MoE-Ascend-Opt/experiments/iscas2027_revision3/formal_protocol/trial2_pool.json"
+    }
+  ],
+  "source_sha256": {
+    "overlay/moe_ascend_npu/revision_policy.py": "65dab72ba881cd263a31fd0af9da87ce91f877eab72fe94a9d25ddbd3704f4d3",
+    "overlay/moe_ascend_npu/_install_pth.py": "88b059c9c3cf2e2f66a9122dc5ec3c83bd891321f9e13b1efcb1e23db7af107e",
+    "overlay/moe_ascend_npu/runtime_memory.py": "b719ffe7132b01c2b86de6b3a95c79ab372265424a3ac54720beb3c6157b3dfa",
+    "overlay/moe_ascend_npu/__init__.py": "6d34b64d31b02132a0e43dc4d57ab2902d9c118adec07f05794c37f795ec87f1",
+    "overlay/moe_ascend_npu/cache.py": "cb956e055a79c38b8a1babd33d93d218c24778f3235c1706ca9e6c585aaff95e",
+    "overlay/moe_ascend_npu/replay_diagnostics.py": "1fb612271b735b91d4bdaa598a58ea229e3b7f89b0b68659f5465a053e3340e1",
+    "overlay/moe_ascend_npu/_bootstrap.py": "b6b339727f747efd7706b82931547b32b4f6dc8772bd84c2a9c302b30654bcfc",
+    "overlay/moe_ascend_npu/kernels/__init__.py": "94e715bec1ffcfd84bbdbdcf438619bc02eecd8fd31e9067c226ced1e6deec46",
+    "overlay/moe_ascend_npu/kernels/repack.py": "2203f555b9ae56901ed1ec93ac381f61c8d7d95a9c3306bc093fb85c392ebb00",
+    "overlay/moe_ascend_npu/patches/moe_layer.py": "4d7f5aea4a8d60e82bdfc6049936fc5539b99c56eb758c44630e9dcc4cbaa679",
+    "overlay/moe_ascend_npu/patches/execution_context.py": "68497bad5a4fbe81419177394263b90ab437c2cca0eb2cb9fdec832ef24855db",
+    "overlay/moe_ascend_npu/patches/compressed_tensors.py": "73bea07fab9cd27990ded84d37dffed875baabca8f3dbc3c7ecd77d2939ff9e0",
+    "overlay/moe_ascend_npu/patches/wna16_moe.py": "493591987bf191e12a118d4c61d6850b3084bf77a41933da224f6020902a1076",
+    "overlay/moe_ascend_npu/patches/__init__.py": "22a3853e0fad8812c5eab5f53f842cc078aa5c0a3be6bcd7f2d07391e56bfef4",
+    "overlay/moe_ascend_npu/patches/cache_graph.py": "da32f56f165975fa9283a1eae053dd9f9573e47c5476a04f941d97f0d280cdf6",
+    "overlay/moe_ascend_npu/patches/cache_memory.py": "7143a8e905173739d9f17c1aca355aa338d4dfe528b4d221395f8889c84f38e1",
+    "overlay/moe_ascend_npu/patches/fused_moe_method.py": "3c3ab277ef9603033438b57e5248bcd0e602ae31ba29bd2f26a86277ca8fa525",
+    "overlay/moe_ascend_npu/patches/expert_cache_method.py": "bb76a3eed19e7cd40dedebdb9eed5a20a5ed2f7b947cc3e89245c9d5959046aa",
+    "overlay/moe_ascend_npu/patches/server_args.py": "675fe8bb6e85b6792bf28c6579c107d26d391bd8ccf9199a03e459f4f46519a4",
+    "overlay/moe_ascend_npu/patches/minimax_m2.py": "17c99d30a8cc2cb1f6c4898b5dc70b17de90abe3d223ded83cd389bee2f7f3a4",
+    "overlay/moe_ascend_npu/patches/offload.py": "fcc98404b2d2e07c228952f438898d495e2ed7c7de40f64faacfd225249fda86",
+    "overlay/moe_ascend_npu/layers/__init__.py": "c521903fb1a5da5cb21d4672742e4219d307a1c1bd989b756d3c9c2535d1b568",
+    "overlay/moe_ascend_npu/layers/wna16.py": "4476919b0480a682e4445b811d151af37b2c555f13127071bc70b4c767326a10",
+    "overlay/moe_ascend_npu/layers/linear_method.py": "80e1726d8c8d4a81c97d9a756dc0950d85679baa684d98c112b435f748869f54",
+    "run_shift_suite.py": "99827953fb1ee4f0101dd761e4d917c0830957411fef251b7aaabbdde29d7c1c",
+    "run_formal.py": "910fca3f641ec180dc7c630dd73b201aa65568b7cbd45ef5716400495ba761da",
+    "cpu_topology.py": "10fb305a059a01e6f977d3e08148b9bec60083739c781e16993fbcc6a17814b7",
+    "runtime_fingerprints.py": "f10dc025f481822f44ffdb8094d60d981ea6b6bd8e4cda9865f3de0907eb92d7",
+    "workload.json": "8fc4616fc89956795480eee5ec9f5123accc9ef9e78a0009c423de31ea3b68c7",
+    "calibrated_hot.json": "0e14f0cb42b5f4f0facdf77e4f411b66491448d947d461dc08333891b2cd2317",
+    "freeze_protocol.py": "a507ba7f0b9097e5c55a0422f1f3b45ce517ddd3ab69a8c9ad952997b5b4d19c",
+    "results/development_summary.json": "27ac80b10f64791aff5fd63ff1902b7de964d1ed3b763467ed957f8a9c3cec47",
+    "formal_protocol/trial0_layer.json": "5c0517420ab825855da6185abbd785dd723498ca43af539f1a8004b6a670d6d4",
+    "formal_protocol/trial2_layer.json": "92eb12237c0d428578764bfd79d83518132184e1b6b946d820872afab09f7d00",
+    "formal_protocol/trial2_pool.json": "7fbe0fda02925ba5bf21f9b694d405c68bd5f29b131b6427f93117d713c2bde6",
+    "formal_protocol/trial0_pool.json": "88ab2b4adc20b3905e3ae21ffb974fb3a490582b62c87f8e401d593fa29adef2",
+    "formal_protocol/trial1_layer.json": "bd024874b607d826b3b3446d7131d6d468c146f481acfc9974c0a096f93ee79e",
+    "formal_protocol/trial1_pool.json": "6c55495723000423d452439899252f9740ae4ec1ca5ce79870ff918007767961",
+    "../iscas2027/run_serving.py": "213f333609e96a398684ef84081328501dc59ade293f9a7ec38e7d294f73bf21",
+    "../../Int8-gemm/nanovllm_ext.cpython-311-aarch64-linux-gnu.so": "080d89145fbf56059a229f700b5861e02e7617df0b0e3fd812eebe5089df1ede",
+    "overlay/moe_ascend_npu/lib/libmoe_ascend_npu_kernels.so": "b3ee50b19baaa839d20660c820f1c32cc7421f32f874a80dfa3d99892e3940ef"
+  },
+  "policy": {
+    "maintenance_tokens": 32,
+    "interval_fallback": 16,
+    "tau": 2048,
+    "max_swaps": 8,
+    "hysteresis": 0.1,
+    "cooldown_windows": 2,
+    "active_slots": 4032,
+    "spare_slots": 64,
+    "host_ready_experts": 8192
+  },
+  "phases": [
+    {
+      "domain": "software",
+      "requests": 8,
+      "output_tokens": 256
+    },
+    {
+      "domain": "math",
+      "requests": 16,
+      "output_tokens": 512
+    }
+  ],
+  "primary_metrics": [
+    "whole-workload throughput",
+    "post-shift math throughput",
+    "post-shift math mean TPOT"
+  ],
+  "secondary_metrics": [
+    "last 8 math-request mean TPOT (predeclared adaptation check)",
+    "cache hit rate",
+    "maintenance cost"
+  ],
+  "statistics": "Three independent paired trials; mean and sample SD; Student-t 95% interval (df=2) on paired log throughput ratios; requests are not independent replicates.",
+  "reset": "Fresh service per trial and mode; restore weights, table, scores, cooldown, counters before each case; retain live history only across the two phases within a case.",
+  "selection": "Parameters selected on the reserved development split only. Retain every completed held-out cell regardless of outcome.",
+  "scope": "Controlled code-to-math workload shift with fixed output lengths and EOS ignored; not an agent task-success or natural-length workload claim.",
+  "control": "Static pool is an updates-disabled ablation with the same initial experts, telemetry cadence, kernels, memory and graph execution. Full raw results remain in the archive.",
+  "cpu_numa_nodes": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "workers_per_node": 20
+}

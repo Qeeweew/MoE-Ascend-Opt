@@ -1,0 +1,1 @@
+Third-party materials retain their original notices: SGLang (Apache-2.0), GSM8K (MIT), and SWE-bench (MIT). Their licenses are included here. The installed SGLang snapshot is evidence of the measured environment, not a claim to upstream authorship.

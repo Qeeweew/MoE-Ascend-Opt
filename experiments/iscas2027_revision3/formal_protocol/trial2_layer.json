@@ -1,0 +1,44 @@
+[
+  {
+    "name": "layer_c8",
+    "split": "test",
+    "trial": 2,
+    "concurrency": 8,
+    "requests_a": 8,
+    "requests_b": 16,
+    "output_a": 256,
+    "output_b": 512,
+    "policy": "layer",
+    "interval": 16,
+    "tau": 2048,
+    "maintenance_tokens": 32
+  },
+  {
+    "name": "layer_c1",
+    "split": "test",
+    "trial": 2,
+    "concurrency": 1,
+    "requests_a": 8,
+    "requests_b": 16,
+    "output_a": 256,
+    "output_b": 512,
+    "policy": "layer",
+    "interval": 16,
+    "tau": 2048,
+    "maintenance_tokens": 32
+  },
+  {
+    "name": "layer_c4",
+    "split": "test",
+    "trial": 2,
+    "concurrency": 4,
+    "requests_a": 8,
+    "requests_b": 16,
+    "output_a": 256,
+    "output_b": 512,
+    "policy": "layer",
+    "interval": 16,
+    "tau": 2048,
+    "maintenance_tokens": 32
+  }
+]

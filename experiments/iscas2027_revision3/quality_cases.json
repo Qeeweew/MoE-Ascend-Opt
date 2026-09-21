@@ -1,0 +1,22 @@
+[
+  {
+    "name": "static",
+    "policy": "static",
+    "concurrency": 8,
+    "limit": 32,
+    "output_tokens": 2048,
+    "interval": 16,
+    "tau": 2048,
+    "maintenance_tokens": 32
+  },
+  {
+    "name": "dynamic",
+    "policy": "dynamic",
+    "concurrency": 8,
+    "limit": 32,
+    "output_tokens": 2048,
+    "interval": 16,
+    "tau": 2048,
+    "maintenance_tokens": 32
+  }
+]
