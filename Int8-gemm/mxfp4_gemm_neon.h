@@ -97,6 +97,73 @@ void tile_rx8_sdot(int groups, const int8_t* a, const float* as,
         : [lut] "r"(fp4_lut), [stride] "r"(stride), [rows] "i"(R) : MX_CLOBBERS);
 }
 
+#define MX_BIAS_SCALE4(OUT0, OUT1, DOT0, DOT1, LANE) \
+    "fsub v" #DOT0 ".4s, v" #DOT0 ".4s, v26.4s\n" \
+    "fsub v" #DOT1 ".4s, v" #DOT1 ".4s, v27.4s\n" \
+    "fmla v" #OUT0 ".4s, v" #DOT0 ".4s, v28.s[" #LANE "]\n" \
+    "fmla v" #OUT1 ".4s, v" #DOT1 ".4s, v28.s[" #LANE "]\n"
+
+template<int R>
+__attribute__((noinline))
+void tile_rx8_bias_sdot(int groups, const int8_t* a, const float* as,
+                   const uint8_t* b, const uint16_t* bs, float* c, int ldc) {
+    static_assert(R >= 1 && R <= 4, "invalid MXFP4 microkernel row count");
+    const intptr_t stride = intptr_t(ldc) * sizeof(float);
+    asm volatile(
+        "ldr q16, [%[lut]]\n" "movi v17.16b, #15\n"
+        "movi v31.4s, #0xbc, lsl #16\n" "shl v31.4s, v31.4s, #4\n"
+        MX_ZERO_OUT
+        "1:\n"
+        "prfm pldl1keep, [%[b], #1024]\n" "prfm pldl1keep, [%[b], #1088]\n"
+        "prfm pldl1keep, [%[bs], #128]\n"
+        "ldr q26, [%[bs]], #16\n"
+        "shll2 v27.4s, v26.8h, #16\n" "shll v26.4s, v26.4h, #16\n"
+        "add v26.4s, v26.4s, v31.4s\n" "add v27.4s, v27.4s, v31.4s\n"
+        "mov v8.16b, v26.16b\n" "mov v9.16b, v27.16b\n"
+        ".if %c[rows] == 1\n" "movi v10.4s, #0\n" "movi v11.4s, #0\n"
+        ".else\n" "mov v10.16b, v26.16b\n" "mov v11.16b, v27.16b\n" ".endif\n"
+        ".if %c[rows] > 2\n" "mov v12.16b, v26.16b\n" "mov v13.16b, v27.16b\n" ".endif\n"
+        ".if %c[rows] > 3\n" "mov v14.16b, v26.16b\n" "mov v15.16b, v27.16b\n" ".endif\n"
+        ".rept 4\n"
+        "ldp q18, q19, [%[b]], #32\n"
+        ".if %c[rows] == 1\n" "ldr d24, [%[a]], #8\n"
+        ".elseif %c[rows] == 2\n" "ldr q24, [%[a]], #16\n"
+        ".else\n" "ldp q24, q25, [%[a]], #32\n" ".endif\n"
+        MX_DECODE8
+        MX_DOT4(0, 8, 9, 0)
+        ".if %c[rows] > 1\n" MX_DOT4(1, 10, 11, 1) ".endif\n"
+        ".if %c[rows] > 2\n" MX_DOT4(2, 12, 13, 2) ".endif\n"
+        ".if %c[rows] > 3\n" MX_DOT4(3, 14, 15, 3) ".endif\n"
+        ".if %c[rows] == 1\n"
+        "sdot v10.4s, v22.16b, v24.4b[1]\n" "sdot v11.4s, v23.16b, v24.4b[1]\n"
+        ".elseif %c[rows] == 2\n"
+        "sdot v8.4s, v22.16b, v24.4b[2]\n" "sdot v9.4s, v23.16b, v24.4b[2]\n"
+        "sdot v10.4s, v22.16b, v24.4b[3]\n" "sdot v11.4s, v23.16b, v24.4b[3]\n"
+        ".else\n"
+        MX_DOT4_H(0, 8, 9, 0) MX_DOT4_H(1, 10, 11, 1) MX_DOT4_H(2, 12, 13, 2)
+        ".if %c[rows] > 3\n" MX_DOT4_H(3, 14, 15, 3) ".endif\n"
+        ".endif\n"
+        ".endr\n"
+        ".if %c[rows] == 1\n"
+        "add v8.4s, v8.4s, v10.4s\n" "add v9.4s, v9.4s, v11.4s\n"
+        "ldr s28, [%[as]], #4\n"
+        ".elseif %c[rows] == 2\n" "ldr d28, [%[as]], #8\n"
+        ".else\n" "ldr q28, [%[as]], #16\n" ".endif\n"
+        MX_BIAS_SCALE4(0, 1, 8, 9, 0)
+        ".if %c[rows] > 1\n" MX_BIAS_SCALE4(2, 3, 10, 11, 1) ".endif\n"
+        ".if %c[rows] > 2\n" MX_BIAS_SCALE4(4, 5, 12, 13, 2) ".endif\n"
+        ".if %c[rows] > 3\n" MX_BIAS_SCALE4(6, 7, 14, 15, 3) ".endif\n"
+        "subs %w[g], %w[g], #1\n" "b.ne 1b\n"
+        "stp q0, q1, [%[c]]\n"
+        ".if %c[rows] > 1\n" "add %[c], %[c], %[stride]\n" "stp q2, q3, [%[c]]\n" ".endif\n"
+        ".if %c[rows] > 2\n" "add %[c], %[c], %[stride]\n" "stp q4, q5, [%[c]]\n" ".endif\n"
+        ".if %c[rows] > 3\n" "add %[c], %[c], %[stride]\n" "stp q6, q7, [%[c]]\n" ".endif\n"
+        : [a] "+&r"(a), [as] "+&r"(as), [b] "+&r"(b), [bs] "+&r"(bs), [g] "+&r"(groups), [c] "+&r"(c)
+        : [lut] "r"(fp4_lut), [stride] "r"(stride), [rows] "i"(R) : MX_CLOBBERS, "v31");
+}
+
+#undef MX_BIAS_SCALE4
+
 #define MX_DOT8(DOT, AREG, LANE, BREG) \
     "sdot v" #DOT ".4s, v" #BREG ".16b, v" #AREG ".4b[" #LANE "]\n"
 #define MX_SCALE8(OUT, DOT, AREG, LANE) \
@@ -138,6 +205,57 @@ void tile_8x4_sdot(int groups, const int8_t* a, const float* as,
         : [a] "+&r"(a), [a4] "+&r"(a4), [as] "+&r"(as), [as4] "+&r"(as4), [b] "+&r"(b),
           [bs] "+&r"(bs), [g] "+&r"(groups), [c] "+&r"(c)
         : [lut] "r"(fp4_lut), [stride] "r"(stride) : MX_CLOBBERS);
+}
+
+__attribute__((noinline))
+void tile_8x4_bias_sdot(int groups, const int8_t* a, const float* as,
+                  const uint8_t* b, const uint16_t* bs, float* c, int ldc) {
+    const auto* a4 = a + size_t(groups) * 128;
+    const auto* as4 = as + size_t(groups) * 4;
+    const intptr_t stride = intptr_t(ldc) * sizeof(float);
+    asm volatile(
+        "ldr q16, [%[lut]]\n" "movi v17.16b, #15\n"
+        "movi v31.4s, #0xbc, lsl #16\n" "shl v31.4s, v31.4s, #4\n"
+        MX_ZERO_OUT
+        "1:\n"
+        "prfm pldl1keep, [%[b], #1024]\n" "prfm pldl1keep, [%[bs], #128]\n"
+        "ldr d26, [%[bs]], #16\n" "shll v26.4s, v26.4h, #16\n"
+        "add v26.4s, v26.4s, v31.4s\n"
+        "mov v8.16b, v26.16b\n"
+        "mov v9.16b, v26.16b\n"
+        "mov v10.16b, v26.16b\n"
+        "mov v11.16b, v26.16b\n"
+        "mov v12.16b, v26.16b\n"
+        "mov v13.16b, v26.16b\n"
+        "mov v14.16b, v26.16b\n"
+        "mov v15.16b, v26.16b\n"
+        ".rept 4\n"
+        "ldr q18, [%[b]], #32\n"
+        "ldp q24, q25, [%[a]], #32\n" "ldp q20, q21, [%[a4]], #32\n"
+        "and v22.16b, v18.16b, v17.16b\n" "ushr v23.16b, v18.16b, #4\n"
+        "tbl v22.16b, {v16.16b}, v22.16b\n" "tbl v23.16b, {v16.16b}, v23.16b\n"
+        MX_DOT8(8, 24, 0, 22) MX_DOT8(9, 24, 1, 22) MX_DOT8(10, 24, 2, 22) MX_DOT8(11, 24, 3, 22)
+        MX_DOT8(12, 20, 0, 22) MX_DOT8(13, 20, 1, 22) MX_DOT8(14, 20, 2, 22) MX_DOT8(15, 20, 3, 22)
+        MX_DOT8(8, 25, 0, 23) MX_DOT8(9, 25, 1, 23) MX_DOT8(10, 25, 2, 23) MX_DOT8(11, 25, 3, 23)
+        MX_DOT8(12, 21, 0, 23) MX_DOT8(13, 21, 1, 23) MX_DOT8(14, 21, 2, 23) MX_DOT8(15, 21, 3, 23)
+        ".endr\n"
+        "ldr q27, [%[as]], #16\n" "ldr q28, [%[as4]], #16\n"
+        "fsub v8.4s, v8.4s, v26.4s\n" "fmla v0.4s, v8.4s, v27.s[0]\n"
+        "fsub v9.4s, v9.4s, v26.4s\n" "fmla v1.4s, v9.4s, v27.s[1]\n"
+        "fsub v10.4s, v10.4s, v26.4s\n" "fmla v2.4s, v10.4s, v27.s[2]\n"
+        "fsub v11.4s, v11.4s, v26.4s\n" "fmla v3.4s, v11.4s, v27.s[3]\n"
+        "fsub v12.4s, v12.4s, v26.4s\n" "fmla v4.4s, v12.4s, v28.s[0]\n"
+        "fsub v13.4s, v13.4s, v26.4s\n" "fmla v5.4s, v13.4s, v28.s[1]\n"
+        "fsub v14.4s, v14.4s, v26.4s\n" "fmla v6.4s, v14.4s, v28.s[2]\n"
+        "fsub v15.4s, v15.4s, v26.4s\n" "fmla v7.4s, v15.4s, v28.s[3]\n"
+        "subs %w[g], %w[g], #1\n" "b.ne 1b\n"
+#define MX_STORE8(REG) "str q" #REG ", [%[c]]\n" "add %[c], %[c], %[stride]\n"
+        MX_STORE8(0) MX_STORE8(1) MX_STORE8(2) MX_STORE8(3) MX_STORE8(4) MX_STORE8(5) MX_STORE8(6)
+        "str q7, [%[c]]\n"
+#undef MX_STORE8
+        : [a] "+&r"(a), [a4] "+&r"(a4), [as] "+&r"(as), [as4] "+&r"(as4), [b] "+&r"(b),
+          [bs] "+&r"(bs), [g] "+&r"(groups), [c] "+&r"(c)
+        : [lut] "r"(fp4_lut), [stride] "r"(stride) : MX_CLOBBERS, "v31");
 }
 
 #undef MX_ZERO_OUT

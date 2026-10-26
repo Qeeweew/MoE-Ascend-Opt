@@ -127,10 +127,11 @@ int main(int argc, char** argv) try {
         }
     // Every E2M1 code, both signs of zero, exponent endpoints including BF16
     // subnormals, alternating signs and all-zero activation blocks.
-    for (uint8_t e : {0, 1, 2, 127, 128, 253, 254}) {
+    for (uint8_t e : {0, 1, 2, 127, 128, 232, 233, 253, 254}) {
         std::vector<uint8_t> w(16 * 32 / 2), s(16, e);
         for (size_t i = 0; i < w.size(); ++i) w[i] = uint8_t((i % 16) * 17);
         check(7, 16, 32, w, s, rng, true);
+        check(8, 16, 32, w, s, rng, true);
         ++cases;
     }
     uint8_t w[16]{}, s[1]{255};

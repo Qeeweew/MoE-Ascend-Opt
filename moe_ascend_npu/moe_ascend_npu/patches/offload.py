@@ -20,10 +20,19 @@ from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
 import torch
 
-from sglang.srt.distributed import get_tensor_model_parallel_rank
+try:
+    from sglang.srt.runtime_context import get_parallel
+
+    def get_tensor_model_parallel_rank():
+        return get_parallel().tp_rank
+except ImportError:
+    from sglang.srt.distributed import get_tensor_model_parallel_rank
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
-from sglang.srt.model_executor.cuda_graph_runner import get_is_capture_mode
+try:
+    from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
+except ImportError:
+    from sglang.srt.model_executor.cuda_graph_runner import get_is_capture_mode
 from sglang.srt.utils import is_npu, logger
 
 if TYPE_CHECKING:
@@ -97,6 +106,12 @@ def create_moe_offload_config(
 
     quant_type = getattr(server_args, "moe_offload_quant_type", "q8_0")
 
+    from moe_ascend_npu.patches.mxfp4_offload import is_mxfp4_config
+    if is_mxfp4_config(quant_config):
+        return MoEOffloadConfig(enabled=True, layer_idx=layer_idx, quant_type="mxfp4")
+    if quant_type == "mxfp4":
+        raise ValueError("MXFP4 offload requires an E2M1/E8M0 expert checkpoint")
+
     # Check compatibility with existing quantization config
     if quant_config is not None:
         quant_name = quant_config.get_name() if hasattr(quant_config, "get_name") else str(quant_config)
@@ -152,7 +167,7 @@ _GLOBAL_CB_LOCK = threading.Lock()
 _GLOBAL_CB_MANAGERS: Dict[Tuple[int, int], Any] = {}
 
 
-def _get_or_create_global_callback_manager(stream_ptr: int) -> Any:
+def _get_or_create_global_callback_manager(stream_ptr: int, device_id: Optional[int] = None) -> Any:
     """
     Get or create a global NPU callback manager for the given stream.
 
@@ -167,7 +182,7 @@ def _get_or_create_global_callback_manager(stream_ptr: int) -> Any:
     """
     import torch_npu
 
-    device_id = int(torch_npu.npu.current_device())
+    device_id = int(torch_npu.npu.current_device()) if device_id is None else int(device_id)
     key = (device_id, int(stream_ptr))
 
     with _GLOBAL_CB_LOCK:

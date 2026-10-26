@@ -14,7 +14,8 @@ def apply():
     """Patch the upstream memory-pool boundary without modifying SGLang."""
     from sglang.srt.model_executor.model_runner import ModelRunner
 
-    original_init_memory_pool = ModelRunner.init_memory_pool
+    boundary = "init_memory_pool" if hasattr(ModelRunner, "init_memory_pool") else "alloc_memory_pool"
+    original_init_memory_pool = getattr(ModelRunner, boundary)
 
     def init_memory_pool(self, *args, **kwargs):
         if getattr(self.server_args, "enable_moe_expert_cache", False):
@@ -34,5 +35,5 @@ def apply():
                 )
         return original_init_memory_pool(self, *args, **kwargs)
 
-    ModelRunner.init_memory_pool = init_memory_pool
-    logger.info("ModelRunner.init_memory_pool: installed expert-cache HBM reservation")
+    setattr(ModelRunner, boundary, init_memory_pool)
+    logger.info("ModelRunner.%s: installed expert-cache HBM reservation", boundary)

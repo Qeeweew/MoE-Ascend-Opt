@@ -11,7 +11,9 @@ patch 与 `.pth` 自动注入接入优化能力。
 ## 能力概览
 
 - NPU：Ascend C W4A16 fused MoE kernel，以及 Int4 权重 repack。
-- CPU：鲲鹏 ARM NEON / NUMA 感知的 Int8、Int4 MoE 后备引擎（`Int8-gemm/`）。
+- CPU：鲲鹏 ARM NEON / NUMA 感知的 Int8、Int4 MoE 后备引擎（`Int8-gemm/`），
+  以及支持模型 TP、大小 batch 调度与 NPU Graph 的
+  [MXFP4 × INT8 完整 MoE](docs/mxfp4_cpu_moe.md)。
 - 动态专家缓存：跨所有 MoE 层共享固定 slot 池，按 decode route 频率的 LFU
   策略管理热点专家。
 - 静态图兼容：缓存 buffer 和 `slot_table` 地址固定；替换在 graph replay 前的

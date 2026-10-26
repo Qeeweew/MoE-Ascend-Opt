@@ -6,12 +6,9 @@ the Int4 variant) *before* ``create_weights`` runs, so the offload method owns
 weight creation. This mirrors the fork's in-tree branch but is done by wrapping
 ``__init__``.
 
-The official ``__init__`` chooses ``self.quant_method`` via
-``quant_config.get_quant_method(self, prefix)`` (when ``quant_config`` is not
-None). We temporarily redirect that call to return our offload method for the
-duration of ``__init__``. For the ``quant_config is None`` (unquantized model)
-case we inject a minimal shim so the same code path is taken, then restore
-``self.quant_config`` to None afterwards.
+Recent SGLang accepts ``quant_method`` directly; we set it before construction.
+For older versions we redirect ``quant_config.get_quant_method`` during
+``__init__``, or inject a minimal shim when the model is unquantized.
 
 ``moe_ascend_npu.patches.offload`` hard-imports ``nanovllm_ext``. It is imported
 lazily *inside* ``_init`` and only when offload is actually enabled for this
@@ -20,6 +17,7 @@ enabling offload without it raises ``ImportError`` directly at layer
 construction.
 """
 
+import inspect
 import logging
 
 logger = logging.getLogger(__name__)
@@ -40,16 +38,21 @@ class _OffloadQuantShim:
 
 def apply():
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-    from sglang.srt.server_args import get_global_server_args
+    try:
+        from sglang.srt.runtime_context import get_server_args
+    except ImportError:
+        from sglang.srt.server_args import get_global_server_args as get_server_args
 
     orig_init = FusedMoE.__init__
+    init_signature = inspect.signature(orig_init)
 
     def _init(self, *args, **kwargs):
-        layer_id = kwargs.get("layer_id", args[3] if len(args) > 3 else None)
-        quant_config = kwargs.get("quant_config", None)
+        bound = init_signature.bind_partial(self, *args, **kwargs)
+        layer_id = bound.arguments.get("layer_id")
+        quant_config = bound.arguments.get("quant_config")
 
         try:
-            server_args = get_global_server_args()
+            server_args = get_server_args()
         except Exception:
             server_args = None
 
@@ -102,12 +105,21 @@ def apply():
 
         # Build the offload method and make the official __init__ select it.
         if not cache_enabled:
-            if offload_cfg.quant_type == "q4_0":
+            if offload_cfg.quant_type == "mxfp4":
+                from moe_ascend_npu.patches.mxfp4_offload import MXFP4OffloadMethod
+                method = MXFP4OffloadMethod()
+            elif offload_cfg.quant_type == "q4_0":
                 method = MoEOffloadInt4FusedMoEMethod()
             else:
                 method = MoEOffloadFusedMoEMethod()
         method.offload_config = offload_cfg
         method.layer_idx = layer_id
+
+        # Recent SGLang accepts an explicit method, which takes precedence over
+        # quant_config. Override it too so CPU weights are created by our loader.
+        if "quant_method" in init_signature.parameters:
+            bound.arguments["quant_method"] = method
+            return orig_init(*bound.args, **bound.kwargs)
 
         if quant_config is not None:
             orig_gqm = quant_config.get_quant_method
@@ -120,8 +132,8 @@ def apply():
                 quant_config.get_quant_method = orig_gqm
         else:
             shim = _OffloadQuantShim(method)
-            kwargs["quant_config"] = shim
-            result = orig_init(self, *args, **kwargs)
+            bound.arguments["quant_config"] = shim
+            result = orig_init(*bound.args, **bound.kwargs)
             # Restore: downstream code expects quant_config to be None here.
             self.quant_config = None
             return result

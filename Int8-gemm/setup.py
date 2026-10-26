@@ -17,6 +17,9 @@ setup(
                 "gemm_kernels.cpp",
                 "mxfp4_gemm.cpp",
                 "mxfp4_torch.cpp",
+                "mxfp4_moe.cpp",
+                "mxfp4_moe_torch.cpp",
+                "mxfp4_moe_npu.cpp",
             ],
             define_macros=[("WITH_NPU", None)],
             extra_compile_args=[

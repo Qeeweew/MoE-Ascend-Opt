@@ -12,6 +12,7 @@ constexpr int panel_columns = 8;
 
 struct PackedWeights {
     int n = 0, k = 0;
+    bool biased_dot_safe = true;
     // [ceil(N/8), K/32, 4 K8 steps, 8 columns, 4 bytes].
     // Byte j packs codes k=j (low nibble) and k=j+4 (high nibble).
     std::vector<uint8_t> values;
@@ -37,9 +38,23 @@ enum class Kernel { Baseline, Optimized };
 // Supports finite E8M0 codes 0..254 exactly; rejects NaN code 255.
 PackedWeights pack_weights(int n, int k, const uint8_t* values,
                            const uint8_t* e8m0_scales);
+PackedWeights pack_weights_strided(int n, int k, const uint8_t* values,
+                                   const uint8_t* scales, int value_stride, int scale_stride);
 
 // Finite FP32 activations, lda >= K, no batch size limit. Zero blocks use scale 0.
 PackedActivations quantize_activations(int m, int k, const float* a, int lda);
+void quantize_block32(const float* input, int8_t* values, float* scale);
+void resize_activations(PackedActivations& a, int m, int k);
+void pack_quantized_rows(PackedActivations& dest, int m, int k,
+                         const int8_t* values, const float* scales, const int* rows);
+void store_activation_block(PackedActivations& dest, int row, int group,
+                            const int8_t* values, float scale);
+
+// Raw activation submatrix starts on a four-row tile boundary; n_begin is
+// divisible by 8. Used by MoE output-column tasks without copying weights.
+void gemm_view(int m, int n, int k, const int8_t* values, const float* scales,
+               const PackedWeights& b, int n_begin, float* c, int ldc,
+               Kernel kernel = Kernel::Optimized);
 
 // Allocation-free, single-threaded compute. Caller can partition independent
 // panels/experts across its existing NUMA pool. Output uses ldc >= N.

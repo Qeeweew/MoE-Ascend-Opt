@@ -1,8 +1,8 @@
 # MXFP4 × INT8 CPU GEMM 初版
 
-分支：`feat/mxfp4-int8-gemm`。范围是独立单核 GEMM 和实验性 Torch 入口，
-尚未接入 DeepSeek V4.1 的专家调度、SwiGLU 或 NPU/CPU 双路径。
-SGLang、sgl-kernel-npu 和既有 Q4/Q8 路径均未修改。
+分支：`feat/mxfp4-int8-gemm`。本文记录初版独立单核 GEMM 的设计和基准；
+后续已实现完整专家调度、SwiGLU、模型 TP 和 NPU Graph 桥接，见
+[完整 CPU MoE](mxfp4_cpu_moe.md)。SGLang 与 sgl-kernel-npu 源码保持原样。
 
 ## 数值路径
 
@@ -14,6 +14,7 @@ SGLang、sgl-kernel-npu 和既有 Q4/Q8 路径均未修改。
    `[0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12]`。
 3. 每组计算 `dot32 = Σ qA × LUT(code)`，INT32 累加。
 4. `C += (float(dot32) × sA) × 2^(raw_E8M0-128)`，每组独立缩放并累加到 FP32。
+   当前优化版用带偏置的 SDOT 累加器消除分组 SCVTF/FMUL，公式和回退边界见 MoE 文档。
 
 没有跨组整数 scale 近似，也没有对权重的 scale 做行内重映射。
 最坏 INT32 部分和的绝对值不超过 `32 × 127 × 12 = 48,768`。
@@ -36,7 +37,7 @@ SGLang、sgl-kernel-npu 和既有 Q4/Q8 路径均未修改。
   基线和优化版共用相同的量化结果与已打包权重。
 - 支持任意非负 M/N，K 为正且能被 32 整除；无 batch 上限。
   计算 API 不分配堆内存且不创建线程，便于后续由现有 NUMA 线程池分发。
-  激活量化接口和 Torch wrapper 目前每次分配缓冲。
+  独立 Torch GEMM wrapper 每次分配缓冲；完整 MoE 路径复用 scratch。
 
 ## 复现
 

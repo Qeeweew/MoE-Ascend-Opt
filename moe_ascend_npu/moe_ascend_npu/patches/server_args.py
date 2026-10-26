@@ -43,9 +43,9 @@ def _add_moe_offload_args(parser: argparse.ArgumentParser) -> None:
         "--moe-offload-quant-type",
         type=str,
         default="q8_0",
-        choices=["q8_0", "q4_0"],
+        choices=["q8_0", "q4_0", "mxfp4"],
         help='Quantization type for MoE offload. "q8_0" = online Int8; '
-        '"q4_0" = pre-quantized Int4 (compressed-tensors format).',
+        '"q4_0" = pre-quantized Int4; "mxfp4" = packed E2M1/E8M0 experts with INT8 group-32 activations.',
     )
 
 

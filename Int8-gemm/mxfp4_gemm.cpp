@@ -98,27 +98,33 @@ void tile(int groups, const int8_t* a, const float* as,
 }
 
 template<bool Optimized>
-void compute(const PackedActivations& a, const PackedWeights& b, float* c, int ldc) {
-    const int groups = a.k / 32;
-    for (int m = 0; m < a.m;) {
-        const int rows = Optimized && a.m - m >= 8 ? 8 : std::min(4, a.m - m);
-        const auto* ap = a.values.data() + size_t(m) * a.k;
-        const auto* as = a.scales.data() + size_t(m) * groups;
-        for (int n = 0; n < b.n; n += 8) {
-            const auto* bp = b.values.data() + size_t(n / 8) * groups * 128;
-            const auto* bs = b.scales.data() + size_t(n / 8) * groups * 8;
+void compute(int am, int bn, int k, const int8_t* aq, const float* ad,
+             const PackedWeights& b, int n_begin, float* c, int ldc) {
+    const int groups = k / 32;
+    for (int m = 0; m < am;) {
+        const int rows = Optimized && am - m >= 8 ? 8 : std::min(4, am - m);
+        const auto* ap = aq + size_t(m) * k;
+        const auto* as = ad + size_t(m) * groups;
+        for (int n = 0; n < bn; n += 8) {
+            const auto* bp = b.values.data() + size_t((n_begin + n) / 8) * groups * 128;
+            const auto* bs = b.scales.data() + size_t((n_begin + n) / 8) * groups * 8;
             float tail[8 * 8];
-            float* dest = n + 8 <= b.n ? c + size_t(m) * ldc + n : tail;
-            const int stride = n + 8 <= b.n ? ldc : 8;
+            float* dest = n + 8 <= bn ? c + size_t(m) * ldc + n : tail;
+            const int stride = n + 8 <= bn ? ldc : 8;
             if constexpr (Optimized) {
                 switch (rows) {
-                    case 1: tile_rx8_sdot<1>(groups, ap, as, bp, bs, dest, stride); break;
-                    case 2: tile_rx8_sdot<2>(groups, ap, as, bp, bs, dest, stride); break;
-                    case 3: tile_rx8_sdot<3>(groups, ap, as, bp, bs, dest, stride); break;
-                    case 4: tile_rx8_sdot<4>(groups, ap, as, bp, bs, dest, stride); break;
+                    case 1: if (b.biased_dot_safe) tile_rx8_bias_sdot<1>(groups, ap, as, bp, bs, dest, stride); else tile_rx8_sdot<1>(groups, ap, as, bp, bs, dest, stride); break;
+                    case 2: if (b.biased_dot_safe) tile_rx8_bias_sdot<2>(groups, ap, as, bp, bs, dest, stride); else tile_rx8_sdot<2>(groups, ap, as, bp, bs, dest, stride); break;
+                    case 3: if (b.biased_dot_safe) tile_rx8_bias_sdot<3>(groups, ap, as, bp, bs, dest, stride); else tile_rx8_sdot<3>(groups, ap, as, bp, bs, dest, stride); break;
+                    case 4: if (b.biased_dot_safe) tile_rx8_bias_sdot<4>(groups, ap, as, bp, bs, dest, stride); else tile_rx8_sdot<4>(groups, ap, as, bp, bs, dest, stride); break;
                     case 8:
-                        tile_8x4_sdot(groups, ap, as, bp, bs, dest, stride);
-                        tile_8x4_sdot(groups, ap, as, bp + 16, bs + 4, dest + 4, stride);
+                        if (b.biased_dot_safe) {
+                            tile_8x4_bias_sdot(groups, ap, as, bp, bs, dest, stride);
+                            tile_8x4_bias_sdot(groups, ap, as, bp + 16, bs + 4, dest + 4, stride);
+                        } else {
+                            tile_8x4_sdot(groups, ap, as, bp, bs, dest, stride);
+                            tile_8x4_sdot(groups, ap, as, bp + 16, bs + 4, dest + 4, stride);
+                        }
                         break;
                 }
             } else switch (rows) {
@@ -129,7 +135,7 @@ void compute(const PackedActivations& a, const PackedWeights& b, float* c, int l
             }
             if (dest == tail)
                 for (int r = 0; r < rows; ++r)
-                    std::copy_n(tail + r * 8, b.n - n, c + size_t(m + r) * ldc + n);
+                    std::copy_n(tail + r * 8, bn - n, c + size_t(m + r) * ldc + n);
         }
         m += rows;
     }
@@ -137,8 +143,13 @@ void compute(const PackedActivations& a, const PackedWeights& b, float* c, int l
 }  // namespace
 
 PackedWeights pack_weights(int n, int k, const uint8_t* values, const uint8_t* scales) {
+    return pack_weights_strided(n, k, values, scales, k / 2, k / 32);
+}
+
+PackedWeights pack_weights_strided(int n, int k, const uint8_t* values, const uint8_t* scales,
+                                   int value_stride, int scale_stride) {
     check_k(k);
-    if (n < 0 || (n && (!values || !scales)))
+    if (n < 0 || value_stride < k / 2 || scale_stride < k / 32 || (n && (!values || !scales)))
         throw std::invalid_argument("invalid MXFP4 weight input");
     PackedWeights out;
     out.n = n;
@@ -152,13 +163,14 @@ PackedWeights pack_weights(int n, int k, const uint8_t* values, const uint8_t* s
             for (int j = 0; j < 8; ++j) {
                 const size_t row = p * 8 + j;
                 const size_t off = p * groups + g;
-                out.scales[off * 8 + j] = row < size_t(n)
-                    ? half_e8m0_bf16(scales[row * groups + g]) : 0;
+                const uint8_t e = row < size_t(n) ? scales[row * scale_stride + g] : 127;
+                out.biased_dot_safe &= e >= 2 && e <= 232;
+                out.scales[off * 8 + j] = row < size_t(n) ? half_e8m0_bf16(e) : 0;
                 for (int step = 0; step < 4; ++step)
                     for (int i = 0; i < 4; ++i) {
                         auto code = [&](int kk) {
                             return row < size_t(n)
-                                ? (values[row * (k / 2) + kk / 2] >> (4 * (kk % 2))) & 15 : 0;
+                                ? (values[row * value_stride + kk / 2] >> (4 * (kk % 2))) & 15 : 0;
                         };
                         out.values[off * 128 + step * 32 + j * 4 + i] =
                             uint8_t(code(g * 32 + step * 8 + i) |
@@ -214,7 +226,56 @@ void gemm(const PackedActivations& a, const PackedWeights& b, float* c, int ldc,
         b.values.size() != panels * (b.k / 32) * 128 || b.scales.size() != panels * (b.k / 32) * 8)
         throw std::invalid_argument("invalid MXFP4 packed buffer sizes");
     if (!a.m || !b.n) return;
-    if (kernel == Kernel::Baseline) compute<false>(a, b, c, ldc);
-    else compute<true>(a, b, c, ldc);
+    gemm_view(a.m, b.n, a.k, a.values.data(), a.scales.data(), b, 0, c, ldc, kernel);
+}
+
+void gemm_view(int m, int n, int k, const int8_t* aq, const float* ad,
+               const PackedWeights& b, int n_begin, float* c, int ldc, Kernel kernel) {
+    if (m < 0 || n < 0 || k != b.k || n_begin < 0 || n_begin % 8 ||
+        n > b.n - n_begin || ldc < n) throw std::invalid_argument("invalid MXFP4 GEMM view");
+    if (!m || !n) return;
+    if (kernel == Kernel::Baseline) compute<false>(m, n, k, aq, ad, b, n_begin, c, ldc);
+    else compute<true>(m, n, k, aq, ad, b, n_begin, c, ldc);
+}
+
+void resize_activations(PackedActivations& a, int m, int k) {
+    check_k(k);
+    if (m < 0) throw std::invalid_argument("negative activation rows");
+    a.m = m; a.k = k;
+    const size_t padded = size_t(m) + (m % 4 == 3);
+    a.values.resize(padded * k);
+    a.scales.resize(padded * (k / 32));
+}
+
+void quantize_block32(const float* x, int8_t* q, float* scale) {
+    float32x4_t v[8];
+    auto maximum = vdupq_n_f32(0);
+    for (int j = 0; j < 8; ++j) {
+        v[j] = vld1q_f32(x + j * 4);
+        maximum = vmaxq_f32(maximum, vabsq_f32(v[j]));
+    }
+    *scale = vmaxvq_f32(maximum) / 127.f;
+    const float inv = *scale == 0 ? 0 : 1.f / *scale;
+    for (int j = 0; j < 8; j += 2) {
+        const auto q0 = vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v[j], inv)));
+        const auto q1 = vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v[j + 1], inv)));
+        vst1_s8(q + j * 4, vqmovn_s16(vcombine_s16(q0, q1)));
+    }
+}
+
+void store_activation_block(PackedActivations& a, int row, int g, const int8_t* q, float d) {
+    const int tile = row / 4 * 4, rows = std::min(4, a.m - tile), s = storage_rows(rows);
+    a.scales[size_t(tile) * (a.k / 32) + g * s + row % 4] = d;
+    for (int j = 0; j < 8; ++j)
+        std::memcpy(a.values.data() + size_t(tile) * a.k + g * s * 32 + j * s * 4 + row % 4 * 4,
+                    q + j * 4, 4);
+}
+
+void pack_quantized_rows(PackedActivations& a, int m, int k, const int8_t* q, const float* d, const int* rows) {
+    resize_activations(a, m, k);
+    for (int r = 0; r < m; ++r)
+        for (int g = 0; g < k / 32; ++g)
+            store_activation_block(a, r, g, q + size_t(rows[r]) * k + g * 32,
+                                   d[size_t(rows[r]) * (k / 32) + g]);
 }
 }  // namespace mxfp4

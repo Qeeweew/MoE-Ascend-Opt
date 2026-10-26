@@ -44,10 +44,16 @@ def _transpose_and_repack_int4(weight_packed: torch.Tensor) -> torch.Tensor:
 
 
 def apply():
-    from sglang.srt.hardware_backend.npu.quantization.fused_moe_method_npu import (
-        NPUW4A16Int4DynamicMoEMethod,
-        npu_fused_experts,
-    )
+    try:
+        from sglang.srt.hardware_backend.npu.quantization.fused_moe_method_npu import (
+            NPUW4A16Int4DynamicMoEMethod,
+            npu_fused_experts,
+        )
+    except ModuleNotFoundError as exc:
+        if exc.name != "sglang.srt.hardware_backend.npu.quantization.fused_moe_method_npu":
+            raise
+        logger.info("Legacy fused WNA16 interface absent; retaining upstream WNA16 implementation")
+        return
     from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
     from moe_ascend_npu.kernels import ensure_kernels_loaded
