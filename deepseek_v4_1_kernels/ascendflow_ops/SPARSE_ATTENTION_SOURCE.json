@@ -1,0 +1,22 @@
+{
+  "origin_repository": "/root/workspace/xdsl-910b/AscendFlow",
+  "origin_commit": "7b3d0798a77593fb405165ff390aead8e02c47dd",
+  "files": [
+    {
+      "origin_path": "examples/sparse_attention/attention.py",
+      "origin_sha256": "2baa7462803b06189254ef2edb87856266022201dca4bb15e2c006d0b73f773c",
+      "local_path": "ascendflow_ops/sparse_attention.py",
+      "copied_sha256": "7bd8fbb48caff941c70e318b5bd9d2f9b306752317225f83346eff44e4ffd626"
+    },
+    {
+      "origin_path": "examples/sparse_attention/gather.py",
+      "origin_sha256": "5af303cfad5ff9190ff3955f4d295b60a21ef6c9a57bb366dbf268b960ee4ccd",
+      "local_path": "ascendflow_ops/attention_gather.py",
+      "copied_sha256": "5af303cfad5ff9190ff3955f4d295b60a21ef6c9a57bb366dbf268b960ee4ccd"
+    }
+  ],
+  "local_changes": [
+    "Replace examples.sparse_attention.gather import with local attention_gather import."
+  ],
+  "ownership": "Local V4.1 operator policy; AscendFlow is only the compiler/runtime dependency."
+}

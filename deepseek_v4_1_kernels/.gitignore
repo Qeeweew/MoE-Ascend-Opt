@@ -1,0 +1,5 @@
+.venv/
+build/
+runs/
+.pytest_cache/
+.ruff_cache/

@@ -1,0 +1,16 @@
+{
+  "physical_device": 2,
+  "requests": 6,
+  "gamma": 6,
+  "budget": 18,
+  "graph_calls": 6,
+  "skipped_initial_graph_calls": 3,
+  "tasks_per_call": 2,
+  "ai_cpu_tasks_per_call": 0,
+  "prepare_task_median_us": 3.09,
+  "finish_task_median_us": 17.992,
+  "all_task_sum_median_us": 21.252000000000002,
+  "source_collection": "/tmp/dspark-schedule-native-msprof/PROF_000001_20261026140217625_03131128MAJNQBDJ",
+  "scope": "separate msprof run; actual device tasks, not event/host latency",
+  "library_sha256": "172dfdd43eaea06c04ac508b4e795e6f938edd0046c01f056509bfabf95bb783"
+}

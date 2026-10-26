@@ -1,0 +1,40 @@
+{
+  "repository": "vllm-project/vllm-ascend",
+  "commit": "2581a69bcc16ee6af56e72985a15799bb5f61808",
+  "files": {
+    "arch22/quant_lightning_indexer_v2_common_arch22.h": {
+      "source": "csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_common_arch22.h",
+      "sha256": "f86f4f6d32001b78800a4e1a6d42c5e8bc0d31e7d40a6f3c9c3ef8d9af726c1a"
+    },
+    "arch22/quant_lightning_indexer_v2_service_vector_arch22.h": {
+      "source": "csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_service_vector_arch22.h",
+      "sha256": "fcddf4e682e5c742f1190dbe673da909bcdf745dbd6dc1cb66f700fa9b41b8a8"
+    },
+    "arch22/quant_lightning_indexer_v2_vector.h": {
+      "source": "csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_vector.h",
+      "sha256": "3fcfa7a0f8ace8f4197e4e295992e0c93ba167e9421bcb9cea55f42a3c8ced29"
+    },
+    "arch22/quant_lightning_indexer_v2_service_cube_arch22.h": {
+      "source": "csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_service_cube_arch22.h",
+      "sha256": "2b586bb8c894fbb0ea6887c7d0bd69332f2ab54570294ee6f407ecf346296352"
+    },
+    "arch22/quant_lightning_indexer_v2_kernel_arch22.h": {
+      "source": "csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_kernel_arch22.h",
+      "sha256": "d35c26e6cb781aebad163a2c85cbd84f68c7c838ebe5ef9f67e6a42777949df6"
+    },
+    "quant_lightning_indexer_v2_metadata.h": {
+      "source": "csrc/attention/quant_lightning_indexer_v2/op_kernel/quant_lightning_indexer_v2_metadata.h",
+      "sha256": "f3043643f0ec20a17cda6f0a72a7e1c3dce4470b8cddbc06e56b7a035d5bdd56"
+    }
+  },
+  "policy": "Unmodified arch22 arithmetic headers; local standalone TND/PA wrapper and host scheduler are separate.",
+  "derived_scheduler": {
+    "quant_lightning_indexer_v2_metadata_aicpu.cpp": "0a5d159d32d46d04c28f4de67c26933afb5cd8ce706808ba2ea5e05063e893e8",
+    "quant_lightning_indexer_v2_metadata_aicpu.h": "2c4e222e027c2157f02533cf05cf9cca6459eeea0a242c17e4cada53e072c6c7"
+  },
+  "scheduler_changes": [
+    "Removed AICPU context, registration and general input validation; added validated host-array entry.",
+    "Fixed 910B, H32/D128, TND/PA_BBND, causal and ratio1/2; upstream scheduling methods copied.",
+    "Kept arch22 supportFd=false as in upstream; no unverified split-K reduction."
+  ]
+}

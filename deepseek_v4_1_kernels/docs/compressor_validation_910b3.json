@@ -1,0 +1,1028 @@
+{
+  "status": "passed",
+  "physical": 4,
+  "cases": [
+    {
+      "case": "C1/M0/prefix0/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/M0/prefix0/accept0"
+    },
+    {
+      "case": "C1/M0/prefix1/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/M0/prefix1/accept0"
+    },
+    {
+      "case": "C1/M0/prefix127/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/M0/prefix127/accept0"
+    },
+    {
+      "case": "C1/M1/prefix0/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/M1/prefix0/accept0"
+    },
+    {
+      "case": "C1/M1/prefix0/accept1"
+    },
+    {
+      "case": "C1/M1/prefix1/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/M1/prefix1/accept0"
+    },
+    {
+      "case": "C1/M1/prefix1/accept1"
+    },
+    {
+      "case": "C1/M1/prefix127/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/M1/prefix127/accept0"
+    },
+    {
+      "case": "C1/M1/prefix127/accept1"
+    },
+    {
+      "case": "C1/M2/prefix0/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/M2/prefix0/accept0"
+    },
+    {
+      "case": "C1/M2/prefix0/accept1"
+    },
+    {
+      "case": "C1/M2/prefix0/accept2"
+    },
+    {
+      "case": "C1/M2/prefix1/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 1
+    },
+    {
+      "case": "C1/M2/prefix1/accept0"
+    },
+    {
+      "case": "C1/M2/prefix1/accept1"
+    },
+    {
+      "case": "C1/M2/prefix1/accept2"
+    },
+    {
+      "case": "C1/M2/prefix127/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/M2/prefix127/accept0"
+    },
+    {
+      "case": "C1/M2/prefix127/accept1"
+    },
+    {
+      "case": "C1/M2/prefix127/accept2"
+    },
+    {
+      "case": "C1/M3/prefix0/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/M3/prefix0/accept0"
+    },
+    {
+      "case": "C1/M3/prefix0/accept1"
+    },
+    {
+      "case": "C1/M3/prefix0/accept3"
+    },
+    {
+      "case": "C1/M3/prefix1/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/M3/prefix1/accept0"
+    },
+    {
+      "case": "C1/M3/prefix1/accept1"
+    },
+    {
+      "case": "C1/M3/prefix1/accept3"
+    },
+    {
+      "case": "C1/M3/prefix127/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/M3/prefix127/accept0"
+    },
+    {
+      "case": "C1/M3/prefix127/accept1"
+    },
+    {
+      "case": "C1/M3/prefix127/accept3"
+    },
+    {
+      "case": "C1/M4/prefix0/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 1
+    },
+    {
+      "case": "C1/M4/prefix0/accept0"
+    },
+    {
+      "case": "C1/M4/prefix0/accept2"
+    },
+    {
+      "case": "C1/M4/prefix0/accept4"
+    },
+    {
+      "case": "C1/M4/prefix1/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/M4/prefix1/accept0"
+    },
+    {
+      "case": "C1/M4/prefix1/accept2"
+    },
+    {
+      "case": "C1/M4/prefix1/accept4"
+    },
+    {
+      "case": "C1/M4/prefix127/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 1
+    },
+    {
+      "case": "C1/M4/prefix127/accept0"
+    },
+    {
+      "case": "C1/M4/prefix127/accept2"
+    },
+    {
+      "case": "C1/M4/prefix127/accept4"
+    },
+    {
+      "case": "C1/M5/prefix0/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 2
+    },
+    {
+      "case": "C1/M5/prefix0/accept0"
+    },
+    {
+      "case": "C1/M5/prefix0/accept2"
+    },
+    {
+      "case": "C1/M5/prefix0/accept5"
+    },
+    {
+      "case": "C1/M5/prefix1/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/M5/prefix1/accept0"
+    },
+    {
+      "case": "C1/M5/prefix1/accept2"
+    },
+    {
+      "case": "C1/M5/prefix1/accept5"
+    },
+    {
+      "case": "C1/M5/prefix127/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 1
+    },
+    {
+      "case": "C1/M5/prefix127/accept0"
+    },
+    {
+      "case": "C1/M5/prefix127/accept2"
+    },
+    {
+      "case": "C1/M5/prefix127/accept5"
+    },
+    {
+      "case": "C1/M6/prefix0/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/M6/prefix0/accept0"
+    },
+    {
+      "case": "C1/M6/prefix0/accept3"
+    },
+    {
+      "case": "C1/M6/prefix0/accept6"
+    },
+    {
+      "case": "C1/M6/prefix1/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/M6/prefix1/accept0"
+    },
+    {
+      "case": "C1/M6/prefix1/accept3"
+    },
+    {
+      "case": "C1/M6/prefix1/accept6"
+    },
+    {
+      "case": "C1/M6/prefix127/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/M6/prefix127/accept0"
+    },
+    {
+      "case": "C1/M6/prefix127/accept3"
+    },
+    {
+      "case": "C1/M6/prefix127/accept6"
+    },
+    {
+      "case": "C1/M7/prefix0/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 1
+    },
+    {
+      "case": "C1/M7/prefix0/accept0"
+    },
+    {
+      "case": "C1/M7/prefix0/accept3"
+    },
+    {
+      "case": "C1/M7/prefix0/accept7"
+    },
+    {
+      "case": "C1/M7/prefix1/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/M7/prefix1/accept0"
+    },
+    {
+      "case": "C1/M7/prefix1/accept3"
+    },
+    {
+      "case": "C1/M7/prefix1/accept7"
+    },
+    {
+      "case": "C1/M7/prefix127/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/M7/prefix127/accept0"
+    },
+    {
+      "case": "C1/M7/prefix127/accept3"
+    },
+    {
+      "case": "C1/M7/prefix127/accept7"
+    },
+    {
+      "case": "C1/M8/prefix0/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/M8/prefix0/accept0"
+    },
+    {
+      "case": "C1/M8/prefix0/accept4"
+    },
+    {
+      "case": "C1/M8/prefix0/accept8"
+    },
+    {
+      "case": "C1/M8/prefix1/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/M8/prefix1/accept0"
+    },
+    {
+      "case": "C1/M8/prefix1/accept4"
+    },
+    {
+      "case": "C1/M8/prefix1/accept8"
+    },
+    {
+      "case": "C1/M8/prefix127/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 1
+    },
+    {
+      "case": "C1/M8/prefix127/accept0"
+    },
+    {
+      "case": "C1/M8/prefix127/accept4"
+    },
+    {
+      "case": "C1/M8/prefix127/accept8"
+    },
+    {
+      "case": "C1/M33/prefix0/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 4
+    },
+    {
+      "case": "C1/M33/prefix0/accept0"
+    },
+    {
+      "case": "C1/M33/prefix0/accept16"
+    },
+    {
+      "case": "C1/M33/prefix0/accept33"
+    },
+    {
+      "case": "C1/M33/prefix1/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 5
+    },
+    {
+      "case": "C1/M33/prefix1/accept0"
+    },
+    {
+      "case": "C1/M33/prefix1/accept16"
+    },
+    {
+      "case": "C1/M33/prefix1/accept33"
+    },
+    {
+      "case": "C1/M33/prefix127/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 6
+    },
+    {
+      "case": "C1/M33/prefix127/accept0"
+    },
+    {
+      "case": "C1/M33/prefix127/accept16"
+    },
+    {
+      "case": "C1/M33/prefix127/accept33"
+    },
+    {
+      "case": "C1/M257/prefix0/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 59
+    },
+    {
+      "case": "C1/M257/prefix0/accept0"
+    },
+    {
+      "case": "C1/M257/prefix0/accept128"
+    },
+    {
+      "case": "C1/M257/prefix0/accept257"
+    },
+    {
+      "case": "C1/M257/prefix1/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 48
+    },
+    {
+      "case": "C1/M257/prefix1/accept0"
+    },
+    {
+      "case": "C1/M257/prefix1/accept128"
+    },
+    {
+      "case": "C1/M257/prefix1/accept257"
+    },
+    {
+      "case": "C1/M257/prefix127/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 59
+    },
+    {
+      "case": "C1/M257/prefix127/accept0"
+    },
+    {
+      "case": "C1/M257/prefix127/accept128"
+    },
+    {
+      "case": "C1/M257/prefix127/accept257"
+    },
+    {
+      "case": "C2/M0/prefix0/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C2/M0/prefix0/accept0"
+    },
+    {
+      "case": "C2/M0/prefix1/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C2/M0/prefix1/accept0"
+    },
+    {
+      "case": "C2/M0/prefix127/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C2/M0/prefix127/accept0"
+    },
+    {
+      "case": "C2/M1/prefix0/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C2/M1/prefix0/accept0"
+    },
+    {
+      "case": "C2/M1/prefix0/accept1"
+    },
+    {
+      "case": "C2/M1/prefix1/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C2/M1/prefix1/accept0"
+    },
+    {
+      "case": "C2/M1/prefix1/accept1"
+    },
+    {
+      "case": "C2/M1/prefix127/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C2/M1/prefix127/accept0"
+    },
+    {
+      "case": "C2/M1/prefix127/accept1"
+    },
+    {
+      "case": "C2/M2/prefix0/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C2/M2/prefix0/accept0"
+    },
+    {
+      "case": "C2/M2/prefix0/accept1"
+    },
+    {
+      "case": "C2/M2/prefix0/accept2"
+    },
+    {
+      "case": "C2/M2/prefix1/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C2/M2/prefix1/accept0"
+    },
+    {
+      "case": "C2/M2/prefix1/accept1"
+    },
+    {
+      "case": "C2/M2/prefix1/accept2"
+    },
+    {
+      "case": "C2/M2/prefix127/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C2/M2/prefix127/accept0"
+    },
+    {
+      "case": "C2/M2/prefix127/accept1"
+    },
+    {
+      "case": "C2/M2/prefix127/accept2"
+    },
+    {
+      "case": "C2/M3/prefix0/prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C2/M3/prefix0/accept0"
+    },
+    {
+      "case": "C2/M3/prefix0/accept1"
+    },
+    {
+      "case": "C2/M3/prefix0/accept3"
+    },
+    {
+      "case": "C2/M3/prefix1/prepare",
+      "pool_max_abs": 1.1920928955078125e-07,
+      "norm_bf16_mismatches": 1
+    },
+    {
+      "case": "C2/M3/prefix1/accept0"
+    },
+    {
+      "case": "C2/M3/prefix1/accept1"
+    },
+    {
+      "case": "C2/M3/prefix1/accept3"
+    },
+    {
+      "case": "C2/M3/prefix127/prepare",
+      "pool_max_abs": 1.1920928955078125e-07,
+      "norm_bf16_mismatches": 2
+    },
+    {
+      "case": "C2/M3/prefix127/accept0"
+    },
+    {
+      "case": "C2/M3/prefix127/accept1"
+    },
+    {
+      "case": "C2/M3/prefix127/accept3"
+    },
+    {
+      "case": "C2/M4/prefix0/prepare",
+      "pool_max_abs": 1.1920928955078125e-07,
+      "norm_bf16_mismatches": 1
+    },
+    {
+      "case": "C2/M4/prefix0/accept0"
+    },
+    {
+      "case": "C2/M4/prefix0/accept2"
+    },
+    {
+      "case": "C2/M4/prefix0/accept4"
+    },
+    {
+      "case": "C2/M4/prefix1/prepare",
+      "pool_max_abs": 2.384185791015625e-07,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C2/M4/prefix1/accept0"
+    },
+    {
+      "case": "C2/M4/prefix1/accept2"
+    },
+    {
+      "case": "C2/M4/prefix1/accept4"
+    },
+    {
+      "case": "C2/M4/prefix127/prepare",
+      "pool_max_abs": 1.1920928955078125e-07,
+      "norm_bf16_mismatches": 1
+    },
+    {
+      "case": "C2/M4/prefix127/accept0"
+    },
+    {
+      "case": "C2/M4/prefix127/accept2"
+    },
+    {
+      "case": "C2/M4/prefix127/accept4"
+    },
+    {
+      "case": "C2/M5/prefix0/prepare",
+      "pool_max_abs": 1.1920928955078125e-07,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C2/M5/prefix0/accept0"
+    },
+    {
+      "case": "C2/M5/prefix0/accept2"
+    },
+    {
+      "case": "C2/M5/prefix0/accept5"
+    },
+    {
+      "case": "C2/M5/prefix1/prepare",
+      "pool_max_abs": 2.384185791015625e-07,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C2/M5/prefix1/accept0"
+    },
+    {
+      "case": "C2/M5/prefix1/accept2"
+    },
+    {
+      "case": "C2/M5/prefix1/accept5"
+    },
+    {
+      "case": "C2/M5/prefix127/prepare",
+      "pool_max_abs": 1.1920928955078125e-07,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C2/M5/prefix127/accept0"
+    },
+    {
+      "case": "C2/M5/prefix127/accept2"
+    },
+    {
+      "case": "C2/M5/prefix127/accept5"
+    },
+    {
+      "case": "C2/M6/prefix0/prepare",
+      "pool_max_abs": 1.1920928955078125e-07,
+      "norm_bf16_mismatches": 1
+    },
+    {
+      "case": "C2/M6/prefix0/accept0"
+    },
+    {
+      "case": "C2/M6/prefix0/accept3"
+    },
+    {
+      "case": "C2/M6/prefix0/accept6"
+    },
+    {
+      "case": "C2/M6/prefix1/prepare",
+      "pool_max_abs": 1.1920928955078125e-07,
+      "norm_bf16_mismatches": 1
+    },
+    {
+      "case": "C2/M6/prefix1/accept0"
+    },
+    {
+      "case": "C2/M6/prefix1/accept3"
+    },
+    {
+      "case": "C2/M6/prefix1/accept6"
+    },
+    {
+      "case": "C2/M6/prefix127/prepare",
+      "pool_max_abs": 2.384185791015625e-07,
+      "norm_bf16_mismatches": 1
+    },
+    {
+      "case": "C2/M6/prefix127/accept0"
+    },
+    {
+      "case": "C2/M6/prefix127/accept3"
+    },
+    {
+      "case": "C2/M6/prefix127/accept6"
+    },
+    {
+      "case": "C2/M7/prefix0/prepare",
+      "pool_max_abs": 1.1920928955078125e-07,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C2/M7/prefix0/accept0"
+    },
+    {
+      "case": "C2/M7/prefix0/accept3"
+    },
+    {
+      "case": "C2/M7/prefix0/accept7"
+    },
+    {
+      "case": "C2/M7/prefix1/prepare",
+      "pool_max_abs": 2.384185791015625e-07,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C2/M7/prefix1/accept0"
+    },
+    {
+      "case": "C2/M7/prefix1/accept3"
+    },
+    {
+      "case": "C2/M7/prefix1/accept7"
+    },
+    {
+      "case": "C2/M7/prefix127/prepare",
+      "pool_max_abs": 2.384185791015625e-07,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C2/M7/prefix127/accept0"
+    },
+    {
+      "case": "C2/M7/prefix127/accept3"
+    },
+    {
+      "case": "C2/M7/prefix127/accept7"
+    },
+    {
+      "case": "C2/M8/prefix0/prepare",
+      "pool_max_abs": 2.384185791015625e-07,
+      "norm_bf16_mismatches": 2
+    },
+    {
+      "case": "C2/M8/prefix0/accept0"
+    },
+    {
+      "case": "C2/M8/prefix0/accept4"
+    },
+    {
+      "case": "C2/M8/prefix0/accept8"
+    },
+    {
+      "case": "C2/M8/prefix1/prepare",
+      "pool_max_abs": 2.384185791015625e-07,
+      "norm_bf16_mismatches": 1
+    },
+    {
+      "case": "C2/M8/prefix1/accept0"
+    },
+    {
+      "case": "C2/M8/prefix1/accept4"
+    },
+    {
+      "case": "C2/M8/prefix1/accept8"
+    },
+    {
+      "case": "C2/M8/prefix127/prepare",
+      "pool_max_abs": 2.384185791015625e-07,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C2/M8/prefix127/accept0"
+    },
+    {
+      "case": "C2/M8/prefix127/accept4"
+    },
+    {
+      "case": "C2/M8/prefix127/accept8"
+    },
+    {
+      "case": "C2/M33/prefix0/prepare",
+      "pool_max_abs": 2.384185791015625e-07,
+      "norm_bf16_mismatches": 3
+    },
+    {
+      "case": "C2/M33/prefix0/accept0"
+    },
+    {
+      "case": "C2/M33/prefix0/accept16"
+    },
+    {
+      "case": "C2/M33/prefix0/accept33"
+    },
+    {
+      "case": "C2/M33/prefix1/prepare",
+      "pool_max_abs": 2.384185791015625e-07,
+      "norm_bf16_mismatches": 4
+    },
+    {
+      "case": "C2/M33/prefix1/accept0"
+    },
+    {
+      "case": "C2/M33/prefix1/accept16"
+    },
+    {
+      "case": "C2/M33/prefix1/accept33"
+    },
+    {
+      "case": "C2/M33/prefix127/prepare",
+      "pool_max_abs": 2.384185791015625e-07,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C2/M33/prefix127/accept0"
+    },
+    {
+      "case": "C2/M33/prefix127/accept16"
+    },
+    {
+      "case": "C2/M33/prefix127/accept33"
+    },
+    {
+      "case": "C2/M257/prefix0/prepare",
+      "pool_max_abs": 4.76837158203125e-07,
+      "norm_bf16_mismatches": 25
+    },
+    {
+      "case": "C2/M257/prefix0/accept0"
+    },
+    {
+      "case": "C2/M257/prefix0/accept128"
+    },
+    {
+      "case": "C2/M257/prefix0/accept257"
+    },
+    {
+      "case": "C2/M257/prefix1/prepare",
+      "pool_max_abs": 2.384185791015625e-07,
+      "norm_bf16_mismatches": 26
+    },
+    {
+      "case": "C2/M257/prefix1/accept0"
+    },
+    {
+      "case": "C2/M257/prefix1/accept128"
+    },
+    {
+      "case": "C2/M257/prefix1/accept257"
+    },
+    {
+      "case": "C2/M257/prefix127/prepare",
+      "pool_max_abs": 4.76837158203125e-07,
+      "norm_bf16_mismatches": 21
+    },
+    {
+      "case": "C2/M257/prefix127/accept0"
+    },
+    {
+      "case": "C2/M257/prefix127/accept128"
+    },
+    {
+      "case": "C2/M257/prefix127/accept257"
+    },
+    {
+      "case": "C1/M33/prefix0/split-invariance"
+    },
+    {
+      "case": "C1/M33/prefix1/split-invariance"
+    },
+    {
+      "case": "C1/M33/prefix127/split-invariance"
+    },
+    {
+      "case": "C1/M257/prefix0/split-invariance"
+    },
+    {
+      "case": "C1/M257/prefix1/split-invariance"
+    },
+    {
+      "case": "C1/M257/prefix127/split-invariance"
+    },
+    {
+      "case": "C2/M33/prefix0/split-invariance"
+    },
+    {
+      "case": "C2/M33/prefix1/split-invariance"
+    },
+    {
+      "case": "C2/M33/prefix127/split-invariance"
+    },
+    {
+      "case": "C2/M257/prefix0/split-invariance"
+    },
+    {
+      "case": "C2/M257/prefix1/split-invariance"
+    },
+    {
+      "case": "C2/M257/prefix127/split-invariance"
+    },
+    {
+      "case": "C1/M6/multi-request-graph0"
+    },
+    {
+      "case": "C1/M6/multi-request-graph1"
+    },
+    {
+      "case": "C1/M6/multi-request-graph2"
+    },
+    {
+      "case": "C1/M6/multi-request-graph3"
+    },
+    {
+      "case": "C2/M6/multi-request-graph0"
+    },
+    {
+      "case": "C2/M6/multi-request-graph1"
+    },
+    {
+      "case": "C2/M6/multi-request-graph2"
+    },
+    {
+      "case": "C2/M6/multi-request-graph3"
+    },
+    {
+      "case": "C1/invalid-slot-prepare",
+      "pool_max_abs": 0.0,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C1/invalid-accept-rejected"
+    },
+    {
+      "case": "C1/stale-snapshot-rejected"
+    },
+    {
+      "case": "C2/invalid-slot-prepare",
+      "pool_max_abs": 2.384185791015625e-07,
+      "norm_bf16_mismatches": 0
+    },
+    {
+      "case": "C2/invalid-accept-rejected"
+    },
+    {
+      "case": "C2/stale-snapshot-rejected"
+    }
+  ],
+  "library": "/root/workspace/MoE-Ascend-Opt/deepseek_v4_1_kernels/build/compressor-agent/libdsv41_compressor.so",
+  "library_sha256": "7ef78b743b565d084996c270181cf222fa4e022edf321aeaf228b4e5202cd997",
+  "source_sha256": "b262c7be3c5cea2e5713e83fca080438584ddb4a7fabdfa4f704467d7450d2f2",
+  "health": "+------------------------------------------------------------------------------------------------+\n| npu-smi 25.5.0                   Version: 25.5.0                                               |\n+---------------------------+---------------+----------------------------------------------------+\n| NPU   Name                | Health        | Power(W)    Temp(C)           Hugepages-Usage(page)|\n| Chip                      | Bus-Id        | AICore(%)   Memory-Usage(MB)  HBM-Usage(MB)        |\n+===========================+===============+====================================================+\n| 0     910B3               | OK            | 97.3        34                0    / 0             |\n| 0                         | 0000:C1:00.0  | 0           0    / 0          3570 / 65536         |\n+===========================+===============+====================================================+\n| 1     910B3               | OK            | 91.9        33                0    / 0             |\n| 0                         | 0000:C2:00.0  | 0           0    / 0          3451 / 65536         |\n+===========================+===============+====================================================+\n| 2     910B3               | OK            | 89.0        32                0    / 0             |\n| 0                         | 0000:81:00.0  | 0           0    / 0          3452 / 65536         |\n+===========================+===============+====================================================+\n| 3     910B3               | OK            | 88.9        32                0    / 0             |\n| 0                         | 0000:82:00.0  | 0           0    / 0          3456 / 65536         |\n+===========================+===============+====================================================+\n| 4     910B3               | OK            | 88.4        39                0    / 0             |\n| 0                         | 0000:01:00.0  | 0           0    / 0          3463 / 65536         |\n+===========================+===============+====================================================+\n| 5     910B3               | OK            | 91.7        37                0    / 0             |\n| 0                         | 0000:02:00.0  | 0           0    / 0          3455 / 65536         |\n+===========================+===============+====================================================+\n| 6     910B3               | OK            | 97.8        39                0    / 0             |\n| 0                         | 0000:41:00.0  | 0           0    / 0          3454 / 65536         |\n+===========================+===============+====================================================+\n| 7     910B3               | OK            | 92.0        36                0    / 0             |\n| 0                         | 0000:42:00.0  | 0           0    / 0          3452 / 65536         |\n+===========================+===============+====================================================+\n+---------------------------+---------------+----------------------------------------------------+\n| NPU     Chip              | Process id    | Process name             | Process memory(MB)      |\n+===========================+===============+====================================================+\n| 0       0                 | 2680551       |                          | 124                     |\n+===========================+===============+====================================================+\n| No running processes found in NPU 1                                                            |\n+===========================+===============+====================================================+\n| No running processes found in NPU 2                                                            |\n+===========================+===============+====================================================+\n| No running processes found in NPU 3                                                            |\n+===========================+===============+====================================================+\n| No running processes found in NPU 4                                                            |\n+===========================+===============+====================================================+\n| No running processes found in NPU 5                                                            |\n+===========================+===============+====================================================+\n| No running processes found in NPU 6                                                            |\n+===========================+===============+====================================================+\n| No running processes found in NPU 7                                                            |\n+===========================+===============+====================================================+\n",
+  "abi": 2,
+  "build": {
+    "component": "compressor",
+    "source_sha256": "b262c7be3c5cea2e5713e83fca080438584ddb4a7fabdfa4f704467d7450d2f2",
+    "library": "/root/workspace/MoE-Ascend-Opt/deepseek_v4_1_kernels/build/compressor-agent/libdsv41_compressor.so",
+    "library_sha256": "7ef78b743b565d084996c270181cf222fa4e022edf321aeaf228b4e5202cd997",
+    "command": [
+      "/usr/local/Ascend/cann-9.1.0/tools/bisheng_compiler/bin/bisheng",
+      "-O2",
+      "-fPIC",
+      "-std=c++17",
+      "--npu-arch=dav-2201",
+      "-I/usr/local/Ascend/cann-9.1.0/asc/include",
+      "-I/usr/local/Ascend/cann-9.1.0/include",
+      "-shared",
+      "/root/workspace/MoE-Ascend-Opt/deepseek_v4_1_kernels/native/compressor.asc",
+      "-o",
+      "/root/workspace/MoE-Ascend-Opt/deepseek_v4_1_kernels/build/compressor-agent/libdsv41_compressor.so"
+    ],
+    "seconds": 8.997635833919048,
+    "timeout_s": 300
+  },
+  "references": [
+    {
+      "file": "/root/workspace/sglang-docker/sglang/python/sglang/srt/layers/attention/dsv4/dsv41_sparse.py",
+      "sha256": "e28a2f80dea94ca2705524b770017f75ff201ff4d530bf6e1d1c3366b9e9a778"
+    },
+    {
+      "file": "/root/workspace/sglang-docker/sglang/python/sglang/kernels/ops/attention/dsv4/low_ratio_compress.py",
+      "sha256": "a48322dd03727a5fc6b905588fb7aa4c291150b09139bd4fa190edf7c8b38924"
+    },
+    {
+      "file": "/root/workspace/MoE-Ascend-Opt/reference/vllm-ascend/vllm_ascend/models/deepseek_v41/compressor.py",
+      "sha256": "31516e5ba234e34fa01e73e864fbc88bd6473d4a5274a1d43da8a79bab3cf494"
+    },
+    {
+      "file": "/root/workspace/MoE-Ascend-Opt/reference/vllm-ascend/vllm_ascend/ops/triton/compressor/compressor_triton.py",
+      "sha256": "1c26f996fa91bcd3ae497e1ae33e88a2e0bf38c2e734f8af85baee06492a87ee"
+    },
+    {
+      "file": "/root/workspace/MoE-Ascend-Opt/reference/vllm-ascend/vllm_ascend/ops/triton/c2_ring_metadata.py",
+      "sha256": "f288754cd77f9b5241889f8bc4ff900b3883d17b71754d3a377d24b1f622e8f8"
+    }
+  ],
+  "vllm_ascend_reference_head": "2581a69bcc16ee6af56e72985a15799bb5f61808",
+  "numerics": {
+    "pool": "FP32",
+    "pending": "FP32 copied exactly",
+    "handoff": "pool -> BF16 -> FP32 RMS -> BF16",
+    "rms_eps": 1e-20,
+    "division_refinement": "1 FP32 Newton",
+    "rsqrt_refinement": "1 FP32 Newton",
+    "pool_atol": 2e-06,
+    "pool_rtol": 2e-06,
+    "norm_atol": 0.0001,
+    "norm_rtol": 0.008
+  },
+  "positions": {
+    "positions": "completion token original position, C2 odd",
+    "rope_positions": "RoPE source original position, C2 completion-1 (even)",
+    "invalid": -1,
+    "commit": "returns accepted completion, accepted RoPE source, statuses"
+  },
+  "scope": "independent projected epilogue and transactional state; no projection/RoPE/cache or model integration",
+  "pool_max_abs": 4.76837158203125e-07,
+  "norm_bf16_mismatches_total": 279
+}

@@ -1,0 +1,175 @@
+{
+  "status": "passed",
+  "physical": 4,
+  "seed": 73109,
+  "cases": [
+    {
+      "case": "store_index/i32/signed-endpoints-guarded/graph0"
+    },
+    {
+      "case": "store_index/i32/signed-endpoints-guarded/graph1"
+    },
+    {
+      "case": "store_index/i32/signed-endpoints-guarded/graph2"
+    },
+    {
+      "case": "store_index/i64/signed-endpoints-guarded/graph0"
+    },
+    {
+      "case": "store_index/i64/signed-endpoints-guarded/graph1"
+    },
+    {
+      "case": "store_index/i64/signed-endpoints-guarded/graph2"
+    },
+    {
+      "case": "draft_window/B1S256/eager/count0"
+    },
+    {
+      "case": "draft_window/B1S256/eager/count1"
+    },
+    {
+      "case": "draft_window/B1S256/eager/count2"
+    },
+    {
+      "case": "draft_window/B1S256/eager/count3"
+    },
+    {
+      "case": "draft_window/B1S256/eager/count4"
+    },
+    {
+      "case": "draft_window/B1S256/eager/count5"
+    },
+    {
+      "case": "draft_window/B1S256/eager/count6"
+    },
+    {
+      "case": "draft_window/B1S256/eager/count7"
+    },
+    {
+      "case": "draft_window/B1S256/eager/count8"
+    },
+    {
+      "case": "draft_window/B1S256/eager/count33"
+    },
+    {
+      "case": "draft_window/B1S256/eager/count64"
+    },
+    {
+      "case": "draft_window/B1S256/eager/count126"
+    },
+    {
+      "case": "draft_window/B1S256/eager/count127"
+    },
+    {
+      "case": "draft_window/B1S256/eager/count128"
+    },
+    {
+      "case": "draft_window/B1S256/graph0/prefix0"
+    },
+    {
+      "case": "draft_window/B1S256/graph1/prefix1"
+    },
+    {
+      "case": "draft_window/B1S256/graph2/prefix128"
+    },
+    {
+      "case": "draft_window/B1S256/graph3/prefix255"
+    },
+    {
+      "case": "draft_window/B1S256/graph4/prefix511"
+    },
+    {
+      "case": "draft_window/B4S256/eager/count6"
+    },
+    {
+      "case": "draft_window/B4S256/graph0/prefix0"
+    },
+    {
+      "case": "draft_window/B4S256/graph1/prefix1"
+    },
+    {
+      "case": "draft_window/B4S256/graph2/prefix128"
+    },
+    {
+      "case": "draft_window/B4S256/graph3/prefix255"
+    },
+    {
+      "case": "draft_window/B4S256/graph4/prefix511"
+    },
+    {
+      "case": "draft_window/B43S256/eager/count6"
+    },
+    {
+      "case": "draft_window/B43S256/graph0/prefix0"
+    },
+    {
+      "case": "draft_window/B43S256/graph1/prefix1"
+    },
+    {
+      "case": "draft_window/B43S256/graph2/prefix128"
+    },
+    {
+      "case": "draft_window/B43S256/graph3/prefix255"
+    },
+    {
+      "case": "draft_window/B43S256/graph4/prefix511"
+    },
+    {
+      "case": "draft_window/B1S512/eager/count6"
+    },
+    {
+      "case": "draft_window/B1S512/graph0/prefix0"
+    },
+    {
+      "case": "draft_window/B1S512/graph1/prefix1"
+    },
+    {
+      "case": "draft_window/B1S512/graph2/prefix128"
+    },
+    {
+      "case": "draft_window/B1S512/graph3/prefix255"
+    },
+    {
+      "case": "draft_window/B1S512/graph4/prefix511"
+    },
+    {
+      "case": "draft_window/reject/negative-page"
+    },
+    {
+      "case": "draft_window/reject/out-of-range-page"
+    },
+    {
+      "case": "draft_window/reject/second-page-invalid"
+    },
+    {
+      "case": "draft_window/reject/capacity"
+    },
+    {
+      "case": "draft_window/reject/length-below-query"
+    },
+    {
+      "case": "draft_window/reject/length-above-table"
+    },
+    {
+      "case": "draft_window/reject/negative-query-count"
+    },
+    {
+      "case": "draft_window/empty-no-launch"
+    },
+    {
+      "case": "draft_window/dtype-and-alias-guards"
+    }
+  ],
+  "health": "+------------------------------------------------------------------------------------------------+\n| npu-smi 25.5.0                   Version: 25.5.0                                               |\n+---------------------------+---------------+----------------------------------------------------+\n| NPU   Name                | Health        | Power(W)    Temp(C)           Hugepages-Usage(page)|\n| Chip                      | Bus-Id        | AICore(%)   Memory-Usage(MB)  HBM-Usage(MB)        |\n+===========================+===============+====================================================+\n| 0     910B3               | OK            | 97.6        34                0    / 0             |\n| 0                         | 0000:C1:00.0  | 0           0    / 0          3569 / 65536         |\n+===========================+===============+====================================================+\n| 1     910B3               | OK            | 99.9        34                0    / 0             |\n| 0                         | 0000:C2:00.0  | 0           0    / 0          3452 / 65536         |\n+===========================+===============+====================================================+\n| 2     910B3               | OK            | 98.9        33                0    / 0             |\n| 0                         | 0000:81:00.0  | 0           0    / 0          3500 / 65536         |\n+===========================+===============+====================================================+\n| 3     910B3               | OK            | 97.0        33                0    / 0             |\n| 0                         | 0000:82:00.0  | 0           0    / 0          4043 / 65536         |\n+===========================+===============+====================================================+\n| 4     910B3               | OK            | 88.6        39                0    / 0             |\n| 0                         | 0000:01:00.0  | 0           0    / 0          3464 / 65536         |\n+===========================+===============+====================================================+\n| 5     910B3               | OK            | 91.8        37                0    / 0             |\n| 0                         | 0000:02:00.0  | 0           0    / 0          3455 / 65536         |\n+===========================+===============+====================================================+\n| 6     910B3               | OK            | 97.6        39                0    / 0             |\n| 0                         | 0000:41:00.0  | 0           0    / 0          3454 / 65536         |\n+===========================+===============+====================================================+\n| 7     910B3               | OK            | 92.0        37                0    / 0             |\n| 0                         | 0000:42:00.0  | 0           0    / 0          3452 / 65536         |\n+===========================+===============+====================================================+\n+---------------------------+---------------+----------------------------------------------------+\n| NPU     Chip              | Process id    | Process name             | Process memory(MB)      |\n+===========================+===============+====================================================+\n| 0       0                 | 725928        |                          | 68                      |\n| 0       0                 | 690783        |                          | 92                      |\n+===========================+===============+====================================================+\n| No running processes found in NPU 1                                                            |\n+===========================+===============+====================================================+\n| No running processes found in NPU 2                                                            |\n+===========================+===============+====================================================+\n| 3       0                 | 727083        |                          | 604                     |\n+===========================+===============+====================================================+\n| No running processes found in NPU 4                                                            |\n+===========================+===============+====================================================+\n| No running processes found in NPU 5                                                            |\n+===========================+===============+====================================================+\n| No running processes found in NPU 6                                                            |\n+===========================+===============+====================================================+\n| No running processes found in NPU 7                                                            |\n+===========================+===============+====================================================+\n",
+  "libraries": {
+    "/root/workspace/MoE-Ascend-Opt/deepseek_v4_1_kernels/build/af-draft-window-agent/b1-s256/cache/ec19747e316b90b1c41421452ae1bafb71fbcc97a1822f3f1b33a420d8d2798b/artifact-kz9z75q2/draft_window.so": "10c4c4f0f44ea4306ce8aa2a688839b303db97c67b5268af78958b0c29ee58e7",
+    "/root/workspace/MoE-Ascend-Opt/deepseek_v4_1_kernels/build/af-draft-window-agent/b4-s256/cache/9863911113c07e0fc5f6defb5c1ed8015ed1df959487a4f0e4043eb833212e19/artifact-1k30wbfr/draft_window.so": "b2a7640901fed660f10c72b0790b07a67f51534eef66d24cf840fb84746467fc",
+    "/root/workspace/MoE-Ascend-Opt/deepseek_v4_1_kernels/build/af-draft-window-agent/b43-s256/cache/8ca0e52c3494c6848f1cfda18e8611665a6947e8217bb5dd63576e5facd8e779/artifact-85qlpedv/draft_window.so": "57829ef4ee9055cf2f402121880760a4b143a8804828862785618de16a05321b",
+    "/root/workspace/MoE-Ascend-Opt/deepseek_v4_1_kernels/build/af-draft-window-agent/b1-s512/cache/ee55fc06e892def13dade266e39b0be6b016a6f7ce0901eb118901cb31cf8d36/artifact-swvxnglo/draft_window.so": "b7f87f07510e55aedb234a4b5be37f2ef988088a482357ff44d1274a3886b1a9",
+    "/root/workspace/MoE-Ascend-Opt/deepseek_v4_1_kernels/build/native/cache/draft_window/6c6c5db9c27a30516f3b6d7b209c957deff26fb1de9eddb71e6ece3022d21648/e8a36636b2caa0ed47e2b453a1a84d16b219f696df5cd3ea113eafc6a3192952/libdsv41_draft_window.so": "e8a36636b2caa0ed47e2b453a1a84d16b219f696df5cd3ea113eafc6a3192952",
+    "/root/workspace/MoE-Ascend-Opt/deepseek_v4_1_kernels/build/af-draft-window-agent/i32/store_index_probe.so": "c7310d88a9eaaf23303de18ea3c653ebe70ad63f6d5ef39f620bb01626f3baf4",
+    "/root/workspace/MoE-Ascend-Opt/deepseek_v4_1_kernels/build/af-draft-window-agent/i64/store_index_probe.so": "cf47c7948272755825566e65f7ce133bce80b6b9b655a24bbafe037aa0b748a7"
+  },
+  "dsl_sha256": "86a4da7203440e988880657fcf58cb75237d5a2927372f9af793dde833e12448",
+  "store_index_probe_dsl_sha256": "133d47bec9ccdb4f82ea4675b747cbc668d67f7672bdf27d705e7d3f0a1a6ca4"
+}

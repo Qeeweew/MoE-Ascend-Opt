@@ -1,0 +1,37 @@
+{
+  "physical_device": 2,
+  "phase": "all",
+  "official_source_sha256": "420478eac029ecff9a8914b7df4d7db2fea4f61be9dbafa1cf34b1b890292c06",
+  "native_sha256": "8495a3970006666d9ef4c9d358bf18c161021623ce9058eb9568e8be0fe356fa",
+  "library": "/root/workspace/MoE-Ascend-Opt/deepseek_v4_1_kernels/build/dspark-schedule-agent/cache/dspark_schedule/eb14d93c4296f8f27935e6301850c3e1a257d3818ec7892833052b41d09062d9/172dfdd43eaea06c04ac508b4e795e6f938edd0046c01f056509bfabf95bb783/libdsv41_dspark_schedule.so",
+  "library_sha256": "172dfdd43eaea06c04ac508b4e795e6f938edd0046c01f056509bfabf95bb783",
+  "status": "passed",
+  "numeric_records": 5394,
+  "graph_records": 75,
+  "wrapper_sha256": "1f161193946a7e00db3ae3845797167ef71411091969852ada1dd9a1578780b2",
+  "scope": "standalone native operator; no scheduler/model integration",
+  "corpus": "B0..8/33 x gamma1/6/17; B257/1024 G6; B2049 G1; B2 G65/257; configs/budget/ties/NaNInf/nextafter/subnormal; guards/current stream/Graph",
+  "comparison": "exact INT32 independent Python lexicographic ranking; masked survival bitwise official NPU FP32 Cumprod",
+  "raw_report": {
+    "path": "deepseek_v4_1_kernels/runs/integration/dspark_native.json",
+    "sha256": "7c36fc7a076d6aa7b3742d6b876394db571ca448648ce982e2e66e2f7bb1c997"
+  },
+  "primary_review": {
+    "dspark_native_primary.json": {
+      "status": "passed",
+      "physical_device": 6,
+      "records": 5469,
+      "sha256": "26d377db7218ae99de1697d8c2b91a65795e0b5acaf296a40f3f0633d2dbbd99",
+      "library_sha256": "172dfdd43eaea06c04ac508b4e795e6f938edd0046c01f056509bfabf95bb783"
+    },
+    "dspark_native_gamma5_primary.json": {
+      "status": "passed",
+      "physical_device": 6,
+      "records": 30,
+      "sha256": "21b7b21c8546857f7276ed6cf9ab81d2a21759465d5364a7df66e8a6f3a5574e",
+      "library_sha256": "172dfdd43eaea06c04ac508b4e795e6f938edd0046c01f056509bfabf95bb783"
+    }
+  },
+  "qualification_test_sha256_before_optional_cli": "a891eb8950bfb3d1694c6af26a68e749e324a3072749262c013e295179433031",
+  "current_test_sha256": "a891eb8950bfb3d1694c6af26a68e749e324a3072749262c013e295179433031"
+}

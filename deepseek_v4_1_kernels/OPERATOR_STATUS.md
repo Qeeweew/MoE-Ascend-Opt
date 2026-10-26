@@ -1,0 +1,43 @@
+# V4.1 / 910B 算子交付清单
+
+本阶段交付独立算子、设备验证和串联资格，再进行 SGLang 全链路替换。
+AscendFlow 缺失能力暂用 Ascend C；小型通用编译器特性单独验证。
+下表记录实际证据；全模型生成和任务质量尚未验证。
+
+| 项 | 实现与关键语义 | 当前验证 |
+|---|---|---|
+| INT8 QLI | 固定 arch22、ratio1/2、TopK512、candidate source/consumer | 单算子、空K、canary、Graph和主代理串联通过；[接口](docs/qli.md) |
+| BF16 C0/C1/C2 attention | AscendFlow；window/compressed/sink联合softmax | 独立数值、分页/变长、T6/16/33/257、Graph通过；[接口](docs/ascendflow_ops.md) |
+| RMSNorm / clipped SwiGLU | AscendFlow；FP32统计与Newton修正、主eps1e-20、clamp10 | 主代理102项基础组合通过；D128索引串联通过；scratch按32B对齐 |
+| RoPE / Index quant / scatter | Ascend C；尾64维交错、Q FP16 scale / K FP32 codes、重复slot last-wins | 主代理132数值组+22 cache gather组、边界、canary、Graph通过；[接口](docs/position_quant.md) |
+| C1/C2 compressor | Ascend C ABI2；C2 FP32 pool→BF16 norm、even RoPE anchor、只提交accepted prefix | 主代理272项通过；[接口](docs/compressor.md) |
+| mHC pre/post/head | AscendFlow+Ascend C Sinkhorn；完整FP32 Fn、previous-pre、last-pre head；嵌套UB credit缺陷已修复 | 主代理78项通过；[接口](docs/mhc.md) |
+| Engram host gather | Ascend C；主机E4M3/E8M0→命中行BF16 | 全编码、32项、实际2.06GiB/跨2GiB和Graph通过；[接口](docs/engram.md) |
+| Engram hash/history/gate | Ascend C；真实tokenizer/prime/multipliers、整数hash、accepted commit | 主代理25项+真实model参数通过；独立peer11项通过 |
+| BF16 dense / grouped wo_a | AscendFlow；显式BF16/F32输出、8组4096→1024 | 主代理完整projection/shared测试576项、真实checkpoint剩余投影/Norm120项通过；[接口](docs/projection.md) |
+| shared MLP | BF16 gate/up→clipped SwiGLU→down，独立shared系数 | 三seed/M0..8/33/257、FP64误差预算和Graph通过；见上一项 |
+| dense FP8 loader | Ascend C；32×32 E8M0 scale、有限分块staging | 主代理27项/真实shared w1全量逐位通过；[接口](docs/fp8_weight.md) |
+| Router | Ascend C；sqrtsoftplus、bias仅选集、384/top6与128/top3、renorm×1.5 | 主代理68项、两种Graph通过；[接口](docs/router.md) |
+| CED tail primitives | Ascend C；per-request tail map、BF16/F32/I32/I64 row movement | 主代理142项、canary和Graph通过；[接口](docs/ced.md) |
+| draft window gather | AscendFlow；BF16分页搬运、整数有效长度发布；native仅显式对照 | 动态行数新版本：主代理173项编译器回归、15项通用DMA、52项gather与22项attention串联通过 |
+| draft noncausal attention | AscendFlow；128context+完整draft block、sink一次 | 主代理22项含single-request257/S512与变更输入Graph通过；future可见性辨别用例通过 |
+| DSpark verify预算 | Ascend C；严格FP32 survival、向量排名、position/request稳定平局、32B安全输出 | 主代理5469+30项通过；[接口](docs/dspark_schedule.md) |
+| CPU MXFP4 MoE | 既有packed4bit、group32激活、内部NUMA TP、4×20 worker | 本轮未修改；见外层CPU MoE文档 |
+
+串联资格：
+
+- compressor→accepted even-anchor trig→pre-RoPE Index投影/norm→K量化/cache→QLI→BF16 MLA→inverse RoPE：
+  主代理22项通过，含拒绝全部、跨次pending、bonus完成pair；[记录](runs/integration/compressor_attention_chain.json)。
+- AscendFlow draft gather→AscendFlow非因果 attention：主代理22项通过；
+  [记录](runs/integration/af_draft_attention.json)。
+- mHC→shared/router→post/head、Engram hash→注册host表→wkv→gate→CED：subagent与主代理各64项通过；[主代理记录](runs/integration/mhc_engram_primary.json)。
+- DSpark Markov/confidence、greedy acceptance：主代理4项；官方chain sampler3项；Markov随机drafting11项；committed SWA locations19项，均通过更新输入Graph。
+
+DSpark verify预算排序：专用AscendC替换已完成，subagent与主代理各5469项通过；主代理另验实际gamma5的30项Graph。官方路径4185数值/80组主代理Graph作为基线。6请求×gamma6的Graph区间319.09→23.672µs；msprof仅2个AIV、0AiCPU。见[接口与性能](docs/dspark_schedule.md)。
+
+性能仍存在明确优化项：QLI小T并行和candidate内稀疏QK、mHC FP32小projection、dense大M，以及DSpark预算排序的大请求数O(N²)扫描。
+AscendFlow gather已在对应工作负载与native对照达到设备task中位数相当。逐项报告不等同于峰值MFU或全模型速度。
+完整Engram188.8GiB注册、CPU MoE组合竞争、SGLang BF16 loader/cache owner接线、CED/DSpark
+调度、全模型生成与任务质量属于后续部署集成，不能从本表通过推断完成。
+
+代码边界与测试分组见 [代码结构](docs/code_layout.md) 和 [测试入口](tests/README.md)。

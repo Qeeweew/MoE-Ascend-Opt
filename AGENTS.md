@@ -4,17 +4,88 @@
 `moe_ascend_npu/`：它以 monkey patch 和 `.pth` 自动注入的方式扩展官方
 SGLang，而不维护 SGLang 或 `sgl-kernel-npu` 的源码分叉。
 
+## 当前重点：DeepSeek V4.1 / Ascend 910B
+
+- 优先支持 `/mnt/models/DeepSeek-V4.1-Flash-1017`，目标平台为
+  **Ascend 910B（当前机器为 910B3）+ Kunpeng CPU**。工作范围包括模型加载、
+  NPU 算子适配、CPU MoE 卸载，以及 prefill / decode / NPU Graph 的完整推理链路。
+- 本轮固定政策：主 attention / SWA / C1/C2 KV 为 BF16，Indexer K cache 保留
+  INT8；Engram 表在主机保留 FP8 + E8M0 压缩存储，命中行解码为 BF16；shared
+  experts 独立放 NPU、使用 BF16；其他 FP8 计算改用 BF16，必要的 FP32 统计和状态保留。
+  需要支持 CED，按最后 KV source 确定切点，后半段 prefill 只计算请求窗口尾部。
+  详细实施方案与当前缺口见 `deepseek_v4_1_kernels/IMPLEMENTATION_PLAN.md`。
+- 当前先交付独立算子并测试，再考虑全链路替换：INT8 QLI 直接移植固定版本
+  vllm-ascend 的 arch22 代码，Engram FP8 解码 / host gather 使用 Ascend C
+  （重点参考 asc-devkit），attention 与简单浮点算子使用 AscendFlow。
+  暂不大规模扩展编译器；小 bug / 小通用特性可以修复，确有编译器问题须给最小复现并及时报告。
+  新算子接口只服务 V4.1 / 910B，不承担旧 V4 或其他芯片的兼容工作。
+- 后续独立算子继续补齐；若 AscendFlow 当前缺少必要能力，暂用 Ascend C 显式实现，
+  仍沿用 asc-devkit API 合同、独立数值参考和 Graph 验收，不以此启动大规模编译器扩展。
+- 用户要求算子使用 subagent 并行实现与自测，主代理复核和集成；各代理固定使用
+  分配的物理 NPU，构建与测试产物分目录，避免重编译覆盖其他任务已加载的库。
+  Engram 优先验证注册 host memory 的实际设备读取和性能，不能只凭 API 成功推断可用。
+- 新镜像中的 SGLang 算子兼容性需要逐项确认。先沿实际模型调用路径定位缺失算子、
+  不支持的 dtype / layout 和硬件限制，再实现或替换；不能由上游存在接口或其他
+  Ascend 型号支持该算子，就推断 910B 可用。
+- DeepSeek V4.1 新增的 910B kernel 先独立存放在仓库根目录
+  `deepseek_v4_1_kernels/`，包括按需添加的 Ascend C、Python / Triton 和
+  host launch / tiling 代码。当前使用显式离线按组件/shape增量构建和预编译动态库，
+  产物以不可覆盖路径与原子symlink发布；wheel、算子注册与SGLang接入方式待定，
+  不预先并入 `moe_ascend_npu/`。算子资格见该目录 `OPERATOR_STATUS.md`。
+  调用接口统一在 `ops/`，共享运行逻辑在 `runtime/`，离线构建在 `builders/`；
+  测试组与运行入口见 `deepseek_v4_1_kernels/tests/README.md`。
+- 当前已完成 MXFP4 × INT8 CPU MoE、单 NPU 桥接与部分 SGLang 集成验证，
+  **尚未完成全模型生成和任务质量验证**。单算子通过不能宣称全模型已支持。
+- 既有 Qwen3 W4A16 / 动态专家缓存路径继续保留；它们的已验证边界不能直接
+  套用到 DeepSeek V4.1，MXFP4 路径也不能直接复用 Q4_0 的权重语义。
+
 ## 架构边界
 
-- **不得修改** `sglang` 或 `sgl-kernel-npu` 源码。集成逻辑只能放在
+- **不得修改** `sglang` 或 `sgl-kernel-npu` 源码。现有 `moe_ascend_npu` 的集成逻辑放在
   `moe_ascend_npu/moe_ascend_npu/patches/`；通过 `.pth` 的延迟 bootstrap
   在 NPU 进程导入 SGLang 后生效。
 - `moe_ascend_npu/` 提供 Ascend C W4A16 MoE kernel、Triton Int4 repack 和
-  SGLang 补丁；`Int8-gemm/` 独立构建为 `nanovllm_ext`，提供 ARM NEON / NUMA
-  感知的 CPU MoE 后备。
+  SGLang 补丁（含现有 MXFP4 CPU 卸载接入）；`Int8-gemm/` 独立构建为
+  `nanovllm_ext`，提供 ARM NEON / NUMA 感知的 CPU MoE 后备（含 MXFP4 × INT8）。
+- 保持 NPU Graph 开启，新增 kernel 和桥接必须支持稳定地址与 replay；
+  **不要随意传 `--disable-cuda-graph`**。
+- kernel 不得硬编码 batch-size 上限。“小 batch”描述的是私有化 decode 场景，
+  不是接口限制。
 - 动态专家缓存由 `cache.py`、`expert_cache_method.py` 和 `cache_graph.py`
   实现。它是**固定显存预算的跨层 expert-instance 缓存**，不是 KV Cache
   动态扩容，也不是按层整体换入换出。
+
+## AscendFlow 编译器 worktree
+
+- `AscendFlow/` 是从 `/root/workspace/xdsl-910b/AscendFlow` 创建的独立 Git
+  worktree，分支为 `feat/deepseek-v4-1-910b`，初始提交为 `7b3d079`。
+  编译器改动在该 worktree 内进行，原工作区继续独立开发。
+- 该目录由外层仓库忽略，源码与提交归属 AscendFlow 自身仓库；不将编译器源码
+  复制进 `deepseek_v4_1_kernels/` 或 `moe_ascend_npu/`。
+  新 kernel 已使用独立离线构建；创建 worktree 不代表已完成模型集成。
+- 开发编译器前阅读 `/root/workspace/xdsl-910b/AGENTS.md`，以及当前 worktree
+  `docs/development/` 中的 `README.md`、`compilation-invariants.md`、
+  `source-layout.md` 和相关合同。原说明中的工作区路径按本地实际位置解析。
+  保持唯一 DSL 编译路径与通用编译能力，遵守真实访问、生命周期和有限同步资源合同。
+- 编译器使用独立 Python 环境；参考材料、已有 `.venv` 和实验产物不随 worktree
+  复制，不改动原开发环境或当前 SGLang 环境。
+
+## DeepSeek V4.1 CPU MoE 约束
+
+- 权重在内存中始终保持 **4 bit 压缩存储**，允许启动时 repack；FP4 → INT8
+  查表解码只在寄存器内进行，**不得预展开为 INT8 权重或写入 INT8 权重暂存区**。
+- 激活使用 **每 32 个元素一个 FP32 scale** 的 INT8 量化。
+- 本路径中的 **TP 指 CPU 内部 NUMA 张量并行**：gate/up 按中间维分片，down
+  计算各分片 partial，最终在 CPU 内完成 FP32 规约并返回完整结果。
+  不走 HCCL，也不把它解释为多 NPU TP；它与 SGLang `--tp-size` 独立。
+  当前 SGLang 接入要求模型 MoE TP/EP=1。
+- 默认 **4 个 NUMA 节点，每节点 20 个计算 worker，共 80 个**，大小 batch
+  使用相同预算；显式配置可以覆盖。
+- 小 batch 优先提高压缩权重读取带宽利用率，大 batch 优先提高计算利用率。
+  DSpark 默认一次 6 个 token、每 token top-k=6，按专家聚合跨 token 路由，
+  复用权重加载与解码；底层 MR=1..8 均有模板特化，更多行继续分块计算。
+- 同一 token 的重复专家 slot 当前仍逐项计算并正确累加，尚未合并路由系数；
+  不得把跨 token 的专家聚合描述成已消除所有重复计算。
 
 ## 动态专家缓存规则
 
@@ -30,10 +101,8 @@ SGLang，而不维护 SGLang 或 `sgl-kernel-npu` 的源码分叉。
   专家仍必须完整计算。缓存满载后每个更新窗口最多替换 8 个，避免大批量抖动。
 - 保持 CUDA/NPU Graph 开启；**不要随意传 `--disable-cuda-graph`**。动态缓存
   与 `--enable-moe-offload`（全层 CPU 卸载）互斥。
-- 当前已验证边界：Qwen3 compressed-tensors 对称 Int4、TP=1。TP>1 需要
-  rank-0 决策与 slot delta 广播后才可宣称支持。
-- kernel 不得硬编码 batch-size 上限。“小 batch”描述的是私有化 decode 场景，
-  不是接口限制。
+- 当前已验证边界：Qwen3 compressed-tensors 对称 Int4、模型 TP=1。模型 TP>1
+  需要 rank-0 决策与 slot delta 广播后才可宣称支持；此处与 CPU 内部 NUMA TP 区分。
 
 ## 常用命令
 
@@ -55,6 +124,16 @@ cd moe_ascend_npu && bash tests/run_all.sh
 
 ## 验证与文档
 
+- DeepSeek V4.1 新增 / 修改算子时，先核对真实调用的 shape、dtype、layout、
+  scale 和 clamp 语义，再与独立参考验证；覆盖 prefill、decode、小 batch
+  （含 6 token）和较大 batch，NPU 路径还需验证 eager 与 Graph replay。
+  分别记录待排查、已实现、单算子验证和端到端验证状态。
+- CPU MXFP4 修改按涉及范围运行 `bash Int8-gemm/test/run_mxfp4.sh`（GEMM）、
+  `Int8-gemm/test/test_mxfp4_moe.py`、`test_mxfp4_moe_checkpoint.py`；涉及 NPU 桥接或 SGLang
+  接入时再运行 `test_mxfp4_moe_npu.py`、`test_mxfp4_sglang.py`。
+  具体命令与独立参考语义见 `docs/mxfp4_cpu_moe.md`。
+- 报告 CPU MoE 性能须说明 NUMA / worker 数、CPU TP、token 数、路由专家重合度，
+  以及计时是否包含量化、路由、CPU 规约、repack 和 NPU 传输；区分带宽与计算瓶颈。
 - 修改 cache policy、slot 发布或双路径计算后，至少运行
   `moe_ascend_npu/tests/test_cache_policy.py`；涉及 kernel / repack 时运行
   `bash moe_ascend_npu/tests/run_all.sh`。
@@ -62,5 +141,7 @@ cd moe_ascend_npu && bash tests/run_all.sh
   `moe_ascend_npu/tests/benchmark_expert_cache_prompt.py`；报告性能时区分固定
   prompt 稳态结果与 matched ShareGPT A/B，不能将前者外推为通用收益。
 - 包架构和完整参数：`moe_ascend_npu/docs/architecture.md`
+- DeepSeek V4.1 CPU MoE：`docs/mxfp4_cpu_moe.md`
+- MXFP4 GEMM：`docs/mxfp4_cpu_gemm.md`；NUMA 读取带宽：`docs/numa_read_bandwidth.md`
 - 专家缓存设计：`docs/design/dynamic_offload.md`
 - 不要对未阅读全文的论文作实现、对比或“首次”断言。

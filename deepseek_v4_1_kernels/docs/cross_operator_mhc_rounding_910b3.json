@@ -1,0 +1,30 @@
+{
+  "case": "mhc-shared-router/M33/graph1",
+  "physical_device": 2,
+  "element": [
+    0,
+    1087
+  ],
+  "exact_product_terms_fp64": [
+    -0.4901713337749243,
+    0.2780515840277076,
+    0.08187426626682281,
+    0.05920057534240186
+  ],
+  "rounded_product_terms_fp32": [
+    -0.49017134308815,
+    0.27805158495903015,
+    0.08187426626682281,
+    0.05920057371258736
+  ],
+  "sum_fp64": -0.07104490813799202,
+  "sum_serial_fp32": -0.071044921875,
+  "bf16_collapse_fp64": -0.07080078125,
+  "bf16_collapse_serial_fp32": -0.0712890625,
+  "normalized_fp64": -0.11279296875,
+  "normalized_serial_fp32": -0.11376953125,
+  "normalized_device": -0.11376953125,
+  "elements_outside_original_fp64_element_tolerance": 1,
+  "device_vs_serial_fp32_relative_l2": 9.338769695788008e-06,
+  "qualification": "Original element tolerance retained; declared serial FP32 oracle plus aggregate bounds to independent einsum FP32/FP64. No kernel change."
+}

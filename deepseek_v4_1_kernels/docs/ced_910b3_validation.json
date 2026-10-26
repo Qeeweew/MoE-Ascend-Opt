@@ -1,0 +1,77 @@
+{
+  "device": "Ascend910B3",
+  "physical_npu": 0,
+  "vector_cores": 40,
+  "cann": "9.1.0",
+  "measurement": "median5 rounds x30 Graph replays; includes replay scheduling gaps",
+  "source_sha256": "9acf137a631ba959934460a53bca11021a5d148326be4a113aeef4c855bd7254",
+  "results": [
+    {
+      "numeric_cases": 142,
+      "status": "pass"
+    },
+    {
+      "graph": "metadata->BF16/mHC/positions gather->scatter; dynamic per-request lengths; dummy no state pollution",
+      "status": "pass"
+    },
+    {
+      "benchmark": "metadata",
+      "full_rows": 6,
+      "tail_rows": 6,
+      "median_ms": 0.017179999748865762
+    },
+    {
+      "benchmark": "gather_mHC",
+      "full_rows": 6,
+      "tail_rows": 6,
+      "median_ms": 0.017886666456858318
+    },
+    {
+      "benchmark": "scatter_mHC",
+      "full_rows": 6,
+      "tail_rows": 6,
+      "median_ms": 0.015571999549865722
+    },
+    {
+      "benchmark": "metadata",
+      "full_rows": 129,
+      "tail_rows": 128,
+      "median_ms": 0.01771999994913737
+    },
+    {
+      "benchmark": "gather_mHC",
+      "full_rows": 129,
+      "tail_rows": 128,
+      "median_ms": 0.024908665815989176
+    },
+    {
+      "benchmark": "scatter_mHC",
+      "full_rows": 129,
+      "tail_rows": 128,
+      "median_ms": 0.0252620001633962
+    },
+    {
+      "benchmark": "metadata",
+      "full_rows": 8192,
+      "tail_rows": 128,
+      "median_ms": 0.015114667018254598
+    },
+    {
+      "benchmark": "gather_mHC",
+      "full_rows": 8192,
+      "tail_rows": 128,
+      "median_ms": 0.024428000052769978
+    },
+    {
+      "benchmark": "scatter_mHC",
+      "full_rows": 8192,
+      "tail_rows": 128,
+      "median_ms": 0.02643400033315023
+    },
+    {
+      "cases": 142,
+      "status": "pass"
+    }
+  ],
+  "metadata_output_canaries": "extra final142-case run passed"
+}

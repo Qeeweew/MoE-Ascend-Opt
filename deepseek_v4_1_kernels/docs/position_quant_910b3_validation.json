@@ -1,0 +1,213 @@
+{
+  "device": "Ascend910B3",
+  "physical_npu": 0,
+  "vector_cores": 40,
+  "cann": "9.1.0",
+  "measurement": "median5 rounds x50 Graph replays; includes replay scheduling gaps",
+  "source_sha256": "a852f36cfac1471afaeae3d4fc286a4c1873c308354d22bce6fe0f4ff1f48b32",
+  "results": [
+    {
+      "numeric_M": 0,
+      "cases": 12,
+      "status": "pass"
+    },
+    {
+      "numeric_M": 1,
+      "cases": 24,
+      "status": "pass"
+    },
+    {
+      "numeric_M": 2,
+      "cases": 36,
+      "status": "pass"
+    },
+    {
+      "numeric_M": 3,
+      "cases": 48,
+      "status": "pass"
+    },
+    {
+      "numeric_M": 4,
+      "cases": 60,
+      "status": "pass"
+    },
+    {
+      "numeric_M": 5,
+      "cases": 72,
+      "status": "pass"
+    },
+    {
+      "numeric_M": 6,
+      "cases": 84,
+      "status": "pass"
+    },
+    {
+      "numeric_M": 7,
+      "cases": 96,
+      "status": "pass"
+    },
+    {
+      "numeric_M": 8,
+      "cases": 108,
+      "status": "pass"
+    },
+    {
+      "numeric_M": 33,
+      "cases": 120,
+      "status": "pass"
+    },
+    {
+      "numeric_M": 257,
+      "cases": 132,
+      "status": "pass"
+    },
+    {
+      "quant_edges": "zero/RNE ties/BF16 subnormal/large",
+      "status": "pass"
+    },
+    {
+      "scatter": "M0/1/6/8/33/257; negative/OOB/duplicates/neighbors; canaries",
+      "status": "pass"
+    },
+    {
+      "graph": "nondefault stream; RoPE -> Q/K quant -> both cache writes; input/trig/slot replay",
+      "status": "pass"
+    },
+    {
+      "cos_sin_cache": "T0/1..8/33/257, L0/17, invalid identity/mask/slots, canaries, format29 reject",
+      "status": "pass"
+    },
+    {
+      "graph": "device RoPE positions/cache -> fused K -> safe-slot scatter; invalid rows leave cache unchanged",
+      "status": "pass"
+    },
+    {
+      "benchmark": "rope_H64D512",
+      "M": 1,
+      "median_ms": 0.014181599617004395,
+      "vector_cores": 40
+    },
+    {
+      "benchmark": "Qquant",
+      "M": 1,
+      "median_ms": 0.014228399991989136,
+      "vector_cores": 40
+    },
+    {
+      "benchmark": "rope_Qquant",
+      "M": 1,
+      "median_ms": 0.01664039969444275,
+      "vector_cores": 40
+    },
+    {
+      "benchmark": "Kquant",
+      "M": 1,
+      "median_ms": 0.012967599630355835,
+      "vector_cores": 40
+    },
+    {
+      "benchmark": "scatter_index",
+      "M": 1,
+      "median_ms": 0.014143999814987183,
+      "vector_cores": 40
+    },
+    {
+      "benchmark": "scatter_bf16",
+      "M": 1,
+      "median_ms": 0.013458800315856934,
+      "vector_cores": 40
+    },
+    {
+      "benchmark": "rope_H64D512",
+      "M": 6,
+      "median_ms": 0.01954959988594055,
+      "vector_cores": 40
+    },
+    {
+      "benchmark": "Qquant",
+      "M": 6,
+      "median_ms": 0.015651999711990355,
+      "vector_cores": 40
+    },
+    {
+      "benchmark": "rope_Qquant",
+      "M": 6,
+      "median_ms": 0.01808359980583191,
+      "vector_cores": 40
+    },
+    {
+      "benchmark": "Kquant",
+      "M": 6,
+      "median_ms": 0.012986799478530884,
+      "vector_cores": 40
+    },
+    {
+      "benchmark": "scatter_index",
+      "M": 6,
+      "median_ms": 0.014490400552749633,
+      "vector_cores": 40
+    },
+    {
+      "benchmark": "scatter_bf16",
+      "M": 6,
+      "median_ms": 0.012761600017547607,
+      "vector_cores": 40
+    },
+    {
+      "benchmark": "rope_H64D512",
+      "M": 128,
+      "median_ms": 0.11565600395202637,
+      "vector_cores": 40
+    },
+    {
+      "benchmark": "Qquant",
+      "M": 128,
+      "median_ms": 0.06780320167541504,
+      "vector_cores": 40
+    },
+    {
+      "benchmark": "rope_Qquant",
+      "M": 128,
+      "median_ms": 0.0849672031402588,
+      "vector_cores": 40
+    },
+    {
+      "benchmark": "Kquant",
+      "M": 128,
+      "median_ms": 0.016488399505615235,
+      "vector_cores": 40
+    },
+    {
+      "benchmark": "scatter_index",
+      "M": 128,
+      "median_ms": 0.026468000411987304,
+      "vector_cores": 40
+    },
+    {
+      "benchmark": "scatter_bf16",
+      "M": 128,
+      "median_ms": 0.02805759906768799,
+      "vector_cores": 40
+    },
+    {
+      "benchmark": "compact_cos_sin_gather_with_slots",
+      "M": 1,
+      "median_ms": 0.013110799789428711
+    },
+    {
+      "benchmark": "compact_cos_sin_gather_with_slots",
+      "M": 6,
+      "median_ms": 0.013056800365447999
+    },
+    {
+      "benchmark": "compact_cos_sin_gather_with_slots",
+      "M": 128,
+      "median_ms": 0.01240839958190918
+    },
+    {
+      "numeric_cases": 132,
+      "status": "pass"
+    }
+  ],
+  "format29_fixture": "empty_with_format, no TBE conversion; rejected before kernel launch"
+}

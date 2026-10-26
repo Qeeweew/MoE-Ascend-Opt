@@ -1,0 +1,94 @@
+# DeepSeek V4.1 / 910B 实施方案
+
+更新：2026-10-26。模型 `/mnt/models/DeepSeek-V4.1-Flash-1017`。
+按用户要求先完成独立算子、设备自测、主代理复验与串联，再处理全链路替换。
+优先使用 AscendFlow；缺失能力暂用 Ascend C，不以大规模编译器修改阻塞交付。
+小 bug / 通用小特性可以在独立 compiler worktree 修复，并单独验证。
+
+## 精度与资源合同
+
+| 部分 | 政策 |
+|---|---|
+| 主 attention / SWA / C1 / C2 KV | BF16 |
+| Indexer Q/K | INT8；QLI head weight / Q scale / K scale ABI 为 FP16 |
+| Engram | 主机 E4M3FN + E8M0 压缩存储，命中行解码 BF16 |
+| shared experts | 独立 NPU BF16 |
+| routed experts | CPU packed MXFP4×INT8；激活每32元素一个 FP32 scale |
+| 其余 FP8 计算 | BF16 替代；必要 FP32 统计、累加和状态保留 |
+
+40层、hidden5120、FFN2304、384 routed / top6、shared1、clamp10。
+主 Q 为64×512，KV head1，RoPE 尾64维；Indexer Q 为32×128、TopK512、
+candidate2048块×8；SWA128。Engram 层1/14，各24行/token×256。
+主 RMS eps=1e-20，mHC pre / Sinkhorn eps=1e-6。
+CPU TP 为内部 NUMA 分片和 FP32 规约，默认4 NUMA×20 worker，与 HCCL 和模型 TP 独立。
+当前 CPU MoE 接入仍要求模型 TP/EP=1；权重不得预展开 INT8。
+
+| 主干层（0起） | ratio | 长程 KV owner | index source |
+|---|---:|---:|---|
+|0–1|0|无|无|
+|2–7|2|2|2|
+|8–13|2|8|8|
+|14–19|2|14|14|
+|20–23|1|20|20，产生 candidate|
+|24–27|1|20|24，消费 candidate|
+|28–31|1|20|28，消费 candidate|
+|32–35|1|20|32，消费 candidate|
+|36–39|1|20|36，消费 candidate|
+
+CED cut=21：层0..20全长 prefill，层21..39按请求取最后≤128行；decode/verify 仍跑40层。
+切点依据最后 KV source；保留全长 KV、tail 映射及 mHC pending，不能仅截 hidden。
+NPU Graph 保持开启；权重/cache/workspace 地址稳定；forward 不进行 JIT 或 host readback。
+
+## 算子分工与验收
+
+详细实现和当前证据维护在[算子清单](OPERATOR_STATUS.md)，避免将计划当作完成状态。
+
+- AscendFlow：C0/C1/C2 attention、draft 非因果 attention、RMSNorm、clipped SwiGLU、
+  BF16 dense/wo_a/shared MLP、mHC projection/combine/post/head。
+- Ascend C：固定 arch22 QLI、RoPE/INT8 quant/cache scatter、C1/C2 pool/state、
+  mHC Sinkhorn、Engram hash/history/gate/host FP8 decode、dense FP8 loader、router、CED、DSpark verify预算排序。
+- `draft_window` 是 INT32 页表读取与 BF16 搬运，动态分页不是 AscendFlow 的固有缺口。
+  已使用 AscendFlow 改写，通用 `store_index` 与 GM→UB `valid_rows` 在独立 worktree 完成；动态行数相关173项回归及实机/Graph验证通过。
+  保留 Ascend C 版本用于显式正确性/性能对照，不作隐式 fallback。
+
+三个 subagent 按物理卡分离实现与自测，主代理统一构建并在独立 NPU6 复验。
+每项覆盖真实 shape/dtype/layout/scale/clamp、独立 CPU 参考、小 batch（含6）、较大 batch、
+边界/空输入/尾部、alias/canary、非默认 stream 以及更新输入的 Graph replay。
+新串联覆盖 compressor→RoPE/quant/QLI→attention、mHC→shared/router→post/head、
+Engram hash→真实 host gather→wkv→gate；accepted prefix 排除 rejected/bonus 状态污染。
+全模型调度器接线不由这些合成串联测试代替。
+
+QLI 保留上游 INT32 dot、ReLU/1024→FP16、head weight×Q scale 的 FP16 舍入、
+FP32 head reduction 再乘 K scale 的顺序。六个 vendor 头保持固定参考快照字节一致。
+Q quant 使用 FP16-rounded scale；K codes 使用 FP32 dynamic scale，cache scale 才舍入 FP16。
+C2 pool 保留 FP32，再 BF16 handoff / norm；完成位置为 odd，RoPE anchor 为 first/even。
+mHC 使用上一连接的 pre；新 triplet.pre 属于下一连接。head 使用最后 pre，不引入旧 V4 hc_head_fn。
+Engram dense FP8 scales 按32×32 block；表本身按每行32元素一组，二者不混用。
+
+## 高效构建
+
+独立源码位于本目录，编译器位于忽略的 `AscendFlow/` worktree。
+原生组件和 AscendFlow 算子/shape 分开增量缓存，默认并发2，每项300秒进程组上限。
+key 包含传递依赖、编译器/SDK身份、flags 与显式参数；只改文档/测试不重编。
+AscendFlow 追踪实际 DSL helper 依赖，并纳入整个 compiler src。
+不可覆盖的真实产物路径通过原子 symlink 发布；旧库/Graph 继续保留旧真实产物。
+不编译 vllm-ascend 全库，不在 import/forward 编译，不绑定现有 monkey-patch 包构建。
+独立 `.venv` 复用系统 Torch/TorchNPU，editable 本地 AscendFlow，不改原 compiler 环境。
+命令与性能口径见[构建说明](docs/build.md)。wheel / 注册方式留到模型接线阶段确定。
+
+## 后续模型接线
+
+独立算子资格完成后，再依次进行：
+
+1. BF16 checkpoint 加载、KV/cache owner 和 stable workspace ABI；真实单层组合。
+2. Engram 完整188.833 GiB主机注册/内存峰值、NUMA 放置及与 CPU MoE 组合竞争。
+3. 普通 prefill/decode/NPU Graph、全模型生成与质量验证。
+4. CED tail-aware runner、DSpark draft/verify/accepted-prefix scheduler、任务质量与端到端性能。
+
+现有 Engram 2.06 GiB注册与跨2GiB地址证明机制可用，不能证明完整表容量。
+QLI supportFd=false 保留上游小 T 调度；candidate consumer 仍 full QK 后 mask，尚无候选内稀疏 QK。
+mHC FP32 vector projection、大 M dense/wo_a 当前尚未完成峰值性能调优。
+性能区分 device task、event stream span、host metadata/传输和端到端，不将单算子结果外推为 MFU/TTFT/TPOT。
+
+原全链路讨论见[历史设计](docs/FULL_CHAIN_DESIGN.md)；早期 AF-01..08 大规模扩展已暂缓。
+参考身份与48个 safetensors 头见[审计快照](source_audit_20261026.json)。

@@ -1,0 +1,454 @@
+{
+  "date": "2026-10-26",
+  "method": "Read-only source audit, operator registration inspection, and safetensors headers; no tensor payload or device execution.",
+  "versions": {
+    "sglang": "0.5.22",
+    "sgl-kernel-npu": "2026.9.0",
+    "torch": "2.10.0+cpu",
+    "torch-npu": "2.10.0.post6",
+    "triton": "3.5.0",
+    "triton-ascend": "3.2.2",
+    "custom-ops": "1.0"
+  },
+  "sources": {
+    "sglang": {
+      "root": "/sgl-workspace/sglang",
+      "git_head": null,
+      "files_sha256": {
+        "python/sglang/srt/models/deepseek_v4.py": "eeaa3ab04c6029be913d49ea43cff7c12c97e5844735ce16ca472c3cb61b5668",
+        "python/sglang/srt/models/deepseek_v4_dspark.py": "4af07ab571c0dbde1644ddcf0d450329cddfa1ddf241a6f963ee5d060dcc94be",
+        "python/sglang/srt/models/deepseek_v4_mhc.py": "bf2d1eeacaf864f7df1f554bd897834b31b01a76641b0d33684517203d557734",
+        "python/sglang/srt/configs/deepseek_v41.py": "23ffdb2c0201b449963f83dca9b9783decceb57f5a1ab5bf49bbae77faddf63e",
+        "python/sglang/srt/layers/engram.py": "080352c54f746d5c928b5e9279eeb67bc7eada6383814420799be46c7d44ee5f",
+        "python/sglang/srt/layers/attention/dsv4/dsv41_sparse.py": "e28a2f80dea94ca2705524b770017f75ff201ff4d530bf6e1d1c3366b9e9a778",
+        "python/sglang/srt/layers/attention/deepseek_v4_backend.py": "fa5b728a2428a33a9f5eecbb3fd71f19eba9a765c975eba66af343d78ba1b2d6",
+        "python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py": "b8ca58d3590e06ab68f9c7b7ca00bf884ba63dbc81044639ee0609abc0b007ef",
+        "python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py": "de24ce8c1adb07faa8c162720d4d91fef2af7cd6a80ac149bccef86dfe50a326",
+        "python/sglang/srt/hardware_backend/npu/dsv4/dsv4_memory_pool.py": "6c0b328a56a4258ac42fac88ac8edcb99921a02415bf90b6bc423397520b51b8",
+        "python/sglang/srt/hardware_backend/npu/dsv4/dsv4_allocator.py": "81a2efdd32f0e737909cb47243f674f6ff62031d63eb2521117789545901d1cb",
+        "python/sglang/srt/arg_groups/deepseek_v4_hook.py": "22be4cd9588c99a0cdec9441a16603d3990bb2f54b7006efde4c2cd83abd3d71",
+        "python/sglang/srt/layers/quantization/fp8.py": "2ad20c0d7d399d597230bf32aa85c7d470fb96f5c3ca32c498179292c2e6595c"
+      }
+    },
+    "vllm_ascend": {
+      "root": "/root/workspace/MoE-Ascend-Opt/reference/vllm-ascend",
+      "git_head": "2581a69bcc16ee6af56e72985a15799bb5f61808",
+      "files_sha256": {
+        "vllm_ascend/models/deepseek_v41/model.py": "c801efcb2ff5517a7e250b7cbfbe843b24dc3d3b9adf412b73aacbd121017054",
+        "vllm_ascend/models/deepseek_v41/indexer.py": "d5d6a438bbced4e63d729dac94c08869df30dab4a71ceacecdea211386b3db33",
+        "vllm_ascend/models/deepseek_v41/compressor.py": "31516e5ba234e34fa01e73e864fbc88bd6473d4a5274a1d43da8a79bab3cf494",
+        "vllm_ascend/models/deepseek_v41/cache_config.py": "f0f5ab3c92162b5cba18b20bb63fa28b1bc62155f717610bf81c4bbe22e0283c",
+        "vllm_ascend/models/deepseek_v41/decoder_replay_layers.py": "4c8a8459e8b751c5486d07f65bc19a58776c3a312c36d6273cc2165d121760a0",
+        "vllm_ascend/models/deepseek_v41/engram/npu.py": "47e5a7dd37c7bf3fdca17ace95d4b7385a4d95ea0c79f3e0b717ed1d919a8d35",
+        "vllm_ascend/models/deepseek_v41/engram/embedding.py": "a7741ed16522be4fe607e062e1c988c4e2435af7d258fe7db99f672d4508c4c9",
+        "vllm_ascend/attention/dsa_v41.py": "0813e6371fdfb63e71d7b6013b45567080ffb81d9b72f746e8940c2a90ac90df",
+        "vllm_ascend/ops/triton/quantize_indexer_query.py": "6065b79f0f764e99bafae71347c8c8dfd0625ad52b0d695639c47e71338d0bba",
+        "vllm_ascend/ops/triton/prepare_indexer_indices.py": "c5e8e475c560fb5187d2f51e2b88384fdeebd69a5cee5bd931992a818f577197",
+        "csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_vector.h": "3fcfa7a0f8ace8f4197e4e295992e0c93ba167e9421bcb9cea55f42a3c8ced29",
+        "csrc/attention/sparse_flash_mla/docs/ratio2_a2a3.md": "eef08dc3f49da57d934fec8f95d0ea9593cf33628e800fd98aff88c03c7427e5"
+      }
+    },
+    "ascendflow": {
+      "root": "/root/workspace/MoE-Ascend-Opt/AscendFlow",
+      "git_head": "7b3d0798a77593fb405165ff390aead8e02c47dd",
+      "files_sha256": {
+        "src/frontend/syntax.py": "90cb14cff53675f1aeabb77936afa8988c6a6aaa5031fe9f7e34c3925b3161e6",
+        "src/target/native.py": "e1056dae9a747d5cbe88f7999d27ed563847a5ff4461d96de5817763f1110092",
+        "src/runtime/torch.py": "1c2cffa5e5b497d950abc71d509dc1f93d4609d4796d4504ebba158147940f20",
+        "docs/operators/sparse-mla.md": "2748c6fcea9dceca6d2ee1ac56bc6e156aa2e0bd02118ad0d25072cb881f24f7",
+        "docs/operators/grouped-gemm.md": "f0f576811f9a2ecc72d0a29c97eb4abd9e919b8984ad7f36b06ae69f86fa345e"
+      }
+    }
+  },
+  "model": {
+    "path": "/mnt/models/DeepSeek-V4.1-Flash-1017",
+    "config_sha256": "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
+    "shard_count": 48,
+    "bytes_by_category_dtype": {
+      "vision_aligner": {
+        "BF16": 970506240
+      },
+      "other": {
+        "BF16": 2982377472,
+        "F32": 169229128,
+        "F8_E8M0": 5741824,
+        "F8_E4M3": 5879627776
+      },
+      "routed_experts": {
+        "F8_E8M0": 17411604480,
+        "I8": 278585671680
+      },
+      "shared_experts": {
+        "F8_E8M0": 1486080,
+        "F8_E4M3": 1521745920
+      },
+      "engram_table": {
+        "F8_E4M3": 196613849600,
+        "F8_E8M0": 6144182800
+      }
+    },
+    "target_shared_fp8_payload_bytes": 1415577600,
+    "sample_tensors": [
+      {
+        "name": "layers.0.ffn.shared_experts.w1.scale",
+        "dtype": "F8_E8M0",
+        "shape": [
+          72,
+          160
+        ]
+      },
+      {
+        "name": "layers.0.ffn.shared_experts.w2.scale",
+        "dtype": "F8_E8M0",
+        "shape": [
+          160,
+          72
+        ]
+      },
+      {
+        "name": "layers.0.ffn.shared_experts.w3.scale",
+        "dtype": "F8_E8M0",
+        "shape": [
+          72,
+          160
+        ]
+      },
+      {
+        "name": "layers.0.attn.wo_a.weight",
+        "dtype": "F8_E4M3",
+        "shape": [
+          8192,
+          4096
+        ]
+      },
+      {
+        "name": "layers.0.attn.wq_a.weight",
+        "dtype": "F8_E4M3",
+        "shape": [
+          1280,
+          5120
+        ]
+      },
+      {
+        "name": "layers.0.ffn.shared_experts.w1.weight",
+        "dtype": "F8_E4M3",
+        "shape": [
+          2304,
+          5120
+        ]
+      },
+      {
+        "name": "layers.0.ffn.shared_experts.w2.weight",
+        "dtype": "F8_E4M3",
+        "shape": [
+          5120,
+          2304
+        ]
+      },
+      {
+        "name": "layers.0.ffn.shared_experts.w3.weight",
+        "dtype": "F8_E4M3",
+        "shape": [
+          2304,
+          5120
+        ]
+      },
+      {
+        "name": "layers.2.attn.compressor.norm.weight",
+        "dtype": "BF16",
+        "shape": [
+          512
+        ]
+      },
+      {
+        "name": "layers.2.attn.compressor.wgate.weight",
+        "dtype": "BF16",
+        "shape": [
+          512,
+          5120
+        ]
+      },
+      {
+        "name": "layers.2.attn.compressor.wkv.weight",
+        "dtype": "BF16",
+        "shape": [
+          512,
+          5120
+        ]
+      },
+      {
+        "name": "layers.2.attn.indexer.k_norm.weight",
+        "dtype": "BF16",
+        "shape": [
+          128
+        ]
+      },
+      {
+        "name": "layers.2.attn.indexer.weights_proj.weight",
+        "dtype": "BF16",
+        "shape": [
+          32,
+          5120
+        ]
+      },
+      {
+        "name": "layers.2.attn.indexer.wk.weight",
+        "dtype": "BF16",
+        "shape": [
+          128,
+          512
+        ]
+      },
+      {
+        "name": "layers.2.attn.indexer.wq_b.scale",
+        "dtype": "F8_E8M0",
+        "shape": [
+          128,
+          40
+        ]
+      },
+      {
+        "name": "layers.2.ffn.shared_experts.w1.scale",
+        "dtype": "F8_E8M0",
+        "shape": [
+          72,
+          160
+        ]
+      },
+      {
+        "name": "layers.2.ffn.shared_experts.w2.scale",
+        "dtype": "F8_E8M0",
+        "shape": [
+          160,
+          72
+        ]
+      },
+      {
+        "name": "layers.2.ffn.shared_experts.w3.scale",
+        "dtype": "F8_E8M0",
+        "shape": [
+          72,
+          160
+        ]
+      },
+      {
+        "name": "layers.2.attn.indexer.wq_b.weight",
+        "dtype": "F8_E4M3",
+        "shape": [
+          4096,
+          1280
+        ]
+      },
+      {
+        "name": "layers.2.attn.wo_a.weight",
+        "dtype": "F8_E4M3",
+        "shape": [
+          8192,
+          4096
+        ]
+      },
+      {
+        "name": "layers.2.attn.wq_a.weight",
+        "dtype": "F8_E4M3",
+        "shape": [
+          1280,
+          5120
+        ]
+      },
+      {
+        "name": "layers.2.ffn.shared_experts.w1.weight",
+        "dtype": "F8_E4M3",
+        "shape": [
+          2304,
+          5120
+        ]
+      },
+      {
+        "name": "layers.2.ffn.shared_experts.w2.weight",
+        "dtype": "F8_E4M3",
+        "shape": [
+          5120,
+          2304
+        ]
+      },
+      {
+        "name": "layers.2.ffn.shared_experts.w3.weight",
+        "dtype": "F8_E4M3",
+        "shape": [
+          2304,
+          5120
+        ]
+      },
+      {
+        "name": "layers.20.attn.compressor.norm.weight",
+        "dtype": "BF16",
+        "shape": [
+          512
+        ]
+      },
+      {
+        "name": "layers.20.attn.compressor.wkv.weight",
+        "dtype": "BF16",
+        "shape": [
+          512,
+          5120
+        ]
+      },
+      {
+        "name": "layers.20.attn.indexer.k_norm.weight",
+        "dtype": "BF16",
+        "shape": [
+          128
+        ]
+      },
+      {
+        "name": "layers.20.attn.indexer.weights_proj.weight",
+        "dtype": "BF16",
+        "shape": [
+          32,
+          5120
+        ]
+      },
+      {
+        "name": "layers.20.attn.indexer.wk.weight",
+        "dtype": "BF16",
+        "shape": [
+          128,
+          512
+        ]
+      },
+      {
+        "name": "layers.20.attn.indexer.wq_b.scale",
+        "dtype": "F8_E8M0",
+        "shape": [
+          128,
+          40
+        ]
+      },
+      {
+        "name": "layers.20.ffn.shared_experts.w1.scale",
+        "dtype": "F8_E8M0",
+        "shape": [
+          72,
+          160
+        ]
+      },
+      {
+        "name": "layers.20.ffn.shared_experts.w2.scale",
+        "dtype": "F8_E8M0",
+        "shape": [
+          160,
+          72
+        ]
+      },
+      {
+        "name": "layers.20.ffn.shared_experts.w3.scale",
+        "dtype": "F8_E8M0",
+        "shape": [
+          72,
+          160
+        ]
+      },
+      {
+        "name": "layers.20.attn.indexer.wq_b.weight",
+        "dtype": "F8_E4M3",
+        "shape": [
+          4096,
+          1280
+        ]
+      },
+      {
+        "name": "layers.20.attn.wo_a.weight",
+        "dtype": "F8_E4M3",
+        "shape": [
+          8192,
+          4096
+        ]
+      },
+      {
+        "name": "layers.20.attn.wq_a.weight",
+        "dtype": "F8_E4M3",
+        "shape": [
+          1280,
+          5120
+        ]
+      },
+      {
+        "name": "layers.20.ffn.shared_experts.w1.weight",
+        "dtype": "F8_E4M3",
+        "shape": [
+          2304,
+          5120
+        ]
+      },
+      {
+        "name": "layers.20.ffn.shared_experts.w2.weight",
+        "dtype": "F8_E4M3",
+        "shape": [
+          5120,
+          2304
+        ]
+      },
+      {
+        "name": "layers.20.ffn.shared_experts.w3.weight",
+        "dtype": "F8_E4M3",
+        "shape": [
+          2304,
+          5120
+        ]
+      },
+      {
+        "name": "layers.1.engram.embed.weight",
+        "dtype": "F8_E4M3",
+        "shape": [
+          384006168,
+          256
+        ]
+      },
+      {
+        "name": "layers.1.engram.embed.scale",
+        "dtype": "F8_E8M0",
+        "shape": [
+          384006168,
+          8
+        ]
+      },
+      {
+        "name": "layers.14.engram.embed.weight",
+        "dtype": "F8_E4M3",
+        "shape": [
+          384016682,
+          256
+        ]
+      },
+      {
+        "name": "layers.14.engram.embed.scale",
+        "dtype": "F8_E8M0",
+        "shape": [
+          384016682,
+          8
+        ]
+      }
+    ]
+  },
+  "registered_operator_schemas": {
+    "custom::npu_hc_post": "custom::npu_hc_post(Tensor x, Tensor residual, Tensor post, Tensor comb) -> Tensor",
+    "custom::npu_hc_pre": "custom::npu_hc_pre(Tensor x, Tensor hc_fn, Tensor hc_scale, Tensor hc_base, *, int hc_mult=4, int hc_sinkhorn_iters=20, float norm_eps=9.9999999999999995e-07, float hc_eps=9.9999999999999995e-07) -> (Tensor, Tensor, Tensor)",
+    "custom::npu_hc_pre_inv_rms": "custom::npu_hc_pre_inv_rms(Tensor x, *, float epsilon=9.9999999999999995e-21) -> Tensor",
+    "custom::npu_hc_pre_sinkhorn": "custom::npu_hc_pre_sinkhorn(Tensor mixes, Tensor rsqrt, Tensor hc_scale, Tensor hc_base, Tensor x, int hc_mult=4, int hc_sinkhorn_iters=20, float hc_eps=1.0000000000000001e-05) -> (Tensor, Tensor, Tensor)",
+    "custom::npu_quant_lightning_indexer": "custom::npu_quant_lightning_indexer(Tensor query, Tensor key, Tensor weights, Tensor query_dequant_scale, Tensor key_dequant_scale, int query_quant_mode, int key_quant_mode, *, Tensor? actual_seq_lengths_query=None, Tensor? actual_seq_lengths_key=None, Tensor? block_table=None, Tensor? metadata=None, str layout_query=\"BSND\", str layout_key=\"PA_BSND\", int sparse_count=2048, int sparse_mode=3, int pre_tokens=9223372036854775807, int next_tokens=9223372036854775807, int cmp_ratio=1, bool return_value=False, int? query_dtype=None, int? key_dtype=None) -> (Tensor, Tensor)",
+    "custom::npu_quant_lightning_indexer_metadata": "custom::npu_quant_lightning_indexer_metadata(int num_heads_q, int num_heads_k, int head_dim, int query_quant_mode, int key_quant_mode, *, Tensor? actual_seq_lengths_query=None, Tensor? actual_seq_lengths_key=None, int batch_size=0, int max_seqlen_q=0, int max_seqlen_k=0, str layout_query=\"BSND\", str layout_key=\"BSND\", int sparse_count=2048, int sparse_mode=3, int pre_tokens=9223372036854775807, int next_tokens=9223372036854775807, int cmp_ratio=1, str device=\"npu:0\") -> Tensor",
+    "custom::npu_sparse_attn_sharedkv": "custom::npu_sparse_attn_sharedkv(Tensor q, *, Tensor? ori_kv=None, Tensor? cmp_kv=None, Tensor? ori_sparse_indices=None, Tensor? cmp_sparse_indices=None, Tensor? ori_block_table=None, Tensor? cmp_block_table=None, Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_ori_kv=None, Tensor? cu_seqlens_cmp_kv=None, Tensor? seqused_q=None, Tensor? seqused_kv=None, Tensor? sinks=None, Tensor? metadata=None, float softmax_scale=0., int cmp_ratio=0, int ori_mask_mode=4, int cmp_mask_mode=3, int ori_win_left=127, int ori_win_right=0, str layout_q=\"BSND\", str layout_kv=\"PA_ND\", bool return_softmax_lse=False) -> (Tensor, Tensor)",
+    "custom::npu_sparse_attn_sharedkv_metadata": "custom::npu_sparse_attn_sharedkv_metadata(int num_heads_q, int num_heads_kv, int head_dim, *, Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_ori_kv=None, Tensor? cu_seqlens_cmp_kv=None, Tensor? seqused_q=None, Tensor? seqused_kv=None, int batch_size=0, int max_seqlen_q=0, int max_seqlen_kv=0, int ori_topk=0, int cmp_topk=0, int cmp_ratio=-1, int ori_mask_mode=4, int cmp_mask_mode=3, int ori_win_left=127, int ori_win_right=0, str layout_q=\"BSND\", str layout_kv=\"PA_ND\", bool has_ori_kv=True, bool has_cmp_kv=True, str device=\"npu:0\") -> Tensor",
+    "npu::npu_clipped_swiglu": "npu::npu_clipped_swiglu(Tensor x, *, Tensor? group_index=None, int dim=-1, float alpha=1.702, float limit=7., float bias=1., bool interleaved=True) -> Tensor"
+  },
+  "target_policy": {
+    "attention_kv": "BF16",
+    "indexer_k": "INT8",
+    "engram_table": "host FP8 E4M3 + E8M0, BF16 after decoding",
+    "shared_experts": "NPU BF16",
+    "routed_experts": "CPU packed MXFP4 x INT8 group-32, CPU TP 4 x 20 workers",
+    "other_fp8_compute": "BF16 with required FP32 arithmetic preserved",
+    "ced": "decoder bounded replay; cut determined by kv_source_layer_ids"
+  }
+}

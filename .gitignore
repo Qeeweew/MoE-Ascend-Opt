@@ -1,5 +1,9 @@
 .vscode/
 .agents/
+
+# independent AscendFlow Git worktree
+/AscendFlow/
+
 docs/thesis/
 docs/bench_results/
 **/build/
