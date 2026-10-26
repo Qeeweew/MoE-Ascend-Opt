@@ -17,6 +17,8 @@ namespace mxfp4 {
 namespace {
 constexpr int column_tile = 64;
 constexpr int row_tile = 32;
+constexpr int default_numa_nodes = 4;
+constexpr int default_threads_per_node = 20;
 
 struct Expert { PackedWeights gate, up, down; bool loaded = false; };
 struct Route { int token, slot; };
@@ -110,13 +112,6 @@ struct MoE::Impl {
     std::vector<Node> nodes;
     mutable std::mutex mutex;
 
-    int active_threads(const Node& node, int m) const {
-        // On Kunpeng, small-M streaming saturates before every core is busy.
-        // Explicit thread counts retain caller control; auto leaves cores for
-        // routing/transfers and avoids excess workers competing for bandwidth.
-        return config.threads_per_node == 0 && m <= 4 ? std::min(16, node.threads) : node.threads;
-    }
-
     explicit Impl(MoeConfig c) : config(std::move(c)) {
         if (config.experts <= 0 || config.hidden <= 0 || config.hidden % 32 ||
             config.tp_size <= 0 || config.tp_rank < 0 || config.tp_rank >= config.tp_size ||
@@ -125,9 +120,11 @@ struct MoE::Impl {
             throw std::invalid_argument("invalid MXFP4 MoE dimensions/TP: each intermediate shard must align to 32");
         local_i = config.intermediate / config.tp_size;
         const int available = numa_max_node() + 1;
-        if (config.nodes.empty()) {
-            for (int n = config.tp_rank; n < available; n += config.tp_size) config.nodes.push_back(n);
-            if (config.nodes.empty()) config.nodes.push_back(config.tp_rank % available);
+        const bool default_placement = config.nodes.empty();
+        const int budget_nodes = std::min(default_numa_nodes, available);
+        if (default_placement) {
+            for (int n = config.tp_rank; n < budget_nodes; n += config.tp_size) config.nodes.push_back(n);
+            if (config.nodes.empty()) config.nodes.push_back(config.tp_rank % budget_nodes);
         }
         if (config.nodes.size() > size_t(local_i / 32)) config.nodes.resize(local_i / 32);
         std::unordered_set<int> seen;
@@ -138,8 +135,17 @@ struct MoE::Impl {
                 throw std::invalid_argument("invalid/duplicate MXFP4 NUMA node");
             const int groups = local_i / 32 / int(config.nodes.size()) + (int(j) < local_i / 32 % int(config.nodes.size()));
             auto exec = nanovllm::NumaExecutorManager::get(id);
-            const int threads = config.threads_per_node > 0
-                ? std::min(config.threads_per_node, exec->pool->num_threads()) : exec->pool->num_threads();
+            int requested_threads = config.threads_per_node;
+            if (requested_threads == 0) {
+                requested_threads = default_threads_per_node;
+                if (default_placement && config.tp_size > budget_nodes) {
+                    // More TP ranks than nodes: divide this node's worker
+                    // budget, instead of giving every rank another 20 workers.
+                    const int ranks = (config.tp_size - 1 - id) / budget_nodes + 1;
+                    requested_threads = std::max(1, default_threads_per_node / ranks);
+                }
+            }
+            const int threads = std::min(requested_threads, exec->pool->num_threads());
             nodes.push_back({id, offset, groups * 32, threads, std::move(exec), std::vector<Expert>(config.experts)});
             offset += groups * 32;
         }
@@ -149,7 +155,7 @@ struct MoE::Impl {
         const auto& node = nodes[index];
         auto& work = ws.nodes[index];
         auto& pool = *node.executor->pool;
-        const int threads = active_threads(node, m);
+        const int threads = node.threads;
         const int h = config.hidden, inter = node.width;
         work.output.resize(size_t(m) * h);
         work.hidden.resize(ws.active.size());
@@ -332,7 +338,7 @@ MoeStats MoE::forward(int m, int topk, const float* x, const int32_t* ids, const
         for (auto& future : futures) future.get();
     }
     stats.nodes = int(impl_->nodes.size()); stats.active_experts = int(active_count);
-    for (const auto& node : impl_->nodes) stats.active_threads += impl_->active_threads(node, m);
+    for (const auto& node : impl_->nodes) stats.active_threads += node.threads;
     stats.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     return stats;
 }

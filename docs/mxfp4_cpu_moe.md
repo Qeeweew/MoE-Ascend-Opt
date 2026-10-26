@@ -49,9 +49,9 @@ SGLang 返回原输入 dtype 的 rank partial，沿用模型的归并与 shared 
   同一组权重在寄存器中解码一次供多行使用。
 - 输入量化、专家 gather 和较大输出的跨 NUMA 归并均并行进行。
   每个节点持有自己的中间维切片与输出 partial，归并顺序固定。
-- 自动线程模式在 `M<=4` 时最多使用每节点 16 个计算 worker，
-  其余情况使用整个线程池；显式 `threads_per_node` 可覆盖此选择。
-  `NANOVLLM_TP_THREADS_PER_NODE` 可限制共享线程池大小。
+- 默认整机预算为 4 个 NUMA 节点、每节点 20 个计算 worker，大小 batch 相同；
+  显式 `nodes` / `threads_per_node` 可覆盖默认设置。
+  `NANOVLLM_TP_THREADS_PER_NODE` 可进一步限制共享线程池大小。
 
 scratch 按调用线程复用，多个模型层共享线程池；权重在目标 NUMA 节点 first-touch。
 内存复杂度包含量化输入、路由后的 INT8 激活及每节点 `[M,H]` FP32 输出，
@@ -64,9 +64,12 @@ scratch 按调用线程复用，多个模型层共享线程池；权重在目标
 checkpoint loader 接受完整矩阵或已分片矩阵，scale 始终按原始字节处理。
 模型 TP 与内部 NUMA 切分是两层不同的划分；NUMA 切片也保持 32 对齐。
 
-默认 rank r 使用节点 `r, r+TP, ...`，避免同一主机各 rank 重复使用相同节点。
-例如 8 NUMA 节点下，TP=1 使用全部节点，TP=2 每 rank 使用 4 个，
-TP=8 每 rank 使用 1 个。可通过 C++/Torch 构造参数指定节点。
+默认从节点 0..3 中分配资源（机器节点不足时使用实际数量），rank r 使用其中的
+`r, r+TP, ...`。TP=1 使用 4 节点 × 20 worker；TP=2 每 rank 使用
+2 节点 × 20 worker；TP=4 每 rank 使用 1 节点 × 20 worker。
+TP=8 时每节点容纳两个 rank，每 rank 使用 10 worker，维持总计 80 个计算线程。
+显式指定 `nodes` 时由调用方管理各 rank 的节点放置，默认每个所选节点 20 worker；
+显式 `threads_per_node` 则直接指定每 rank、每节点的计算线程数。
 多主机部署由调用方传入符合本地拓扑的节点列表。
 
 CPU kernel 返回 FP32 rank partial，不包含 collective。
@@ -172,7 +175,9 @@ GOPS 计数为 `6*M*topk*H*(I/TP)/seconds/1e9`。
 它不是 DRAM 硬件计数器。大 batch 可能重复访问权重，不用此数推算实际内存流量。
 24 专家的基准另行保留，不能将较高的专家复用率外推为 384 专家的结果。
 
-默认自动线程模式的实测结果（2026-10-26）：
+以下为默认配置调整前的 **8 NUMA 节点**实测结果（2026-10-26），
+小 batch 每节点 16 worker，大 batch 每节点 24 worker；当前默认是 4 × 20，
+不能将下表作为当前默认配置的性能：
 
 | M | 活跃专家 | 计算 worker | 完整 CPU MoE ms | TOPS |
 |---:|---:|---:|---:|---:|

@@ -10,7 +10,9 @@ namespace mxfp4 {
 struct MoeConfig {
     int experts, hidden, intermediate;
     int tp_rank = 0, tp_size = 1;
-    std::vector<int> nodes;  // Empty: disjoint NUMA nodes assigned by TP rank.
+    // Empty: split the first four NUMA nodes across model TP ranks.
+    std::vector<int> nodes;
+    // 0: 20 workers/node, shared between colocated ranks when TP > node count.
     int threads_per_node = 0;
     float swiglu_limit = 10.f;
     bool bf16_handoff = true;
