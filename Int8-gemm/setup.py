@@ -14,7 +14,9 @@ setup(
                 "nanovllm_ops.cpp",
                 "moe_common.cpp",
                 "moe_decode_gemv.cpp",
-                "gemm_kernels.cpp"
+                "gemm_kernels.cpp",
+                "mxfp4_gemm.cpp",
+                "mxfp4_torch.cpp",
             ],
             define_macros=[("WITH_NPU", None)],
             extra_compile_args=[
