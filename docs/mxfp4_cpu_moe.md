@@ -3,7 +3,7 @@
 实现位于 `Int8-gemm/mxfp4_moe*`，集成入口为
 `moe_ascend_npu/moe_ascend_npu/patches/mxfp4_offload.py`。
 目标为 DeepSeek V4.1 的 E2M1/E8M0 routed experts，包含三个投影、
-SwiGLU、路由 gather/scatter、NUMA 切分、模型 TP 和 NPU Graph 异步桥接。
+SwiGLU、路由 gather/scatter、NUMA 切分、CPU 内部 NUMA TP 和 NPU Graph 异步桥接。
 SGLang 与 sgl-kernel-npu 源码保持原样。
 
 ## 计算与存储
@@ -37,7 +37,7 @@ raw E8M0 在 `[2,232]` 之外自动使用普通 kernel；255 拒绝加载。
 
 这是 group-32 INT8 激活的 CPU 数值路径，并非原生 FP8 激活路径的逐位仿真。
 BF16 handoff 可关闭，此时中间结果保留 FP32 后量化。
-SGLang 返回原输入 dtype 的 rank partial，沿用模型的归并与 shared expert 路径。
+CPU 先完成全部 NUMA 分片的规约，SGLang 再转换为输入 dtype；shared expert 保持原生独立计算。
 
 ## 大小 batch 调度
 
@@ -45,8 +45,10 @@ SGLang 返回原输入 dtype 的 rank partial，沿用模型的归并与 shared 
 
 - 每个专家不超过 4 行时，gate/up 按 32 输出列分任务，分散到 NUMA 本地 worker，
   流式读取压缩权重。MR=1/2 的激活布局不存空 lane。
-- 行数较多时按 32 行、64 列分任务；底层使用 MR=8 的 GEMM tile，
-  同一组权重在寄存器中解码一次供多行使用。
+- 行数较多时按 32 行、64 列分任务。底层将 MR=1..8 全部编译为模板特化，
+  每次选用最多 8 行，尾部 5/6/7 行直接使用对应 kernel。
+  MR=1..4 使用 NR=8，MR=5..8 使用 NR=4，以适应 32 个 NEON 寄存器；
+  同一组权重在寄存器中解码一次供当前 tile 的全部行使用。
 - 输入量化、专家 gather 和较大输出的跨 NUMA 归并均并行进行。
   每个节点持有自己的中间维切片与输出 partial，归并顺序固定。
 - 默认整机预算为 4 个 NUMA 节点、每节点 20 个计算 worker，大小 batch 相同；
@@ -57,26 +59,71 @@ scratch 按调用线程复用，多个模型层共享线程池；权重在目标
 内存复杂度包含量化输入、路由后的 INT8 激活及每节点 `[M,H]` FP32 输出，
 没有逐层长期保留的大型临时激活。
 
-## 模型 TP 与 NUMA
+## DSpark 的 6 token 与专家重合
 
-模型 TP 沿 intermediate 维切分：w1/w3 分行、w2 分 K。
-每个 rank 的 intermediate 必须能被 32 整除。
-checkpoint loader 接受完整矩阵或已分片矩阵，scale 始终按原始字节处理。
-模型 TP 与内部 NUMA 切分是两层不同的划分；NUMA 切片也保持 32 对齐。
+按一次 6 个 token、每 token top-k=6 考虑，一共 36 条 token-expert 路由。
+实现先按 expert ID 聚合路由，为每个专家收集所有相关 token 行，再执行该专家的 GEMM。
+因此跨 token 的重复专家可以复用权重加载和寄存器解码；每行激活与路由系数仍分别计算，
+输出按原 token/slot scatter。若同一 token 的多个 slot 重复同一专家，当前保证所有贡献
+正确累加，但不合并这些 slot 的系数以减少重复计算。
 
-默认从节点 0..3 中分配资源（机器节点不足时使用实际数量），rank r 使用其中的
-`r, r+TP, ...`。TP=1 使用 4 节点 × 20 worker；TP=2 每 rank 使用
-2 节点 × 20 worker；TP=4 每 rank 使用 1 节点 × 20 worker。
-TP=8 时每节点容纳两个 rank，每 rank 使用 10 worker，维持总计 80 个计算线程。
-显式指定 `nodes` 时由调用方管理各 rank 的节点放置，默认每个所选节点 20 worker；
-显式 `threads_per_node` 则直接指定每 rank、每节点的计算线程数。
-多主机部署由调用方传入符合本地拓扑的节点列表。
+MR=1..8 模板覆盖专家实际收到的 1..8 行。6 行直接使用 MR=6，
+不再经过 `4+2` 两个 tile；超过 8 行时继续按 8 行迭代。
+MR=5/6 的第二块激活只读取 1/2 行的紧凑存储，MR=7 的存储有一个 padding lane，
+该 lane 不参与计算或输出。权重始终为 4 bit，输入存储格式保持不变。
+反汇编确认 MR=5..8 的快速/回退版本均无 K 循环栈读写，
+每组 NR=4 权重的 8 条 TBL 供当前全部 MR 行共享。
 
-CPU kernel 返回 FP32 rank partial，不包含 collective。
-SGLang 层沿用原来的 TP collective，避免重复 all-reduce。
-目前为 EP=1、A2A backend `none`；shared experts 保持原生独立计算，
-禁止将其他精度的 shared 权重拼进此 MXFP4 kernel。
-此功能是全层 CPU 卸载，不扩展动态 expert cache 的 TP 支持范围。
+单进程 CPU、内部 TP=4、4 NUMA × 20 worker，H=5120、I=2304、384 专家、top-k=6。
+用可控合成路由让所有 token 共享同一组 6 个专家，并逐次轮转到全部 384 个专家，
+避免把整个测试变成仅有 6 个专家的热数据基准。它不代表真实 DSpark 路由分布。
+改动前后按 A-B-B-A 顺序执行；每次取 7 轮中位数，下表为两个同版本运行结果的均值：
+
+| token 行数 / 专家行数 | 改动前 ms | MR=1..8 模板版 ms | 比值 |
+|---:|---:|---:|---:|
+| 5 | 1.208 | 1.158 | 1.044× |
+| 6 | 1.332 | 1.263 | 1.054× |
+| 7 | 1.429 | 1.347 | 1.061× |
+| 8 | 1.467 | 1.450 | 1.011× |
+
+这是完整 CPU MoE 时间，包含量化、路由与 NUMA 归并；排除一次性 repack、
+NPU 传输。M=1..4 也有约 2%..6% 的变化，
+因此以上完整实现的差异不能全部归因于新增 MR 特化。
+
+基准新增 `--route-pool` 控制跨 token 专家重合，且每个 token 内的 top-k 保持互异；
+`--split-tokens 1` 将同一批输入逐 token 分别调用 CPU MoE，便于比较聚合收益：
+
+```bash
+/tmp/benchmark_mxfp4_moe --experts 384 --batches 6 --route-pool 6
+/tmp/benchmark_mxfp4_moe --experts 384 --batches 6 --route-pool 6 --split-tokens 1
+```
+
+M=6 时 route-pool 36/18/12/9/6 分别产生每专家 1/2/3/4/6 行。
+正确性测试用不同 token 输入和不同路由系数，对照独立 FP64 参考，同时验证逐 token 计算。
+原始数据含新增模板前的重合度对照，以及 MR=1..8 的 A/B：
+[mxfp4_dspark_mr1to8_kunpeng920.jsonl](benchmarks/mxfp4_dspark_mr1to8_kunpeng920.jsonl)。
+
+## CPU 内部 TP 与 NUMA
+
+这里的 TP 是一个进程内的 CPU 张量并行。一个 handle 持有完整专家，
+按 intermediate 维将 w1/w3 分行、w2 分 K，分派到多个 NUMA 节点。
+所有分片的 `[M,H]` FP32 partial 在 CPU 内按固定节点顺序求和，
+返回完整结果，不使用进程组、NPU all-reduce 或 HCCL。
+
+默认 CPU TP=4，节点为 0、1、2、3，每节点 20 个计算 worker，共 80 个。
+CPU TP=1/2/8 时分别使用 1/2/8 个 NUMA 节点，每节点仍默认 20 worker。
+这不是按模型 rank 分配节点；整个 CPU TP 由同一个调用完成。
+节点不足时使用实际数量；显式 `nodes` 定义实际分片节点，
+显式 `threads_per_node` 定义每节点线程数。
+
+checkpoint loader 加载完整 w1/w3/w2 与原始 E8M0 字节，
+CPU engine 内部一次性 repack 成 NUMA 分片。分片按 32 项 group 对齐，
+group 数可不均匀，无需 intermediate 能整除 CPU TP，只需其能被 32 整除。
+
+SGLang 集成要求层的模型 MoE TP/EP=1，以避免上游把完整 CPU 输出当成模型 rank partial
+再次归并。CPU TP 的设置独立于 SGLang 的模型多卡参数。
+A2A backend 使用 `none`，shared experts 保持原生独立计算。
+此功能是全层 CPU 卸载，不扩展动态 expert cache 的支持范围。
 
 ## NPU Graph
 
@@ -104,8 +151,8 @@ python -m moe_ascend_npu._install_pth install
 ```
 
 在已有的 DeepSeek V4.1 SGLang 启动命令中加入
-`--enable-moe-offload --moe-offload-quant-type mxfp4`；TP 仍使用 SGLang 的
-`--tp-size`。保留 NPU Graph 开启。checkpoint 的 FP4 expert 配置也会被自动识别。
+`--enable-moe-offload --moe-offload-quant-type mxfp4`。CPU 内部 TP 默认是 4，
+不通过 SGLang 的多卡 `--tp-size` 设置。保留 NPU Graph 开启；checkpoint 的 FP4 expert 配置也会被自动识别。
 与 `--enable-moe-expert-cache` 互斥。
 
 独立 CPU 调用：
@@ -115,13 +162,13 @@ import torch
 import torch_npu
 import nanovllm_ext
 
-# global I=2304；rank-local 矩阵形状为 w1/w3[I/TP,H/2]、w2[H,I/TP/2]。
+# 加载完整矩阵：w1/w3[I,H/2]、w2[H,I/2]；CPU engine 内部分片。
 moe = torch.classes.nanovllm.MXFP4MoE(
-    384, 5120, 2304, tp_rank, tp_size, [], 0, 10.0, True)
+    384, 5120, 2304, 4, [], 20, 10.0, True)
 for e in range(384):
     moe.load_expert(e, w1[e], s1[e], w3[e], s3[e], w2[e], s2[e])
-partial = moe.forward(x_cpu, ids_int32_cpu, routing_fp32_cpu)
-# 调用方对 partial 做模型 TP sum，之后按需要转换输出 dtype。
+output = moe.forward(x_cpu, ids_int32_cpu, routing_fp32_cpu)
+# output 已在 CPU 内规约完成，为完整 FP32 结果。
 ```
 
 权重与 scale 接受连续 CPU uint8/int8 原始字节矩阵。
@@ -131,16 +178,16 @@ CPU 激活接受 FP32/BF16/FP16；NPU 桥接同样支持这三种输入 dtype。
 ## 验证
 
 ```bash
-# 无 NPU 依赖的独立扩展：参考、NUMA、进程 TP。
+# 无 NPU 依赖的独立扩展：参考、NUMA、CPU 内部 TP。
 MAX_JOBS=2 NANOVLLM_TP_THREADS_PER_NODE=2 \
-  python Int8-gemm/test/test_mxfp4_moe.py --distributed
+  python Int8-gemm/test/test_mxfp4_moe.py
 
 # 完整扩展可通过 --library /path/to/nanovllm_ext.so 选择。
 # 已安装时，可传入 Python 中 nanovllm_ext.__file__ 对应的路径。
 PYTHONPATH="$PWD/moe_ascend_npu:$PWD/Int8-gemm/test" \
   NANOVLLM_TP_THREADS_PER_NODE=2 python Int8-gemm/test/test_mxfp4_sglang.py --library "$LIBRARY"
-NANOVLLM_TP_THREADS_PER_NODE=2 torchrun --standalone --nproc-per-node=2 \
-  Int8-gemm/test/test_mxfp4_moe_npu.py --library "$LIBRARY"
+NANOVLLM_TP_THREADS_PER_NODE=2 python \
+  Int8-gemm/test/test_mxfp4_moe_npu.py --library "$LIBRARY" --cpu-tp 4
 NANOVLLM_TP_THREADS_PER_NODE=2 python Int8-gemm/test/test_mxfp4_moe_checkpoint.py \
   /mnt/models/DeepSeek-V4.1-Flash-1017 --library "$LIBRARY"
 bash Int8-gemm/test/run_mxfp4.sh
@@ -148,12 +195,12 @@ PYTHONPATH="$PWD/moe_ascend_npu" bash moe_ascend_npu/tests/run_all.sh
 ```
 
 独立参考使用 FP64 解码/矩阵乘法，明确模拟 INT8 group-32、BF16 handoff、
-clamp 和路由加权。覆盖空 M、1/2/4/7/8/17/64/257/2051 行、TP=1/2/4/8、
-跨 3 NUMA 节点、Gloo 双进程 TP，以及非法和重复路由。
-真实权重测试使用 layer 0 的三个完整专家、M=1/8/33、TP=1/2/4/8，
-相对量化参考的 relative L2 约 0.35%..0.37%。这不等于原生 FP8 路径的模型精度评估。
-真实双 NPU HCCL 测试覆盖 FP16/BF16/FP32、M=1/8/33，
-all-reduce 位于捕获图中，每次 replay 都更新输入与路由。
+clamp 和路由加权。覆盖空 M、1..17/64/257/2051 行、CPU TP=1/2/4/8、
+跨 3 NUMA 节点、CPU 内规约，以及非法和重复路由。
+真实权重测试使用 layer 0 的三个完整专家、M=1/5/6/7/8/33、CPU TP=1/2/4/8，
+相对量化参考的 relative L2 约 0.32%..0.38%。这不等于原生 FP8 路径的模型精度评估。
+单 NPU 桥接测试覆盖 FP16/BF16/FP32、M=1/5/6/7/8/33，CPU TP 在回调内规约完成；
+每次 Graph replay 都更新输入与路由，设备侧不执行 TP collective。
 完整模型的加载、生成与任务精度评测需要另行验证。
 
 ## 性能复现
@@ -168,14 +215,14 @@ g++ -O3 -std=c++17 -march=armv8.2-a+dotprod+fp16 -pthread -I Int8-gemm \
 Kunpeng 920，物理 8 NUMA × 24 核，H=5120、I=2304、top-k=6。
 使用合成压缩权重、均匀轮转路由和合成输入；384 专家共 7,644,119,040 字节，
 每节点权重远大于 L3。记录 7 轮中位数，包含量化、三个投影、SwiGLU、
-scatter 和节点归并，排除一次性 repack、D2H/H2D 与模型 TP collective。
-GOPS 计数为 `6*M*topk*H*(I/TP)/seconds/1e9`。
+scatter 和节点归并，排除一次性 repack、D2H/H2D。
+GOPS 计数为 `6*M*topk*H*I/seconds/1e9`（CPU 内部 TP 不改变完整算量）。
 
 小 batch 的有效带宽按“本次活跃专家的 packed 权重字节数 / 时间”计算；
 它不是 DRAM 硬件计数器。大 batch 可能重复访问权重，不用此数推算实际内存流量。
 24 专家的基准另行保留，不能将较高的专家复用率外推为 384 专家的结果。
 
-当前默认 **4 NUMA × 20 worker，TP=1** 的实测结果（2026-10-26）：
+当前默认 **4 NUMA × 20 worker，CPU 内部 TP=4** 的实测结果（2026-10-26）：
 
 | M | 活跃专家 | 完整 CPU MoE ms | TOPS |
 |---:|---:|---:|---:|

@@ -17,7 +17,6 @@ namespace mxfp4 {
 namespace {
 constexpr int column_tile = 64;
 constexpr int row_tile = 32;
-constexpr int default_numa_nodes = 4;
 constexpr int default_threads_per_node = 20;
 
 struct Expert { PackedWeights gate, up, down; bool loaded = false; };
@@ -114,19 +113,15 @@ struct MoE::Impl {
 
     explicit Impl(MoeConfig c) : config(std::move(c)) {
         if (config.experts <= 0 || config.hidden <= 0 || config.hidden % 32 ||
-            config.tp_size <= 0 || config.tp_rank < 0 || config.tp_rank >= config.tp_size ||
-            config.intermediate <= 0 || config.intermediate % config.tp_size ||
-            (config.intermediate / config.tp_size) % 32 || config.threads_per_node < 0 || !finite(config.swiglu_limit))
+            config.tp_size <= 0 || config.intermediate <= 0 || config.intermediate % 32 ||
+            config.threads_per_node < 0 || !finite(config.swiglu_limit))
             throw std::invalid_argument("invalid MXFP4 MoE dimensions/TP: each intermediate shard must align to 32");
-        local_i = config.intermediate / config.tp_size;
+        local_i = config.intermediate;
         const int available = numa_max_node() + 1;
-        const bool default_placement = config.nodes.empty();
-        const int budget_nodes = std::min(default_numa_nodes, available);
-        if (default_placement) {
-            for (int n = config.tp_rank; n < budget_nodes; n += config.tp_size) config.nodes.push_back(n);
-            if (config.nodes.empty()) config.nodes.push_back(config.tp_rank % budget_nodes);
-        }
+        if (config.nodes.empty())
+            for (int n = 0; n < std::min(config.tp_size, available); ++n) config.nodes.push_back(n);
         if (config.nodes.size() > size_t(local_i / 32)) config.nodes.resize(local_i / 32);
+        config.tp_size = int(config.nodes.size());
         std::unordered_set<int> seen;
         int offset = 0;
         for (size_t j = 0; j < config.nodes.size(); ++j) {
@@ -136,15 +131,7 @@ struct MoE::Impl {
             const int groups = local_i / 32 / int(config.nodes.size()) + (int(j) < local_i / 32 % int(config.nodes.size()));
             auto exec = nanovllm::NumaExecutorManager::get(id);
             int requested_threads = config.threads_per_node;
-            if (requested_threads == 0) {
-                requested_threads = default_threads_per_node;
-                if (default_placement && config.tp_size > budget_nodes) {
-                    // More TP ranks than nodes: divide this node's worker
-                    // budget, instead of giving every rank another 20 workers.
-                    const int ranks = (config.tp_size - 1 - id) / budget_nodes + 1;
-                    requested_threads = std::max(1, default_threads_per_node / ranks);
-                }
-            }
+            if (requested_threads == 0) requested_threads = default_threads_per_node;
             const int threads = std::min(requested_threads, exec->pool->num_threads());
             nodes.push_back({id, offset, groups * 32, threads, std::move(exec), std::vector<Expert>(config.experts)});
             offset += groups * 32;
@@ -218,7 +205,6 @@ struct MoE::Impl {
 MoE::MoE(MoeConfig config) : impl_(std::make_unique<Impl>(std::move(config))) {}
 MoE::~MoE() = default;
 const MoeConfig& MoE::config() const { return impl_->config; }
-int MoE::local_intermediate() const { return impl_->local_i; }
 
 void MoE::load_expert(int e, const uint8_t* w1, const uint8_t* s1,
                       const uint8_t* w3, const uint8_t* s3, const uint8_t* w2, const uint8_t* s2) {

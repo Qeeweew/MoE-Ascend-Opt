@@ -7,7 +7,7 @@ void register_mxfp4_moe_npu(torch::Library& m);
 
 TORCH_LIBRARY_FRAGMENT(nanovllm, m) {
     m.class_<MXFP4MoEHandle>("MXFP4MoE")
-        .def(torch::init<int64_t, int64_t, int64_t, int64_t, int64_t, std::vector<int64_t>, int64_t, double, bool>())
+        .def(torch::init<int64_t, int64_t, int64_t, int64_t, std::vector<int64_t>, int64_t, double, bool>())
         .def("load_expert", &MXFP4MoEHandle::load_expert)
         .def("forward", &MXFP4MoEHandle::forward)
         .def("packed_bytes", &MXFP4MoEHandle::packed_bytes);

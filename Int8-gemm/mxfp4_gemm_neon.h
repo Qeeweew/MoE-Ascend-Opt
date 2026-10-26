@@ -171,91 +171,94 @@ void tile_rx8_bias_sdot(int groups, const int8_t* a, const float* as,
     "fmul v" #DOT ".4s, v" #DOT ".4s, v" #AREG ".s[" #LANE "]\n" \
     "fmla v" #OUT ".4s, v" #DOT ".4s, v26.4s\n"
 
+// MR=5..8 shares each decoded weight across the first four rows and an
+// exact 1/2/3/4-row tail. The activation format stays four-row tiled: the
+// second tile occupies 1, 2 or 4 lanes (three rows have one padding lane).
+// All row/bias conditions are assembler constants, with no runtime branches.
+template<int R, bool Biased>
 __attribute__((noinline))
-void tile_8x4_sdot(int groups, const int8_t* a, const float* as,
+void tile_rx4_sdot(int groups, const int8_t* a, const float* as,
                   const uint8_t* b, const uint16_t* bs, float* c, int ldc) {
+    static_assert(R >= 5 && R <= 8, "invalid MXFP4 microkernel row count");
     const auto* a4 = a + size_t(groups) * 128;
     const auto* as4 = as + size_t(groups) * 4;
     const intptr_t stride = intptr_t(ldc) * sizeof(float);
     asm volatile(
         "ldr q16, [%[lut]]\n" "movi v17.16b, #15\n"
-        MX_ZERO_OUT
-        "1:\n"
-        "prfm pldl1keep, [%[b], #1024]\n" "prfm pldl1keep, [%[bs], #128]\n"
-        MX_ZERO_DOT
-        ".rept 4\n"
-        "ldr q18, [%[b]], #32\n"
-        "ldp q24, q25, [%[a]], #32\n" "ldp q20, q21, [%[a4]], #32\n"
-        "and v22.16b, v18.16b, v17.16b\n" "ushr v23.16b, v18.16b, #4\n"
-        "tbl v22.16b, {v16.16b}, v22.16b\n" "tbl v23.16b, {v16.16b}, v23.16b\n"
-        MX_DOT8(8, 24, 0, 22) MX_DOT8(9, 24, 1, 22) MX_DOT8(10, 24, 2, 22) MX_DOT8(11, 24, 3, 22)
-        MX_DOT8(12, 20, 0, 22) MX_DOT8(13, 20, 1, 22) MX_DOT8(14, 20, 2, 22) MX_DOT8(15, 20, 3, 22)
-        MX_DOT8(8, 25, 0, 23) MX_DOT8(9, 25, 1, 23) MX_DOT8(10, 25, 2, 23) MX_DOT8(11, 25, 3, 23)
-        MX_DOT8(12, 21, 0, 23) MX_DOT8(13, 21, 1, 23) MX_DOT8(14, 21, 2, 23) MX_DOT8(15, 21, 3, 23)
-        ".endr\n"
-        "ldr d26, [%[bs]], #16\n" "shll v26.4s, v26.4h, #16\n"
-        "ldr q27, [%[as]], #16\n" "ldr q28, [%[as4]], #16\n"
-        MX_SCALE8(0, 8, 27, 0) MX_SCALE8(1, 9, 27, 1) MX_SCALE8(2, 10, 27, 2) MX_SCALE8(3, 11, 27, 3)
-        MX_SCALE8(4, 12, 28, 0) MX_SCALE8(5, 13, 28, 1) MX_SCALE8(6, 14, 28, 2) MX_SCALE8(7, 15, 28, 3)
-        "subs %w[g], %w[g], #1\n" "b.ne 1b\n"
-#define MX_STORE8(REG) "str q" #REG ", [%[c]]\n" "add %[c], %[c], %[stride]\n"
-        MX_STORE8(0) MX_STORE8(1) MX_STORE8(2) MX_STORE8(3) MX_STORE8(4) MX_STORE8(5) MX_STORE8(6)
-        "str q7, [%[c]]\n"
-#undef MX_STORE8
-        : [a] "+&r"(a), [a4] "+&r"(a4), [as] "+&r"(as), [as4] "+&r"(as4), [b] "+&r"(b),
-          [bs] "+&r"(bs), [g] "+&r"(groups), [c] "+&r"(c)
-        : [lut] "r"(fp4_lut), [stride] "r"(stride) : MX_CLOBBERS);
-}
-
-__attribute__((noinline))
-void tile_8x4_bias_sdot(int groups, const int8_t* a, const float* as,
-                  const uint8_t* b, const uint16_t* bs, float* c, int ldc) {
-    const auto* a4 = a + size_t(groups) * 128;
-    const auto* as4 = as + size_t(groups) * 4;
-    const intptr_t stride = intptr_t(ldc) * sizeof(float);
-    asm volatile(
-        "ldr q16, [%[lut]]\n" "movi v17.16b, #15\n"
+        ".if %c[bias]\n"
         "movi v31.4s, #0xbc, lsl #16\n" "shl v31.4s, v31.4s, #4\n"
+        ".endif\n"
         MX_ZERO_OUT
         "1:\n"
         "prfm pldl1keep, [%[b], #1024]\n" "prfm pldl1keep, [%[bs], #128]\n"
+        ".if %c[bias]\n"
         "ldr d26, [%[bs]], #16\n" "shll v26.4s, v26.4h, #16\n"
         "add v26.4s, v26.4s, v31.4s\n"
-        "mov v8.16b, v26.16b\n"
-        "mov v9.16b, v26.16b\n"
-        "mov v10.16b, v26.16b\n"
-        "mov v11.16b, v26.16b\n"
+        "mov v8.16b, v26.16b\n" "mov v9.16b, v26.16b\n"
+        "mov v10.16b, v26.16b\n" "mov v11.16b, v26.16b\n"
         "mov v12.16b, v26.16b\n"
-        "mov v13.16b, v26.16b\n"
-        "mov v14.16b, v26.16b\n"
-        "mov v15.16b, v26.16b\n"
+        ".if %c[rows] > 5\n" "mov v13.16b, v26.16b\n" ".endif\n"
+        ".if %c[rows] > 6\n" "mov v14.16b, v26.16b\n" ".endif\n"
+        ".if %c[rows] > 7\n" "mov v15.16b, v26.16b\n" ".endif\n"
+        ".else\n"
+        "movi v8.4s, #0\n" "movi v9.4s, #0\n"
+        "movi v10.4s, #0\n" "movi v11.4s, #0\n" "movi v12.4s, #0\n"
+        ".if %c[rows] > 5\n" "movi v13.4s, #0\n" ".endif\n"
+        ".if %c[rows] > 6\n" "movi v14.4s, #0\n" ".endif\n"
+        ".if %c[rows] > 7\n" "movi v15.4s, #0\n" ".endif\n"
+        ".endif\n"
         ".rept 4\n"
         "ldr q18, [%[b]], #32\n"
-        "ldp q24, q25, [%[a]], #32\n" "ldp q20, q21, [%[a4]], #32\n"
+        "ldp q24, q25, [%[a]], #32\n"
+        ".if %c[rows] == 5\n" "ldr d20, [%[a4]], #8\n"
+        ".elseif %c[rows] == 6\n" "ldr q20, [%[a4]], #16\n"
+        ".else\n" "ldp q20, q21, [%[a4]], #32\n" ".endif\n"
         "and v22.16b, v18.16b, v17.16b\n" "ushr v23.16b, v18.16b, #4\n"
         "tbl v22.16b, {v16.16b}, v22.16b\n" "tbl v23.16b, {v16.16b}, v23.16b\n"
         MX_DOT8(8, 24, 0, 22) MX_DOT8(9, 24, 1, 22) MX_DOT8(10, 24, 2, 22) MX_DOT8(11, 24, 3, 22)
-        MX_DOT8(12, 20, 0, 22) MX_DOT8(13, 20, 1, 22) MX_DOT8(14, 20, 2, 22) MX_DOT8(15, 20, 3, 22)
+        MX_DOT8(12, 20, 0, 22)
+        ".if %c[rows] > 5\n" MX_DOT8(13, 20, 1, 22) ".endif\n"
+        ".if %c[rows] > 6\n" MX_DOT8(14, 20, 2, 22) ".endif\n"
+        ".if %c[rows] > 7\n" MX_DOT8(15, 20, 3, 22) ".endif\n"
         MX_DOT8(8, 25, 0, 23) MX_DOT8(9, 25, 1, 23) MX_DOT8(10, 25, 2, 23) MX_DOT8(11, 25, 3, 23)
-        MX_DOT8(12, 21, 0, 23) MX_DOT8(13, 21, 1, 23) MX_DOT8(14, 21, 2, 23) MX_DOT8(15, 21, 3, 23)
+        ".if %c[rows] == 5\n" MX_DOT8(12, 20, 1, 23)
+        ".elseif %c[rows] == 6\n" MX_DOT8(12, 20, 2, 23) MX_DOT8(13, 20, 3, 23)
+        ".else\n"
+        MX_DOT8(12, 21, 0, 23) MX_DOT8(13, 21, 1, 23) MX_DOT8(14, 21, 2, 23)
+        ".if %c[rows] > 7\n" MX_DOT8(15, 21, 3, 23) ".endif\n"
+        ".endif\n"
         ".endr\n"
-        "ldr q27, [%[as]], #16\n" "ldr q28, [%[as4]], #16\n"
-        "fsub v8.4s, v8.4s, v26.4s\n" "fmla v0.4s, v8.4s, v27.s[0]\n"
-        "fsub v9.4s, v9.4s, v26.4s\n" "fmla v1.4s, v9.4s, v27.s[1]\n"
-        "fsub v10.4s, v10.4s, v26.4s\n" "fmla v2.4s, v10.4s, v27.s[2]\n"
-        "fsub v11.4s, v11.4s, v26.4s\n" "fmla v3.4s, v11.4s, v27.s[3]\n"
-        "fsub v12.4s, v12.4s, v26.4s\n" "fmla v4.4s, v12.4s, v28.s[0]\n"
-        "fsub v13.4s, v13.4s, v26.4s\n" "fmla v5.4s, v13.4s, v28.s[1]\n"
-        "fsub v14.4s, v14.4s, v26.4s\n" "fmla v6.4s, v14.4s, v28.s[2]\n"
-        "fsub v15.4s, v15.4s, v26.4s\n" "fmla v7.4s, v15.4s, v28.s[3]\n"
+        ".if !%c[bias]\n"
+        "ldr d26, [%[bs]], #16\n" "shll v26.4s, v26.4h, #16\n"
+        ".endif\n"
+        "ldr q27, [%[as]], #16\n"
+        ".if %c[rows] == 5\n" "ldr s28, [%[as4]], #4\n"
+        ".elseif %c[rows] == 6\n" "ldr d28, [%[as4]], #8\n"
+        ".else\n" "ldr q28, [%[as4]], #16\n" ".endif\n"
+#define MX_SCALE_ROWS(OUT, DOT, AREG, LANE) \
+        ".if %c[bias]\n" \
+        "fsub v" #DOT ".4s, v" #DOT ".4s, v26.4s\n" \
+        "fmla v" #OUT ".4s, v" #DOT ".4s, v" #AREG ".s[" #LANE "]\n" \
+        ".else\n" MX_SCALE8(OUT, DOT, AREG, LANE) ".endif\n"
+        MX_SCALE_ROWS(0, 8, 27, 0) MX_SCALE_ROWS(1, 9, 27, 1)
+        MX_SCALE_ROWS(2, 10, 27, 2) MX_SCALE_ROWS(3, 11, 27, 3)
+        MX_SCALE_ROWS(4, 12, 28, 0)
+        ".if %c[rows] > 5\n" MX_SCALE_ROWS(5, 13, 28, 1) ".endif\n"
+        ".if %c[rows] > 6\n" MX_SCALE_ROWS(6, 14, 28, 2) ".endif\n"
+        ".if %c[rows] > 7\n" MX_SCALE_ROWS(7, 15, 28, 3) ".endif\n"
+#undef MX_SCALE_ROWS
         "subs %w[g], %w[g], #1\n" "b.ne 1b\n"
-#define MX_STORE8(REG) "str q" #REG ", [%[c]]\n" "add %[c], %[c], %[stride]\n"
-        MX_STORE8(0) MX_STORE8(1) MX_STORE8(2) MX_STORE8(3) MX_STORE8(4) MX_STORE8(5) MX_STORE8(6)
-        "str q7, [%[c]]\n"
-#undef MX_STORE8
+#define MX_STORE_ROW(REG) "str q" #REG ", [%[c]]\n" "add %[c], %[c], %[stride]\n"
+        MX_STORE_ROW(0) MX_STORE_ROW(1) MX_STORE_ROW(2) MX_STORE_ROW(3)
+        ".if %c[rows] > 5\n" MX_STORE_ROW(4) ".else\n" "str q4, [%[c]]\n" ".endif\n"
+        ".if %c[rows] > 6\n" MX_STORE_ROW(5) ".elseif %c[rows] == 6\n" "str q5, [%[c]]\n" ".endif\n"
+        ".if %c[rows] > 7\n" MX_STORE_ROW(6) ".elseif %c[rows] == 7\n" "str q6, [%[c]]\n" ".endif\n"
+        ".if %c[rows] == 8\n" "str q7, [%[c]]\n" ".endif\n"
+#undef MX_STORE_ROW
         : [a] "+&r"(a), [a4] "+&r"(a4), [as] "+&r"(as), [as4] "+&r"(as4), [b] "+&r"(b),
           [bs] "+&r"(bs), [g] "+&r"(groups), [c] "+&r"(c)
-        : [lut] "r"(fp4_lut), [stride] "r"(stride) : MX_CLOBBERS, "v31");
+        : [lut] "r"(fp4_lut), [stride] "r"(stride), [rows] "i"(R), [bias] "i"(Biased ? 1 : 0)
+        : MX_CLOBBERS, "v31");
 }
 
 #undef MX_ZERO_OUT

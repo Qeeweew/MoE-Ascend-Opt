@@ -1,7 +1,7 @@
 # MXFP4 × INT8 CPU GEMM 初版
 
 分支：`feat/mxfp4-int8-gemm`。本文记录初版独立单核 GEMM 的设计和基准；
-后续已实现完整专家调度、SwiGLU、模型 TP 和 NPU Graph 桥接，见
+后续已实现完整专家调度、SwiGLU、CPU 内部 TP 和 NPU Graph 桥接，见
 [完整 CPU MoE](mxfp4_cpu_moe.md)。SGLang 与 sgl-kernel-npu 源码保持原样。
 
 ## 数值路径
@@ -30,8 +30,9 @@
 - `Int8-gemm/mxfp4_gemm.{h,cpp}`：Torch 独立 API、权重重排、激活量化、基线 kernel 和 GEMM dispatch。
 - `Int8-gemm/mxfp4_gemm_neon.h`：显式 NEON/SDOT 调度，逐 K8 解码，K32 内展开四步。
   FP32 输出累加器跨组保留在寄存器，计算循环没有栈读写。
-- M 尾块支持 1/2/3/4 行；单 token 和双 token 使用紧凑激活布局。
-  M≥8 时使用 8×4 tile，复用两块既有 4 行激活，使一次权重解码服务 8 行。
+- MR=1..8 均有编译期模板特化；单 token 和双 token 使用紧凑激活布局。
+  MR=1..4 使用 NR=8，MR=5..8 使用 NR=4；后者复用既有 4 行激活及紧凑尾块，
+  一次权重解码服务当前 tile 的所有行。M>8 按 8 行循环，尾部直接调用对应特化。
 - 对权重和 scale 做预取。N 尾块用局部输出缓冲，不越界写结果。
 - 基线采用与现有 Q4_0 相同的 4×8 / K32 分组方式，替换为 FP4 查表；
   基线和优化版共用相同的量化结果与已打包权重。
@@ -94,7 +95,7 @@ JSONL 单独记录量化/打包时间，GEMM 时间不包含激活量化或一�
 
 ## 验证
 
-- 487 组独立标量量化 / FP64 参考校验，两套 kernel：M=0..65 中的多种 tile/尾块，
+- 904 组独立标量量化 / FP64 参考校验，两套 kernel：M=0..17 及 65 的 tile/尾块，
   N 尾块、输出 stride 与保护区、K=32/64/96/2304/5120、全部 FP4 编码、scale 边界。
 - Torch 入口 80 组形状/字节类型组合，覆盖非连续输入、空 M 和非法 scale。
   使用独立分组反量化参考；误差阈值按分组贡献绝对值之和设定，覆盖输出抵消的情况。

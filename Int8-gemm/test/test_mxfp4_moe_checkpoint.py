@@ -1,4 +1,4 @@
-"""Real DeepSeek expert MoE, synthetic BF16 activations, complete TP sum."""
+"""Real DeepSeek expert MoE, synthetic BF16 activations, CPU-internal TP sum."""
 import argparse
 import json
 from pathlib import Path
@@ -42,16 +42,14 @@ def main():
         weights.append(matrices)
     h, inter = weights[0][0].shape[1] * 2, weights[0][0].shape[0]
     rng = torch.Generator().manual_seed(20261026)
-    for m in (1, 8, 33):
+    for m in (1, 5, 6, 7, 8, 33):
         x = torch.randn(m, h, generator=rng).bfloat16()
         ids = torch.tensor([[0, 1, 2]], dtype=torch.int32).expand(m, -1).contiguous()
         route = torch.rand(m, 3, generator=rng)
         route /= route.sum(-1, keepdim=True)
         expected = reference(x.float(), ids, route, weights)
         for tp in (1, 2, 4, 8):
-            result = torch.zeros(m, h)
-            for rank in range(tp):
-                result += make_engine(weights, h, inter, tp, rank, nodes=(rank,), threads=2).forward(x, ids, route)
+            result = make_engine(weights, h, inter, tp=tp, threads=2).forward(x, ids, route)
             relative = compare(result, expected, f"real MoE M={m} TP={tp}")
             print(f"PASS real MoE M={m} TP={tp} relative_l2={relative:.6g}", flush=True)
 

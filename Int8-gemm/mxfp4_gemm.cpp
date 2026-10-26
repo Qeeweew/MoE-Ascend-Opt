@@ -102,7 +102,7 @@ void compute(int am, int bn, int k, const int8_t* aq, const float* ad,
              const PackedWeights& b, int n_begin, float* c, int ldc) {
     const int groups = k / 32;
     for (int m = 0; m < am;) {
-        const int rows = Optimized && am - m >= 8 ? 8 : std::min(4, am - m);
+        const int rows = std::min(Optimized ? 8 : 4, am - m);
         const auto* ap = aq + size_t(m) * k;
         const auto* as = ad + size_t(m) * groups;
         for (int n = 0; n < bn; n += 8) {
@@ -117,15 +117,21 @@ void compute(int am, int bn, int k, const int8_t* aq, const float* ad,
                     case 2: if (b.biased_dot_safe) tile_rx8_bias_sdot<2>(groups, ap, as, bp, bs, dest, stride); else tile_rx8_sdot<2>(groups, ap, as, bp, bs, dest, stride); break;
                     case 3: if (b.biased_dot_safe) tile_rx8_bias_sdot<3>(groups, ap, as, bp, bs, dest, stride); else tile_rx8_sdot<3>(groups, ap, as, bp, bs, dest, stride); break;
                     case 4: if (b.biased_dot_safe) tile_rx8_bias_sdot<4>(groups, ap, as, bp, bs, dest, stride); else tile_rx8_sdot<4>(groups, ap, as, bp, bs, dest, stride); break;
-                    case 8:
-                        if (b.biased_dot_safe) {
-                            tile_8x4_bias_sdot(groups, ap, as, bp, bs, dest, stride);
-                            tile_8x4_bias_sdot(groups, ap, as, bp + 16, bs + 4, dest + 4, stride);
-                        } else {
-                            tile_8x4_sdot(groups, ap, as, bp, bs, dest, stride);
-                            tile_8x4_sdot(groups, ap, as, bp + 16, bs + 4, dest + 4, stride);
-                        }
-                        break;
+#define MX_DISPATCH_ROWS(R) \
+                    case R: \
+                        if (b.biased_dot_safe) { \
+                            tile_rx4_sdot<R, true>(groups, ap, as, bp, bs, dest, stride); \
+                            tile_rx4_sdot<R, true>(groups, ap, as, bp + 16, bs + 4, dest + 4, stride); \
+                        } else { \
+                            tile_rx4_sdot<R, false>(groups, ap, as, bp, bs, dest, stride); \
+                            tile_rx4_sdot<R, false>(groups, ap, as, bp + 16, bs + 4, dest + 4, stride); \
+                        } \
+                        break
+                    MX_DISPATCH_ROWS(5);
+                    MX_DISPATCH_ROWS(6);
+                    MX_DISPATCH_ROWS(7);
+                    MX_DISPATCH_ROWS(8);
+#undef MX_DISPATCH_ROWS
                 }
             } else switch (rows) {
                 case 1: tile<1>(groups, ap, as, bp, bs, dest, stride); break;

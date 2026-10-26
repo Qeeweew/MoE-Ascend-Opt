@@ -1,4 +1,4 @@
-"""Exercise the real patch's checkpoint loader/TP slices without a full model."""
+"""Exercise the real patch's checkpoint loader/CPU TP without a full model."""
 import argparse
 from pathlib import Path
 import sys
@@ -40,21 +40,20 @@ def actual_layer(library, weights, x, ids, routing):
     config = SimpleNamespace(is_fp4_experts=True, get_name=lambda: "fp8")
     # This explicit method must be overridden before create_weights, and the
     # original quant_config must remain installed for nonexpert model layers.
-    for tp in (1, 2, 4, 8):
-        result = torch.zeros_like(x, dtype=torch.float32)
-        for rank in range(tp):
-            with get_parallel().override(moe_tp_size=tp, moe_tp_rank=rank, moe_ep_size=1,
-                    moe_ep_rank=0, tp_size=tp, tp_rank=rank, attn_tp_size=tp, tp_group=None):
-                layer = FusedMoE(3, 64, 256, 0, top_k=3, params_dtype=torch.bfloat16,
-                    quant_config=config, quant_method=object(), swiglu_limit=10.)
-                assert isinstance(layer.quant_method, MXFP4OffloadMethod)
-                assert layer.quant_config is config
-                assert layer.should_fuse_routed_scaling_factor_in_topk
-                load_weights(layer.quant_method, layer, weights)
-                assert isinstance(layer.dispatcher, MXFP4CPUDispatcher)
-                topk = StandardTopKOutput(routing, ids, None)
-                result += layer(x, topk).float()
-        compare(result, reference(x.float(), ids, routing, weights), f"upstream FusedMoE TP={tp}")
+    for cpu_tp in (1, 2, 4, 8):
+        with get_parallel().override(moe_tp_size=1, moe_tp_rank=0, moe_ep_size=1,
+                moe_ep_rank=0, tp_size=1, tp_rank=0, tp_group=None):
+            layer = FusedMoE(3, 64, 256, 0, top_k=3, params_dtype=torch.bfloat16,
+                quant_config=config, quant_method=object(), swiglu_limit=10.)
+            assert isinstance(layer.quant_method, MXFP4OffloadMethod)
+            assert layer.quant_config is config
+            assert layer.should_fuse_routed_scaling_factor_in_topk
+            layer.quant_method.cpu_tp_size = cpu_tp
+            load_weights(layer.quant_method, layer, weights)
+            assert isinstance(layer.dispatcher, MXFP4CPUDispatcher)
+            topk = StandardTopKOutput(routing, ids, None)
+            result = layer(x, topk).float()
+        compare(result, reference(x.float(), ids, routing, weights), f"upstream FusedMoE CPU_TP={cpu_tp}")
     # Also exercise the actual layer through its graph-safe NPU bridge.
     torch.npu.set_device(0)
     with get_parallel().override(moe_tp_size=1, moe_tp_rank=0, moe_ep_size=1,
@@ -86,7 +85,7 @@ def actual_layer(library, weights, x, ids, routing):
             torch.npu.synchronize()
             compare(output.cpu(), reference(x.float(), ids, nw.cpu(), weights), "upstream FusedMoE NPU graph")
             compare(second_output.cpu(), reference(x.float(), ids, nw.cpu(), weights), "second layer NPU graph")
-    print("PASS upstream FusedMoE constructor/CLI/dispatch/combine, TP=1/2/4/8, NPU eager + Graph")
+    print("PASS upstream FusedMoE constructor/CLI/dispatch/combine, CPU TP=1/2/4/8, single-NPU eager + Graph")
 
 
 def main():
@@ -100,22 +99,20 @@ def main():
     x = torch.randn(17, 64, generator=rng).bfloat16()
     ids = torch.randint(0, 3, (17, 3), dtype=torch.int32, generator=rng)
     routing = torch.rand(17, 3, generator=rng)
-    for tp in (1, 2, 4, 8):
-        result = torch.zeros_like(x, dtype=torch.float32)
-        for rank in range(tp):
-            method = MXFP4OffloadMethod()
-            layer = torch.nn.Module()
-            layer.moe_tp_rank, layer.moe_tp_size, layer.moe_ep_size = rank, tp, 1
-            method.create_weights(layer, 3, 64, 256 // tp, torch.bfloat16, moe_intermediate_size=256)
-            method.create_moe_runner(layer, SimpleNamespace(activation="silu", is_gated=True,
-                apply_router_weight_on_input=False, swiglu_limit=10.))
-            load_weights(method, layer, weights)
-            assert layer.w13_weight.numel() == 0 and layer.w2_weight.numel() == 0
-            dispatch = SimpleNamespace(hidden_states=x, topk_output=SimpleNamespace(topk_ids=ids, topk_weights=routing))
-            result += method.apply(layer, dispatch).hidden_states.float()
-        compare(result, reference(x.float(), ids, routing, weights), f"SGLang patch TP={tp}")
+    for cpu_tp in (1, 2, 4, 8):
+        method = MXFP4OffloadMethod(cpu_tp_size=cpu_tp)
+        layer = torch.nn.Module()
+        layer.moe_tp_rank, layer.moe_tp_size, layer.moe_ep_size = 0, 1, 1
+        method.create_weights(layer, 3, 64, 256, torch.bfloat16, moe_intermediate_size=256)
+        method.create_moe_runner(layer, SimpleNamespace(activation="silu", is_gated=True,
+            apply_router_weight_on_input=False, swiglu_limit=10.))
+        load_weights(method, layer, weights)
+        assert layer.w13_weight.numel() == 0 and layer.w2_weight.numel() == 0
+        dispatch = SimpleNamespace(hidden_states=x, topk_output=SimpleNamespace(topk_ids=ids, topk_weights=routing))
+        result = method.apply(layer, dispatch).hidden_states.float()
+        compare(result, reference(x.float(), ids, routing, weights), f"SGLang patch CPU_TP={cpu_tp}")
     assert is_mxfp4_config(SimpleNamespace(is_fp4_experts=True))
-    print("PASS SGLang checkpoint loader: raw E8M0 bytes, gate/up order, TP=1/2/4/8, rank partials, released raw copies")
+    print("PASS SGLang checkpoint loader: raw E8M0 bytes, gate/up order, CPU TP=1/2/4/8, full CPU reduction, released raw copies")
     if args.library and "nanovllm_ext" in args.library.name:
         actual_layer(args.library, weights, x, ids, routing)
 

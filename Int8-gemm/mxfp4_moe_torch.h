@@ -7,12 +7,12 @@
 struct MXFP4MoEHandle : torch::CustomClassHolder {
     std::unique_ptr<mxfp4::MoE> engine;
     MXFP4MoEHandle(int64_t experts, int64_t hidden, int64_t intermediate,
-                   int64_t tp_rank, int64_t tp_size, std::vector<int64_t> nodes,
+                   int64_t tp_size, std::vector<int64_t> nodes,
                    int64_t threads, double limit, bool bf16) {
-        for (auto v : {experts, hidden, intermediate, tp_rank, tp_size, threads})
+        for (auto v : {experts, hidden, intermediate, tp_size, threads})
             TORCH_CHECK(v >= 0 && v <= std::numeric_limits<int>::max(), "MXFP4 MoE dimension/rank out of range");
         mxfp4::MoeConfig config{int(experts), int(hidden), int(intermediate)};
-        config.tp_rank = int(tp_rank); config.tp_size = int(tp_size);
+        config.tp_size = int(tp_size);
         config.threads_per_node = int(threads); config.swiglu_limit = float(limit); config.bf16_handoff = bf16;
         for (auto n : nodes) {
             TORCH_CHECK(n >= 0 && n <= std::numeric_limits<int>::max(), "invalid MXFP4 NUMA node");
@@ -29,7 +29,7 @@ struct MXFP4MoEHandle : torch::CustomClassHolder {
     void load_expert(int64_t expert, const at::Tensor& w1, const at::Tensor& s1,
                       const at::Tensor& w3, const at::Tensor& s3,
                       const at::Tensor& w2, const at::Tensor& s2) {
-        const int h = engine->config().hidden, i = engine->local_intermediate();
+        const int h = engine->config().hidden, i = engine->config().intermediate;
         byte_matrix(w1, i, h / 2); byte_matrix(w3, i, h / 2); byte_matrix(w2, h, i / 2);
         byte_matrix(s1, i, h / 32); byte_matrix(s3, i, h / 32); byte_matrix(s2, h, i / 32);
         TORCH_CHECK(expert >= 0 && expert < engine->config().experts, "invalid MXFP4 expert id");

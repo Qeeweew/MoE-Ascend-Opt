@@ -109,8 +109,8 @@ int main(int argc, char** argv) try {
         const int n = std::stoi(argv[1]), k = std::stoi(argv[2]);
         const auto w = read<uint8_t>(argv[3], size_t(n) * k / 2);
         const auto s = read<uint8_t>(argv[4], size_t(n) * k / 32);
-        for (int m : {1, 4, 7, 8, 9}) check(m, n, k, w, s, rng);
-        std::cout << "PASS real checkpoint weights N=" << n << " K=" << k << " M=1,4,7,8,9\n";
+        for (int m = 1; m <= 17; ++m) check(m, n, k, w, s, rng);
+        std::cout << "PASS real checkpoint weights N=" << n << " K=" << k << " M=1..17\n";
         return 0;
     }
     require(argc == 1, "usage: test_mxfp4_gemm [N K weights.bin e8m0.bin]");
@@ -120,7 +120,7 @@ int main(int argc, char** argv) try {
             std::vector<uint8_t> w(size_t(n) * k / 2), s(size_t(n) * k / 32);
             for (auto& x : w) x = uint8_t(rng());
             for (auto& x : s) x = uint8_t(113 + rng() % 20);
-            for (int m : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 17, 65}) {
+            for (int m : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 65}) {
                 check(m, n, k, w, s, rng);
                 ++cases;
             }
@@ -130,9 +130,10 @@ int main(int argc, char** argv) try {
     for (uint8_t e : {0, 1, 2, 127, 128, 232, 233, 253, 254}) {
         std::vector<uint8_t> w(16 * 32 / 2), s(16, e);
         for (size_t i = 0; i < w.size(); ++i) w[i] = uint8_t((i % 16) * 17);
-        check(7, 16, 32, w, s, rng, true);
-        check(8, 16, 32, w, s, rng, true);
-        ++cases;
+        for (int m = 1; m <= 16; ++m) {
+            check(m, 16, 32, w, s, rng, true);
+            ++cases;
+        }
     }
     uint8_t w[16]{}, s[1]{255};
     invalid([&] { mxfp4::pack_weights(1, 32, w, s); });

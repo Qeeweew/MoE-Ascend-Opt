@@ -1,15 +1,12 @@
-"""Independent routed MoE reference, NUMA shards, TP shards and process TP.
+"""Independent routed MoE reference and CPU-internal NUMA TP.
 
-MAX_JOBS=2 python Int8-gemm/test/test_mxfp4_moe.py [--library path.so] [--distributed]
+MAX_JOBS=2 python Int8-gemm/test/test_mxfp4_moe.py [--library path.so]
 """
 import argparse
 import os
 from pathlib import Path
-import tempfile
 
 import torch
-import torch.distributed as dist
-import torch.multiprocessing as mp
 from torch.utils.cpp_extension import load
 
 
@@ -39,19 +36,10 @@ def make_weights(e=7, h=128, i=256, seed=123):
     return result
 
 
-def make_engine(weights, h, i, tp=1, rank=0, nodes=(0,), bf16=True, threads=2, limit=10.):
-    op = torch.classes.nanovllm.MXFP4MoE(len(weights), h, i, rank, tp, list(nodes), threads, limit, bf16)
-    local = i // tp
+def make_engine(weights, h, i, tp=4, nodes=(), bf16=True, threads=2, limit=10.):
+    op = torch.classes.nanovllm.MXFP4MoE(len(weights), h, i, tp, list(nodes), threads, limit, bf16)
     for e, tensors in enumerate(weights):
-        sliced = []
-        for projection, (w, s) in enumerate(zip(tensors[0::2], tensors[1::2])):
-            start = rank * local
-            if projection < 2:
-                sliced += [w[start:start + local].contiguous(), s[start:start + local].contiguous()]
-            else:
-                sliced += [w[:, start // 2:(start + local) // 2].contiguous(),
-                           s[:, start // 32:(start + local) // 32].contiguous()]
-        op.load_expert(e, *sliced)
+        op.load_expert(e, *tensors)
     return op
 
 
@@ -98,27 +86,9 @@ def compare(actual, expected, name):
     return relative
 
 
-def distributed_worker(rank, world, library, init_file):
-    torch.set_num_threads(1)
-    load_library(library)
-    dist.init_process_group("gloo", init_method="file://" + init_file, rank=rank, world_size=world)
-    weights = make_weights()
-    op = make_engine(weights, 128, 256, world, rank, nodes=(rank,), threads=2)
-    rng = torch.Generator().manual_seed(657)
-    for m in (1, 7, 33):
-        x = torch.randn(m, 128, generator=rng)
-        ids = torch.randint(0, 7, (m, 3), dtype=torch.int32, generator=rng)
-        routing = torch.rand(m, 3, generator=rng)
-        result = op.forward(x, ids, routing)
-        dist.all_reduce(result)
-        compare(result, reference(x, ids, routing, weights), f"process TP={world} rank={rank} M={m}")
-    dist.destroy_process_group()
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path)
-    parser.add_argument("--distributed", action="store_true")
     args = parser.parse_args()
     os.environ.setdefault("NANOVLLM_TP_THREADS_PER_NODE", "2")
     torch.set_num_threads(1)
@@ -129,7 +99,7 @@ def main():
     for bf16 in (False, True):
         single = make_engine(weights, 128, 256, bf16=bf16)
         numa = make_engine(weights, 128, 256, nodes=(0, 1, 2), bf16=bf16)
-        for m in (0, 1, 2, 4, 7, 8, 17, 64, 257, 2051):
+        for m in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 64, 257, 2051):
             x = torch.randn(m, 128, generator=rng)
             ids = torch.randint(0, 7, (m, 3), dtype=torch.int32, generator=rng)
             routing = torch.rand(m, 3, generator=rng)
@@ -152,10 +122,22 @@ def main():
     routing = torch.rand(17, 6, generator=rng)
     expected = reference(x, ids, routing, weights)
     for tp in (1, 2, 4, 8):
-        result = torch.zeros_like(x)
-        for rank in range(tp):
-            result += make_engine(weights, 128, 256, tp, rank).forward(x, ids, routing)
+        result = make_engine(weights, 128, 256, tp=tp).forward(x, ids, routing)
         compare(result, expected, f"TP={tp}")
+        cases += 1
+    # DSpark-like verification: six distinct token inputs, six distinct
+    # experts per token, with controlled overlap across the six tokens.
+    shared_weights = make_weights(e=36, h=64, i=256)
+    shared = make_engine(shared_weights, 64, 256, nodes=(0, 1, 2))
+    block_x = torch.randn(6, 64, generator=rng).bfloat16()
+    block_routing = torch.rand(6, 6, generator=rng)
+    for unique in (36, 18, 12, 9, 6):
+        block_ids = (torch.arange(36).reshape(6, 6) % unique).int()
+        grouped = shared.forward(block_x, block_ids, block_routing)
+        separate = torch.cat([shared.forward(block_x[r:r+1], block_ids[r:r+1], block_routing[r:r+1]) for r in range(6)])
+        expected = reference(block_x.float(), block_ids, block_routing, shared_weights)
+        compare(grouped, expected, f"DSpark M=6 unique_experts={unique}")
+        compare(separate, expected, f"DSpark token-wise unique_experts={unique}")
         cases += 1
     # Deliberately hit both clamps and keep a large negative gate unclamped.
     clamp_weights = make_weights(e=2, h=64, i=64)
@@ -180,7 +162,7 @@ def main():
         pass
     else:
         raise AssertionError("active NaN routing coefficient accepted")
-    empty = torch.classes.nanovllm.MXFP4MoE(7, 128, 256, 0, 1, [0], 2, 10., True)
+    empty = torch.classes.nanovllm.MXFP4MoE(7, 128, 256, 1, [0], 2, 10., True)
     try:
         empty.forward(torch.zeros(1, 128), torch.zeros(1, 1, dtype=torch.int32), torch.ones(1, 1))
     except (RuntimeError, ValueError):
@@ -188,10 +170,7 @@ def main():
     else:
         raise AssertionError("unloaded expert accepted")
     assert op.packed_bytes() == 7 * 3 * 128 * 256 * 18 // 32
-    if args.distributed:
-        with tempfile.TemporaryDirectory(prefix="mxfp4-tp-") as directory:
-            mp.spawn(distributed_worker, args=(2, library, directory + "/init"), nprocs=2, join=True)
-    print(f"PASS {cases} MoE cases + clamps/padding/duplicate routes/errors, TP=1/2/4/8, NUMA=1/3" + (", process TP=2" if args.distributed else ""))
+    print(f"PASS {cases} MoE cases + clamps/padding/duplicate routes/errors, CPU TP=1/2/4/8, NUMA=1/3, CPU-only reduction")
 
 
 if __name__ == "__main__":

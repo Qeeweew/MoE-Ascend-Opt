@@ -1,8 +1,8 @@
-"""Packed MXFP4 CPU experts, with model TP and graph-safe NPU transfers.
+"""Packed MXFP4 experts, CPU-internal NUMA TP and graph-safe NPU transfers.
 
 The native checkpoint loader supplies each w1/w3/w2 projection separately.
-Only byte views and TP slices are taken here; FP4 weights never expand in RAM.
-The surrounding FusedMoE/model retains ownership of the TP collective.
+The CPU engine loads full projections and owns every TP shard and CPU sum.
+FP4 weights never expand in RAM; no device collective completes the result.
 """
 import torch
 
@@ -41,22 +41,24 @@ class MXFP4OffloadMethod(FusedMoEMethodBase):
     # The model's TopK applies routed_scaling_factor once to the coefficients.
     fuse_routed_scaling_factor_in_topk = True
 
-    def __init__(self):
+    def __init__(self, cpu_tp_size=4):
+        self.cpu_tp_size = cpu_tp_size
         self.handle = None
         self.contexts = {}
         self.runner = None
 
     def create_weights(self, layer, num_experts, hidden_size,
                        intermediate_size_per_partition, params_dtype, **attrs):
-        if getattr(layer, "moe_ep_size", 1) != 1:
-            raise ValueError("MXFP4 CPU offload currently requires EP=1; model TP is supported")
+        if getattr(layer, "moe_ep_size", 1) != 1 or getattr(layer, "moe_tp_size", 1) != 1:
+            raise ValueError("MXFP4 offload uses CPU-internal TP; model MoE TP/EP must be 1")
         if getattr(layer, "num_fused_shared_experts", 0):
             raise ValueError("MXFP4 CPU offload requires separate native shared experts; shared weights can have a different format")
         if attrs.get("with_bias", False):
             raise ValueError("DeepSeek MXFP4 CPU experts do not have GEMM biases")
-        self.tp_rank, self.tp_size = layer.moe_tp_rank, layer.moe_tp_size
         self.e, self.h, self.i = num_experts, hidden_size, intermediate_size_per_partition
-        self.global_i = attrs.get("moe_intermediate_size", self.i * self.tp_size)
+        self.global_i = attrs.get("moe_intermediate_size", self.i)
+        if self.global_i != self.i:
+            raise ValueError("MXFP4 CPU TP loads complete expert matrices")
         self.params_dtype = params_dtype
         if self.h % 32 or self.i % 32:
             raise ValueError("MXFP4 hidden/intermediate TP shards must align to 32")
@@ -80,16 +82,11 @@ class MXFP4OffloadMethod(FusedMoEMethodBase):
         scale = "scale" in weight_name
         projection = {"w1": 0, "w3": 1, "w2": 2}[shard_id]
         if projection < 2:
-            if raw.shape[0] == self.global_i and self.tp_size > 1:
-                raw = raw.narrow(0, self.tp_rank * self.i, self.i)
             target = param.data[expert_id, projection * self.i:(projection + 1) * self.i]
         else:
-            divisor = 32 if scale else 2
-            if raw.shape[1] == self.global_i // divisor and self.tp_size > 1:
-                raw = raw.narrow(1, self.tp_rank * (self.i // divisor), self.i // divisor)
             target = param.data[expert_id]
         if raw.shape != target.shape:
-            raise ValueError(f"MXFP4 {shard_id} shape mismatch: checkpoint {tuple(raw.shape)}, rank target {tuple(target.shape)}")
+            raise ValueError(f"MXFP4 {shard_id} shape mismatch: checkpoint {tuple(raw.shape)}, CPU target {tuple(target.shape)}")
         target.copy_(raw)
         self.loaded[expert_id][projection * 2 + int(scale)] = True
         return True
@@ -114,7 +111,7 @@ class MXFP4OffloadMethod(FusedMoEMethodBase):
         except RuntimeError:
             import nanovllm_ext  # noqa: F401
             handle_type = torch.classes.nanovllm.MXFP4MoE
-        self.handle = handle_type(self.e, self.h, self.global_i, self.tp_rank, self.tp_size,
+        self.handle = handle_type(self.e, self.h, self.global_i, self.cpu_tp_size,
                                   [], 0, self.limit, self.params_dtype == torch.bfloat16)
         for e in range(self.e):
             self.handle.load_expert(e,
@@ -150,5 +147,5 @@ class MXFP4OffloadMethod(FusedMoEMethodBase):
                 self.contexts[key] = torch.classes.nanovllm.MXFP4MoEContext(self.handle, x.shape[0], ids.shape[1], code)
             out = torch.empty(x.shape, dtype=torch.float32, device=x.device)
             torch.ops.nanovllm.mxfp4_moe_npu_out(x.contiguous(), ids, weights, self.contexts[key], out)
-        # Return a rank partial. FusedMoE/model performs its normal TP collective.
+        # CPU NUMA shards have already been reduced into the complete output.
         return StandardCombineInput(hidden_states=out.to(x.dtype))
