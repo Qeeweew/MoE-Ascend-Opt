@@ -4,7 +4,12 @@
 `sgl-kernel-npu` 源码的前提下，通过 `moe_ascend_npu` 独立包、运行时 monkey
 patch 与 `.pth` 自动注入接入优化能力。
 
-当前重点是**专家粒度动态卸载**：在固定 NPU 显存预算内缓存高频
+当前重点是 **DeepSeek V4.1 / Ascend 910B**：CPU压缩MXFP4 routed experts、
+NPU BF16 shared experts、CED prefill及DSpark Graph。部署入口为
+`scripts/serve_dsv41.sh`，默认开启CED；用`DSV41_ENABLE_CED=0`关闭。
+安装、离线准备与验收边界见[部署指南](docs/deepseek_v41.md)。
+
+既有**专家粒度动态卸载**路径继续保留：在固定 NPU 显存预算内缓存高频
 `(layer, expert)` 实例，命中时使用 NPU W4A16 kernel，未命中时由 CPU Q4_0
 后备计算。它不是 KV Cache 卸载，缓存容量在启动时固定，运行中只替换 slot 内容。
 
@@ -150,10 +155,13 @@ MoE-Ascend-Opt/
 │   └── docs/architecture.md          # 包架构与完整参数
 ├── Int8-gemm/                        # nanovllm_ext：ARM NEON / NUMA CPU 引擎
 ├── docs/design/dynamic_offload.md    # 动态专家缓存设计
-└── docs/bench_results/               # 可复现实验记录
+└── docs/README.md                    # 当前文档入口
 ```
 
 ## 文档
 
+- [文档索引](docs/README.md)
+- [DeepSeek V4.1 部署与验证](docs/deepseek_v41.md)
+- [CED 与 encoder replay 设计](docs/design/deepseek_v41_prefill_optimizations.md)
 - [包架构与参数](moe_ascend_npu/docs/architecture.md)
 - [专家粒度动态缓存设计](docs/design/dynamic_offload.md)

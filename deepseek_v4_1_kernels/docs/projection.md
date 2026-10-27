@@ -102,7 +102,7 @@ eager/两次更新输入 Graph 的 shared 逐段与完全独立全链检查。99
 - 对独立 CPU FP32 全链的最大 relative L2：0.001237643。
 - 对独立 CPU FP64 全链的最大 relative L2：0.000922007。
 
-可审计数据见 `docs/projection_validation_910b3.json`。独立运行：
+可审计数据见 `runs/`中的本地验证记录。独立运行：
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=4 ASCEND_DEVICE_ID=0 \
@@ -129,5 +129,24 @@ ASCEND_RT_VISIBLE_DEVICES=4 ASCEND_DEVICE_ID=0 \
 
 以上 projection 都使用当前小 token 政策 BM16。大 M 尚未做 BM64/128 的 matched policy
 调优，不能据此宣称已达到大 batch 的最优 MFU。
-原始 event 样本、库 hash 与政策见 `docs/projection_performance_910b3.json`，复现入口为
+原始 event 样本、库 hash 与政策见 `runs/`中的本地验证记录，复现入口为
 `python -m deepseek_v4_1_kernels.benchmarks.benchmark_projection --physical 4`。
+
+## SGLang V4.1 / 910B 接入
+
+外层补丁 `moe_ascend_npu.patches.dsv41_projection` 在checkpoint加载结束后将C2的
+BF16 `wkv` / `wgate` 分别repack，forward直接调用BF16 operands、FP32 output的
+AscendFlow GEMM，不把完整权重或激活转成FP32再执行框架linear。离线构建：
+
+```bash
+python -m deepseek_v4_1_kernels.build --backend ascendflow \
+  --operators dense_projection --k 5120 --columns 512 --out-dtype f32 \
+  --output deepseek_v4_1_kernels/build/af/compressor_projection --jobs 1
+```
+
+该补丁还适配实际 `MQALayer._forward_prepare`：只有 `q_head_norm=True` 才执行
+per-head norm（当前Flash配置为False），Q/K和inverse RoPE保留原FP32 trig精度，
+BF16输出交给主attention与KV cache。当前CANN虽注册了 `inplace_partial_rotary_mul`，
+但910B实测缺少对应aclnn入口，故显式调用已验证的 `PositionQuant.rope`。
+完整测试入口为外层 `moe_ascend_npu/tests/test_dsv41_projection.py`，覆盖真实checkpoint
+参数、M1/6 Q/K和8-group wo_a、M1/6/33 C2投影及修改输入/位置后的Graph replay。

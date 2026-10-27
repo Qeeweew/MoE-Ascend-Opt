@@ -11,6 +11,7 @@
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
+#include <sstream>
 #include <unordered_set>
 
 namespace mxfp4 {
@@ -274,8 +275,13 @@ MoeStats MoE::forward(int m, int topk, const float* x, const int32_t* ids, const
         for (int j = 0; j < topk; ++j) {
             const int e = ids[size_t(r) * topk + j];
             if (e == -1) continue;
-            if (e < 0 || e >= config().experts || !finite(weights[size_t(r) * topk + j]))
-                throw std::invalid_argument("invalid MXFP4 route/weight");
+            if (e < 0 || e >= config().experts || !finite(weights[size_t(r) * topk + j])) {
+                std::ostringstream message;
+                message << "invalid MXFP4 route/weight: row=" << r << " slot=" << j
+                        << " expert=" << e << " weight=" << weights[size_t(r) * topk + j]
+                        << " rows=" << m << " topk=" << topk << " experts=" << config().experts;
+                throw std::invalid_argument(message.str());
+            }
             for (const auto& node : impl_->nodes) if (!node.experts[e].loaded)
                 throw std::invalid_argument("routed MXFP4 expert is not loaded");
             routes[e].push_back({r, j});

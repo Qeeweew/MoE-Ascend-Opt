@@ -1,0 +1,112 @@
+# DeepSeek V4.1 / Ascend 910B 部署
+
+目标模型为 `/mnt/models/DeepSeek-V4.1-Flash-1017`。当前使用单张 910B3，
+模型 TP/EP=1，CPU 内部 NUMA TP=4、每节点20个计算worker，共80个。
+通过独立补丁包接入官方 SGLang，不修改 SGLang 或 sgl-kernel-npu 源码。
+
+## 精度与资源
+
+- 主 attention、SWA、C1/C2 KV 为 BF16；Indexer K cache 保留 INT8。
+- Engram 主机表保持 FP8/E8M0 压缩，命中行解码为 BF16。
+- routed experts 保持 CPU 压缩 MXFP4 × group-32 INT8；shared expert 独立在 NPU 使用 BF16。
+- 默认 prefill chunk=8192，Radix 开启；DSpark target/draft NPU Graph 捕获 batch 1..8。
+- CED 默认在启动脚本中开启；encoder replay 尚未实现，显式请求会在加载前拒绝。
+
+## 安装与离线准备
+
+Python 环境需要已有 Torch-NPU、SGLang、CANN 9.1，以及本地 AscendFlow worktree。
+AscendFlow runtime 必须包含`a57ff1f`的Torch producer → raw kernel host task queue提交顺序修复。
+
+```bash
+pip install -e moe_ascend_npu/
+python -m moe_ascend_npu._install_pth install
+
+# 在服务停止后构建 CPU 扩展；运行中的库不要覆盖。
+cd Int8-gemm
+MAX_JOBS=2 ../deepseek_v4_1_kernels/.venv/bin/python setup.py build \
+  --build-base build/stream_first_touch --build-lib build/stream_first_touch/lib
+cd ..
+
+# 独立算子组件先按构建指南准备，再生成部署桶。
+deepseek_v4_1_kernels/.venv/bin/python scripts/prepare_dsv41.py \
+  --output deepseek_v4_1_kernels/build/sglang_dynamic_attention \
+  --batch 8 --chunked-prefill-size 8192 --enable-decoder-swa-bounded-replay
+```
+
+详细组件构建见 [构建指南](../deepseek_v4_1_kernels/docs/build.md)。
+模型 forward 不在线编译；产物通过不可覆盖路径和原子 symlink 发布。
+
+## 启动
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/serve_dsv41.sh
+```
+
+脚本默认开启 CED、Radix、DSpark 和 target/draft Graph。逻辑上下文取 checkpoint
+的1048576上限，实际 KV 容量按 HBM 规划；8并发不代表可同时容纳8条最长请求。
+图文预处理使用 PIL，视觉 attention 使用已验证的 `ascend_attn` 路径。
+
+需要全量 prefill、prompt logprob 或完整 prompt hidden 时：
+
+```bash
+DSV41_ENABLE_CED=0 ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/serve_dsv41.sh
+```
+
+`DSV41_ENABLE_CED` 只接受0或1；命令行显式传入
+`--enable-decoder-swa-bounded-replay` 会开启CED。直接运行 SGLang 时仍需显式传此开关。
+
+| 配置 | 默认值 / 用法 |
+|---|---|
+| `DSV41_ENABLE_CED` | `1`；设`0`关闭脚本默认CED |
+| `DSV41_PREFILL_CHUNK_SIZE` | `8192`；也可传`--chunked-prefill-size`，启动预检使用实际覆盖值 |
+| `NANOVLLM_TP_SIZE` / `NANOVLLM_TP_THREADS_PER_NODE` | `4` / `20`，CPU内部资源预算 |
+| `NANOVLLM_LIBRARY_DIR` | `Int8-gemm/build/stream_first_touch/lib`，拒绝误加载其他旧库 |
+| `DSV41_PYTHON` | `deepseek_v4_1_kernels/.venv/bin/python` |
+| `DSV41_MODEL_PATH` | 默认目标checkpoint目录 |
+| `DSV41_ATTENTION_DIR` / `DSV41_DRAFT_DIR` | 已离线构建的target/draft产物目录 |
+
+改变部署容量或chunk前先离线补齐对应桶。启动脚本在加载权重前检查产物和CPU库。
+
+Chat API按模型类型使用上游V4.1编码，启动参数包含`deepseekv41`工具解析器和
+`deepseek-v41`推理解析器。调用工具时客户端仍需传入`tools`，执行返回的工具调用并回传结果。
+
+## 当前验收
+
+已完成默认冷启动首次图像warmup、文本/图像短请求、6/8并发提交、8193-token跨chunk、
+Radix页面命中/内部分裂/slot复用，以及target/draft Graph 1..8的回归。
+CED后半段的真实attention和MoE输入为每请求尾部≤128行。
+完整任务质量、跨batch数值一致性、最长上下文与复杂多模态质量仍未验收。
+
+同一服务进程、同prompt、8193输入token、2输出token，每次清缓存并确认命中0。
+两臂分别预热后执行两轮full/CED/CED/full，每臂4个无profiler样本：
+
+| 模式 | TTFT中位数 | 输入token / TTFT |
+|---|---:|---:|
+| 全量prefill | 47.4789 s | 172.56 token/s |
+| CED | 26.1812 s | 312.93 token/s |
+
+实测加速比为1.81348×。资源固定为单张910B3和4×20 CPU worker；计时包含调度、
+8192+1两块计算和传输，不含模型加载/repack。两臂保留CED metadata和保守Radix覆盖，
+full臂含未使用tail metadata的准备成本。这是固定prompt结果，不外推通用质量或吞吐。
+临时同进程切换、路由回读、profiling hook和失败转储已从正式代码移除。
+
+## 验证入口
+
+局部测试不加载整模型：
+
+```bash
+source /usr/local/Ascend/cann-9.1.0/set_env.sh
+ASCEND_RT_VISIBLE_DEVICES=5 MOE_DSV41_910B=1 MOE_DSV41_TEST_NPU=1 \
+  deepseek_v4_1_kernels/.venv/bin/python moe_ascend_npu/tests/test_dsv41_prefill.py
+```
+
+对已经运行的服务做HTTP回归：
+
+```bash
+deepseek_v4_1_kernels/.venv/bin/python moe_ascend_npu/tests/test_dsv41_prefill.py \
+  --server-url http://127.0.0.1:31086 \
+  --report deepseek_v4_1_kernels/runs/ced-http.json
+```
+
+检查关闭CED的服务时加`--server-policy baseline`。HTTP入口自身不启动或重启server。
+算法与缓存限制见 [Prefill设计](design/deepseek_v41_prefill_optimizations.md)。

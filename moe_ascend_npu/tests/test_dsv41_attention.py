@@ -57,6 +57,13 @@ def workspace_case(config):
         with torch.npu.graph(graph):
             graph_output = forward(6)
         pinned_address = pinned.cu.data_ptr()
+        # Each compiled query bucket owns one arena. Warm the installed
+        # artifacts before checking that *shape history* adds no more arenas;
+        # CED preparation can add 256/512/1024 alongside the full 8192 bucket.
+        for rows in sorted({t for _, t, _ in backend.shapes if 129 <= t <= 8192}):
+            metadata(rows, False)
+            forward(rows)
+        torch.npu.synchronize()
         samples = []
         arenas = None
         for rows in (8192, 8191, 8000, 7001, 6000, 4097, 2048, 1024, 257, 129, 8192):

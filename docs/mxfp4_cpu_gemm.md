@@ -104,7 +104,7 @@ JSONL 单独记录量化/打包时间，GEMM 时间不包含激活量化或一�
 
 ## 单核结果（2026-10-26）
 
-原始计时：[mxfp4_gemm_kunpeng920.jsonl](benchmarks/mxfp4_gemm_kunpeng920.jsonl)。
+原始计时：本地实验记录（保存在`runs/`，不随文档提交）。
 
 | M | N | K | 基线 ms | 优化 ms | 加速 | 优化 GOPS |
 |---:|---:|---:|---:|---:|---:|---:|

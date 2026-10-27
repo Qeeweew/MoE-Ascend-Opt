@@ -90,8 +90,7 @@ INT32 结果完全相同。native masked survival 与官方 **NPU** Cumprod 逐 
 更高精度的 cumprod 中间值作逐 bit 标准：257×17 随机数据中，NPU 与逐步 FP32
 全部一致，CPU cumprod 有 2009 元素末位不同，最大差 5.96e-8。
 
-紧凑报告 `dspark_schedule_native_validation_910b3.json` 绑定原生源码、wrapper、库和
-测试 hash。official 的独立可用性报告保留于 `dspark_schedule_validation_910b3.json`。
+本地`runs/`保留验证结果及原生源码、wrapper、库和测试hash；official路径单独验证。
 
 ## 同指标性能
 

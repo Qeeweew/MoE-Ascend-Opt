@@ -44,8 +44,9 @@ Engram 实际 2.06 GiB host 表已读通；6 token / 144 随机行的 device tas
 HBM 对照约5.5µs。完整188.8 GiB注册容量、与 CPU MoE 的组合竞争仍待最终部署验证。
 mHC FP32 小 projection、大 M dense/wo_a 和大请求数verify预算排名仍需进一步性能调优。
 
-SGLang BF16 loader/cache owner 接线、完整 CED/DSpark 调度、全模型生成与质量验证尚未完成。
-执行安排见[实施方案](IMPLEMENTATION_PLAN.md)，模型与参考身份见
+SGLang BF16 loader/cache owner、CED eager prefill、DSpark与target/draft Graph已接通，
+并通过短请求、Radix及CED对照。任务质量、跨batch数值一致性和encoder replay仍待完成。
+当前部署见[部署指南](../docs/deepseek_v41.md)，执行安排见[实施方案](IMPLEMENTATION_PLAN.md)，模型与参考身份见
 [审计快照](source_audit_20261026.json)。
 
-本次结构整理与编译器修复的验证摘要见 [refactor_validation_910b3.json](docs/refactor_validation_910b3.json)。
+验证结论见[算子状态](OPERATOR_STATUS.md)；原始实验数据保存在本地`runs/`。

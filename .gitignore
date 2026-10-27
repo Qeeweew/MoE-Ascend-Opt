@@ -6,6 +6,13 @@
 
 docs/thesis/
 docs/bench_results/
+# Documentation contains contracts and conclusions; raw experiment output is local.
+docs/analysis/
+docs/benchmarks/
+**/docs/**/*.json
+**/docs/**/*.jsonl
+**/docs/**/*.csv
+**/docs/**/*.log
 **/build/
 **/*.egg-info/
 

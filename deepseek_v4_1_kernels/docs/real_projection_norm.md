@@ -3,7 +3,7 @@
 本轮只增加独立验证，没有修改算子或编译器。读取目标模型 safetensors 的真实 header，
 并在 CPU 通过32×32 E8M0 scale 解码实际 FP8 权重为 BF16；既有 BF16 权重直接读取。
 没有重复运行 NPU FP8 转换，也没有修改 checkpoint。具体 shard、header/payload hash
-和库身份见 `real_projection_norm_910b3.json`。
+和库身份见 `runs/`中的本地验证记录。
 
 | 名称 | checkpoint `[N,K]` | kernel 输入→输出 | BF16 output |
 |---|---|---|---|

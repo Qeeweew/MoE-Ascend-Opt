@@ -5,6 +5,11 @@
 优先使用 AscendFlow；缺失能力暂用 Ascend C，不以大规模编译器修改阻塞交付。
 小 bug / 通用小特性可以在独立 compiler worktree 修复，并单独验证。
 
+2026-10-27 下一步专项见 [CED 与 bounded replay 实施方案](../docs/design/deepseek_v41_prefill_optimizations.md)。
+CED已接通NPU eager prefill，启动脚本默认开启；同进程零缓存命中的TTFT对照为1.81348倍。
+请求私有SWA与encoder replay尚未接入；后续按该顺序实施并分别验收。
+部署和质量边界见[部署指南](../docs/deepseek_v41.md)。本文其他章节保留原算子阶段安排。
+
 ## 精度与资源合同
 
 | 部分 | 政策 |

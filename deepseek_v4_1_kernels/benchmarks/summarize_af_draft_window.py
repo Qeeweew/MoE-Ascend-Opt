@@ -83,7 +83,7 @@ def main():
     parser.add_argument(
         "--output",
         type=Path,
-        default=ROOT / "docs/af_draft_window_performance_910b3.json",
+        default=ROOT / "runs/benchmarks/af_draft_window_performance_910b3.json",
     )
     args = parser.parse_args()
     specs = [
@@ -93,7 +93,7 @@ def main():
         ("af-draft-window-profile-final-b1-s512", "b1_s512"),
     ]
     records = [
-        summarize(args.runs / name, label, ROOT / "docs/benchmarks")
+        summarize(args.runs / name, label, ROOT / "runs/benchmarks")
         for name, label in specs
     ]
     report = {

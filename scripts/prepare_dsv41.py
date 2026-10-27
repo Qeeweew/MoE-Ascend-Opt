@@ -16,6 +16,16 @@ from pathlib import Path
 from deepseek_v4_1_kernels.builders.ascendflow import build_operator
 
 
+def ced_token_buckets(batch, chunk=8192):
+    """Deployment geometry only; no fixed request limit in the operator ABI."""
+    capacity = min(batch * 128, chunk)
+    buckets, rows = {capacity}, 128
+    while rows <= capacity:
+        buckets.add(rows)
+        rows *= 2
+    return sorted(buckets)
+
+
 def build(task):
     name, destination, parameters = task
     record = build_operator(name, destination, **parameters)
@@ -60,8 +70,14 @@ def main():
     )
     parser.add_argument("--max-seq", type=int, help="legacy option, ignored: context capacity is runtime")
     parser.add_argument("--jobs", type=int, default=3)
+    parser.add_argument("--enable-decoder-swa-bounded-replay", action="store_true",
+                        help="also build/check bounded late-layer query buckets")
+    parser.add_argument("--enable-encoder-swa-bounded-replay", action="store_true",
+                        help="reserved until request-window attention ABI is integrated")
     parser.add_argument("--check-only", action="store_true", help="validate compiled ABIs without compiling or initializing an NPU")
     args = parser.parse_args()
+    if args.enable_encoder_swa_bounded_replay:
+        parser.error("910B request-window attention ABI is not integrated yet (M2/M3)")
     if args.tokens is None:
         args.tokens = [
             (args.draft_block_size + 1) * b for b in range(1, args.batch + 1)
@@ -71,6 +87,8 @@ def main():
         min(args.batch, args.jobs, args.draft_block_size, args.chunked_prefill_size, *args.tokens) < 1
     ):
         parser.error("positive geometry required")
+    if args.enable_decoder_swa_bounded_replay:
+        args.tokens = sorted(set(args.tokens) | set(ced_token_buckets(args.batch, args.chunked_prefill_size)))
     draft_root = args.draft_output or args.output.parent / "sglang_draft"
     projection_root = (
         args.projection_output or args.output.parent / "af/compressor_projection"

@@ -34,6 +34,9 @@ from deepseek_v4_1_kernels.builders.native import build_native
 取出具体类后只加载该功能需要的 runtime。`ops/` 与 `runtime/` 不导入 builder
 或测试；实例构造与 forward 不编译，Graph 使用者继续持有输入、workspace、runtime 与库。
 原生 `.so` 和 AF 库均 resolve 到不可覆盖的真实路径后加载。
+原生 raw launch 通过 `runtime/native.py::record_inputs` 记录实际consumer stream；
+eager调用不在算子对象上保留上次激活，避免Router/QLI/RoPE把大prefill临时量变为常驻。
+capture时维持原引用行为，Graph调用者仍需持有全部捕获输入、输出和工作区。
 
 普通与 draft SWA 的两个 DSL 入口都在 `ascendflow_ops/swa.py`，共用 softmax/sink
 及输出归一化，分别读取分页因果 KV 和 gather 后的非因果窗口。C1/C2 的

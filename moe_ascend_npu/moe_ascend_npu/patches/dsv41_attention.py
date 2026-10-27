@@ -48,15 +48,35 @@ class DSV41AttentionBackend(AttentionBackend):
         self.buckets = {}
         self.operators = {}
         self.prefill_q = None
+        self.prefill_tail_q = None
         self.sources = {}
         self.request_prefixes = {}
         self.pool.register_request_state_owner(self)
         self.forward_metadata = None
         self.low_ratio_prefill_graph = False
         self.tail_forward_metadata = None
+        from moe_ascend_npu.patches.dsv41_prefill import ced_enabled
+
+        self.ced_enabled = ced_enabled()
+        self.ced = None
+        self._tail_saved = None
+        self._ced_pending = None
+        self.invalid_requests = set()
+        if self.ced_enabled:
+            from deepseek_v4_1_kernels.ops import CED
+            from moe_ascend_npu.patches.dsv41_prefill import validate_ced_config
+
+            self.ced_cut = validate_ced_config(self.config)
+            self.ced = CED(device=self.device)
+            from sglang.srt.runtime_context import get_schedule
+
+            capacity = min(get_schedule().chunked_prefill_size, max(b for b, _, _ in self.shapes) * 128)
+            if not any(t == capacity for _, t, _ in self.shapes):
+                raise RuntimeError("prebuild CED tail buckets with prepare_dsv41.py --enable-decoder-swa-bounded-replay")
 
     def clear_request_state(self, request):
         self.request_prefixes.pop(request, None)
+        self.invalid_requests.discard(request)
         for source in self.sources.values():
             source.state.committed_lengths[request].zero_()
             source.state.pending[request].zero_()
@@ -67,7 +87,10 @@ class DSV41AttentionBackend(AttentionBackend):
     def get_cuda_graph_seq_len_fill_value(self):
         return 1
 
+    @torch.inference_mode(False)
     def _bucket(self, batch, rows, decode):
+        # Scheduler metadata can outlive the inference-mode scope that first
+        # requested it (e.g. Graph capture followed by eager preparation).
         from deepseek_v4_1_kernels.ops import QLIPlan, SparseAttention, WindowAttention
 
         key = (batch, rows, decode)
@@ -79,12 +102,15 @@ class DSV41AttentionBackend(AttentionBackend):
                 f"no precompiled V4.1 attention bucket for B={batch}, T={rows}"
             )
         b, t, path = min(available, key=lambda x: (x[1] * x[0], x[1], x[0]))
-        if decode is False:
+        if decode == "tail" and t > 2 * max(128, rows):
+            raise RuntimeError(f"prebuild a bounded CED tail bucket for B={batch}, T={rows}; refusing T={t} padding")
+        eager = decode is False or decode == "tail"
+        if eager:
             # Prefill runs eagerly. Retaining every actual (B, rows) shape
             # duplicates the 8192-token bucket and its QLI buffers indefinitely.
             # Decode/verify metadata owns captured addresses and stays pinned.
             for old_key in tuple(self.buckets):
-                if old_key[2] is False:
+                if old_key[2] == decode:
                     old = self.buckets.pop(old_key)
                     if self.forward_metadata is old:
                         self.forward_metadata = None
@@ -105,7 +131,8 @@ class DSV41AttentionBackend(AttentionBackend):
             rows=rows,
             b=b,
             t=t,
-            eager_prefill=decode is False,
+            eager_prefill=eager,
+            tail_prefill=decode == "tail",
             cu=empty((b + 1,), torch.int32),
             lengths=empty((b,), torch.int32),
             requests=empty((batch,), torch.int32),
@@ -164,6 +191,8 @@ class DSV41AttentionBackend(AttentionBackend):
     def init_forward_metadata_out_graph(self, fb, in_capture=False):
         if fb.forward_mode.is_idle():
             return
+        self.tail_forward_metadata = None
+        self._ced_pending = None
         if not (
             fb.forward_mode.is_decode()
             or fb.forward_mode.is_extend_without_speculative()
@@ -180,6 +209,8 @@ class DSV41AttentionBackend(AttentionBackend):
         if bool(((lengths < 0) | (lengths > self.context_len)).any()):
             raise ValueError("V4.1 request exceeds deployment context capacity")
         requests = fb.req_pool_indices[:batch].to(device="cpu", dtype=torch.int64)
+        if self.invalid_requests.intersection(requests.tolist()):
+            raise RuntimeError("V4.1 request state is invalid after a failed CED forward; release the request slot")
         cu = torch.tensor([0] + counts, dtype=torch.int32, device="cpu").cumsum(0).int()
         if int(cu[-1]) != rows:
             raise ValueError(
@@ -244,6 +275,118 @@ class DSV41AttentionBackend(AttentionBackend):
             plan._config.s1Size = rows
             plan._config.maxSeqlenQ = rows
         self.forward_metadata = meta
+        if self.ced_enabled:
+            # CPU coverage bookkeeping happens outside decode/verify capture.
+            coverage = self.pool._dsv41_ced_coverage
+            full_cpu = meta.full_slots.cpu()
+            coverage.invalidate(full_cpu)
+            if not fb.forward_mode.is_decode():
+                self._init_tail_metadata(fb, meta, cu, counts, lengths, pages)
+
+    def _init_tail_metadata(self, fb, full, cu, counts, lengths, pages):
+        from deepseek_v4_1_kernels.ops.ced import tail_capacity
+        from moe_ascend_npu.patches.dsv41_prefill import TailRows
+
+        rows = tail_capacity(cu)
+        mapping = self.ced.metadata(full.cu[:full.batch + 1].contiguous(), capacity=rows)
+        tail = self._bucket(full.batch, rows, "tail")
+        tail_counts = [min(n, 128) for n in counts]
+        tail_cu = torch.tensor([0] + tail_counts, dtype=torch.int32, device="cpu").cumsum(0).int()
+        tail.cu.copy_(torch.cat((tail_cu, tail_cu[-1:].expand(tail.b - tail.batch))))
+        for name in ("lengths", "table", "compressed_table"):
+            target = getattr(tail, name)
+            target.zero_()
+            target[:full.batch].copy_(getattr(full, name)[:full.batch])
+        tail.requests.copy_(full.requests)
+        tail.accepted.copy_(torch.tensor(tail_counts, dtype=torch.int32, device="cpu"))
+        tail.accepted.masked_fill_(full.accepted == 0, 0)
+        tail.starts.copy_(lengths.long() - torch.tensor(tail_counts, device="cpu"))
+        self.ced.gather(full.full_slots, mapping.row_map, out=tail.full_slots)
+        self.ced.gather(full.swa_slots, mapping.row_map, out=tail.swa_slots)
+        for r in (1, 2):
+            tail.cmp_lengths[r].copy_(full.cmp_lengths[r])
+            tail.residual[r].copy_(full.residual[r])
+        tail.window.zero_()
+        floor_lengths = torch.cat([torch.arange(1, n + 1, dtype=torch.int32, device="cpu") for n in tail_counts])
+        tail.window[:rows, 0].copy_(floor_lengths)
+        for layer, plan in tail.plans.items():
+            r = self.config.compress_ratios[layer]
+            # Only Q rows shrink: Indexer K and compressed causal lengths still
+            # describe the full source history, including the real prefix.
+            plan.update(tail_cu, lengths // r, pages=pages, residual=lengths % r)
+            plan._config.s2Size = self.max_seq // r
+            plan._config.s1Size = rows
+            plan._config.maxSeqlenQ = rows
+        tail.late_layer_tail = TailRows(
+            token_indices=mapping.row_map.long(),
+            positions=self.ced.gather(fb.positions.long().contiguous(), mapping.row_map),
+            extend_seq_lens=mapping.tail_cu[1:] - mapping.tail_cu[:-1],
+            extend_seq_lens_cpu=tail_counts,
+            swa_out_cache_loc=tail.swa_slots,
+            row_map=mapping.row_map,
+            movement=self.ced,
+        )
+        self.tail_forward_metadata = tail
+        # No device readback in the layer loop or the completion hooks.
+        keep = torch.cat([torch.arange(int(cu[i + 1]) - n, int(cu[i + 1]), device="cpu")
+                          for i, n in enumerate(tail_counts)])
+        self._ced_pending = (full.full_slots.cpu()[keep], full.swa_slots.cpu()[keep])
+
+    def enter_late_layer_tail(self, fb):
+        if self._tail_saved is not None or self.tail_forward_metadata is None:
+            raise RuntimeError("invalid CED full/tail metadata transition")
+        full, tail = self.forward_metadata, self.tail_forward_metadata
+        rows = tail.late_layer_tail
+        for r in (1, 2):
+            tail.indices[r].fill_(-1)
+            self.ced.gather(full.indices[r], rows.row_map,
+                            out=tail.indices[r][:tail.rows])
+        if full.candidates is not None:
+            self.ced.gather(full.candidates, rows.row_map, out=tail.candidates)
+        # Preserve the exact original objects, including optional scalar tensors.
+        updates = {
+            "input_ids": rows.rows(fb.input_ids),
+            "positions": rows.positions,
+            "out_cache_loc": tail.full_slots,
+            "extend_seq_lens": rows.extend_seq_lens,
+            "extend_seq_lens_cpu": rows.extend_seq_lens_cpu,
+            "extend_start_loc": tail.cu[:tail.batch],
+            "extend_num_tokens": tail.rows,
+            "global_num_token_non_padded_cpu": tail.rows,
+        }
+        for name in ("num_token_non_padded", "global_num_token_non_padded"):
+            value = getattr(fb, name, None)
+            if value is not None:
+                updates[name] = value.new_tensor(tail.rows)
+        saved = (full, {name: getattr(fb, name) for name in updates})
+        self._tail_saved = saved
+        for name, value in updates.items():
+            setattr(fb, name, value)
+        self.forward_metadata = tail
+        return saved
+
+    def exit_late_layer_tail(self, saved, fb):
+        if self._tail_saved is not saved:
+            raise RuntimeError("CED exit does not match its full metadata")
+        self.restore_late_layer_tail(fb)
+
+    def restore_late_layer_tail(self, fb):
+        if self._tail_saved is not None:
+            self.forward_metadata, fields = self._tail_saved
+            for name, value in fields.items():
+                setattr(fb, name, value)
+            self._tail_saved = None
+
+    def publish_ced_prefill(self):
+        if self._ced_pending is not None:
+            self.pool._dsv41_ced_coverage.publish(*self._ced_pending)
+            self._ced_pending = None
+
+    def invalidate_ced_requests(self):
+        self._ced_pending = None
+        if self.forward_metadata is not None:
+            requests = self.forward_metadata.requests.cpu().tolist()
+            self.invalid_requests.update(r for r in requests if r > 0)
 
     def get_swa_out_cache_loc(self, forward_batch):
         return self.forward_metadata.swa_slots
@@ -271,6 +414,8 @@ class DSV41AttentionBackend(AttentionBackend):
 
     def forward_low_ratio_sources(self, *, layer, x, q_lora, positions, forward_batch):
         meta, r = self.forward_metadata, layer.compress_ratio
+        if meta.late_layer_tail is not None and layer.compressor is not None:
+            raise RuntimeError("CED late queries cannot advance source compressor state")
         if layer.compressor is not None:
             source = self._source(layer)
             # The scheduler owns the committed prefix; warmup/capture do not
@@ -345,9 +490,12 @@ class DSV41AttentionBackend(AttentionBackend):
             # already has the artifact's shape; copying it wastes 512 MiB.
             if m.q is None:
                 if m.eager_prefill:
-                    if self.prefill_q is None or self.prefill_q.shape[0] < m.t:
-                        self.prefill_q = q.new_empty((m.t, 64, 512))
-                    m.q = self.prefill_q[:m.t]
+                    name = "prefill_tail_q" if m.tail_prefill else "prefill_q"
+                    staging = getattr(self, name)
+                    if staging is None or staging.shape[0] < m.t:
+                        staging = q.new_empty((m.t, 64, 512))
+                        setattr(self, name, staging)
+                    m.q = staging[:m.t]
                 else:
                     m.q = q.new_empty((m.t, 64, 512))
                 m.q.zero_()

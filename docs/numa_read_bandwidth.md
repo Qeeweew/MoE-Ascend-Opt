@@ -69,5 +69,5 @@ g++ -O3 -Wall -Wextra -std=c++17 -march=armv8.2-a+dotprod -pthread \
 ```
 
 原始计时、全部绑核 CPU ID 和页面抽样结果：
-[numa_read_kunpeng920.jsonl](benchmarks/numa_read_kunpeng920.jsonl)。
+本地实验记录（保存在`runs/`，不随文档提交）。
 MoE 基准：[mxfp4_cpu_moe.md](mxfp4_cpu_moe.md)。

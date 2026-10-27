@@ -103,8 +103,15 @@ def apply():
             # Retain common V4.1 source ownership, layer mapping, pair-state
             # sizing and request-window support; skip legacy C128 validation.
             self._dsv41_state_owners = weakref.WeakSet()
+            self._dsv41_ced_coverage = None
             self.c128_page_size = 64
             DeepSeekV4TokenToKVPool.__init__(self, *args, **kwargs)
+            from moe_ascend_npu.patches.dsv41_prefill import ced_enabled
+
+            if ced_enabled():
+                from moe_ascend_npu.patches.dsv41_prefill import WindowCoverage
+
+                self._dsv41_ced_coverage = WindowCoverage(self.full_size + self.page_size)
             self.mem_usage = self.get_kv_size_bytes() / 2**30
 
         def register_request_state_owner(self, owner):
@@ -255,6 +262,29 @@ def apply():
             if req is not None and req.kv.req_pool_idx is not None:
                 self.get_kvcache().clear_request_scoped_state(int(req.kv.req_pool_idx))
 
+        def _invalidate_ced(self, indices):
+            coverage = self.get_kvcache()._dsv41_ced_coverage
+            if coverage is not None:
+                coverage.invalidate(indices)
+
+        def clear_full_to_swa_mapping(self, full_indices):
+            self._invalidate_ced(full_indices)
+            return super().clear_full_to_swa_mapping(full_indices)
+
+        def set_full_to_swa_mapping(self, full_indices, swa_indices):
+            self._invalidate_ced(full_indices)
+            return super().set_full_to_swa_mapping(full_indices, swa_indices)
+
+        def free_full(self, free_index):
+            self._invalidate_ced(free_index)
+            return super().free_full(free_index)
+
+        def clear(self):
+            coverage = self.get_kvcache()._dsv41_ced_coverage
+            if coverage is not None:
+                coverage.swa.fill_(-1)
+            return super().clear()
+
     module.DSV4NPUTokenToKVPool = DSV41NPUTokenToKVPool
     allocator_module.DSV4NPUTokenToKVPoolAllocator = DSV41NPUTokenToKVPoolAllocator
 
@@ -287,10 +317,15 @@ def apply():
 
 
 def _patch_radix_components():
+    from dataclasses import replace
+
     from sglang.srt.mem_cache.unified_cache.components import ComponentType
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
     original = UnifiedRadixCache.__init__
+    original_match = UnifiedRadixCache.match_prefix
+    original_fast = UnifiedRadixCache.supports_fast_match_prefix
+    original_checkpoint = UnifiedRadixCache.checkpoint_into_tree
 
     def init(self, params):
         pool = params.token_to_kv_pool_allocator.get_kvcache()
@@ -318,6 +353,51 @@ def _patch_radix_components():
         original(self, params)
 
     UnifiedRadixCache.__init__ = init
+
+    def match(self, params):
+        result = original_match(self, params)
+        pool = self.token_to_kv_pool_allocator.get_kvcache()
+        coverage = getattr(pool, "_dsv41_ced_coverage", None)
+        if coverage is None:
+            return result
+        initial = result.device_prefix_len
+        while result.device_prefix_len:
+            full = self.path_device_indices(result.last_device_node)[:result.device_prefix_len]
+            swa = pool.translate_loc_from_full_to_swa(full.long())
+            bound = coverage.reusable_prefix(full, swa, page=self.page_size)
+            if bound == result.device_prefix_len:
+                break
+            # Re-run the real tree walker, including split actions and all SWA
+            # validators. Merely shortening a result would return the wrong
+            # node/refcount/physical owners to scheduler and cache insertion.
+            result = original_match(self, replace(params, key=params.key[:bound]))
+        self.ced_rejected_prefix_tokens = getattr(self, "ced_rejected_prefix_tokens", 0) + initial - result.device_prefix_len
+        return result
+
+    def fast(self):
+        pool = self.token_to_kv_pool_allocator.get_kvcache()
+        if getattr(pool, "_dsv41_ced_coverage", None) is not None:
+            return False  # Fast tree matching would bypass the coverage check.
+        return original_fast(self)
+
+    def checkpoint(self, req, *, up_to, **kwargs):
+        pool = self.token_to_kv_pool_allocator.get_kvcache()
+        if getattr(pool, "_dsv41_ced_coverage", None) is not None and not req.finished():
+            # A cold re-prefill can overlap FULL nodes whose late SWA rows were
+            # never computed. Inserting/rebinding an active request would then
+            # exchange its private, computed window for those old SWA pages.
+            # Publish at finish; use the upstream unpublished path meanwhile
+            # to evict old private SWA pages and keep chunked memory bounded.
+            self.advance_unpublished_req(req)
+            return
+        return original_checkpoint(self, req, up_to=up_to, **kwargs)
+
+    # Internal checkpoint matching resolves FULL ownership after insertion; it
+    # must return the node that owns the inserted prefix, even when that node
+    # is unsuitable for admission of a different request's SWA window.
+    UnifiedRadixCache.match_prefix = match
+    UnifiedRadixCache.checkpoint_into_tree = checkpoint
+    UnifiedRadixCache.supports_fast_match_prefix = fast
 
 
 def _patch_planner():

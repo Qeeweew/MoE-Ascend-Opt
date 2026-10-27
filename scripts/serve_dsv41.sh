@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Explicit single-card V4.1 startup. All arguments after this script override
 # scalar defaults; supply --cuda-graph-bs-decode to replace the graph buckets.
+# CED is enabled by default; set DSV41_ENABLE_CED=0 for full-row prefill.
 set -e
 
 DSV41_REPO_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -15,8 +16,15 @@ export DSV41_DRAFT_DIR="${DSV41_DRAFT_DIR:-${DSV41_REPO_ROOT}/deepseek_v4_1_kern
 export DSV41_DRAFT_BATCH_CAPACITY="${DSV41_DRAFT_BATCH_CAPACITY:-8}"
 export DSV41_DRAFT_WINDOW_CAPACITY="${DSV41_DRAFT_WINDOW_CAPACITY:-256}"
 DSV41_PREFILL_CHUNK_SIZE="${DSV41_PREFILL_CHUNK_SIZE:-8192}"
+DSV41_ENABLE_CED="${DSV41_ENABLE_CED:-1}"
+case "${DSV41_ENABLE_CED}" in
+    0|1) ;;
+    *) echo "DSV41_ENABLE_CED must be 0 or 1" >&2; exit 1 ;;
+esac
 # Check the effective scalar override before loading hundreds of GiB of weights.
 DSV41_EXTRA_ARGS=("$@")
+DSV41_FORWARD_ARGS=()
+DSV41_PREFILL_FEATURE_ARGS=()
 for ((DSV41_ARG_INDEX=0; DSV41_ARG_INDEX<${#DSV41_EXTRA_ARGS[@]}; DSV41_ARG_INDEX++)); do
     case "${DSV41_EXTRA_ARGS[DSV41_ARG_INDEX]}" in
         --chunked-prefill-size)
@@ -25,8 +33,20 @@ for ((DSV41_ARG_INDEX=0; DSV41_ARG_INDEX<${#DSV41_EXTRA_ARGS[@]}; DSV41_ARG_INDE
         --chunked-prefill-size=*)
             DSV41_PREFILL_CHUNK_SIZE="${DSV41_EXTRA_ARGS[DSV41_ARG_INDEX]#*=}"
             ;;
+        --enable-decoder-swa-bounded-replay)
+            DSV41_ENABLE_CED=1
+            continue
+            ;;
+        --enable-encoder-swa-bounded-replay)
+            DSV41_PREFILL_FEATURE_ARGS+=("${DSV41_EXTRA_ARGS[DSV41_ARG_INDEX]}")
+            continue
+            ;;
     esac
+    DSV41_FORWARD_ARGS+=("${DSV41_EXTRA_ARGS[DSV41_ARG_INDEX]}")
 done
+if [[ "${DSV41_ENABLE_CED}" == 1 ]]; then
+    DSV41_PREFILL_FEATURE_ARGS+=(--enable-decoder-swa-bounded-replay)
+fi
 export DSV41_COMPRESSOR_PROJECTION_DIR="${DSV41_COMPRESSOR_PROJECTION_DIR:-${DSV41_REPO_ROOT}/deepseek_v4_1_kernels/build/af/compressor_projection}"
 export NANOVLLM_TP_SIZE="${NANOVLLM_TP_SIZE:-4}"
 export NANOVLLM_TP_THREADS_PER_NODE="${NANOVLLM_TP_THREADS_PER_NODE:-20}"
@@ -45,7 +65,7 @@ if [[ ! -x "${DSV41_PYTHON}" ]]; then
 fi
 if [[ ! -d "${DSV41_ATTENTION_DIR}" ]]; then
     echo "Missing prebuilt attention buckets: ${DSV41_ATTENTION_DIR}" >&2
-    echo "See moe_ascend_npu/docs/deepseek_v41_integration.md for offline build commands." >&2
+    echo "See docs/deepseek_v41.md for offline build commands." >&2
     exit 1
 fi
 "${DSV41_PYTHON}" - <<'PY'
@@ -63,7 +83,7 @@ PY
     --output "${DSV41_ATTENTION_DIR}" --draft-output "${DSV41_DRAFT_DIR}" \
     --projection-output "${DSV41_COMPRESSOR_PROJECTION_DIR}" \
     --batch "${DSV41_DRAFT_BATCH_CAPACITY}" \
-    --chunked-prefill-size "${DSV41_PREFILL_CHUNK_SIZE}"
+    --chunked-prefill-size "${DSV41_PREFILL_CHUNK_SIZE}" "${DSV41_PREFILL_FEATURE_ARGS[@]}"
 DSV41_LAUNCH_ARGS=( \
     --model-path "${DSV41_MODEL_PATH:-/mnt/models/DeepSeek-V4.1-Flash-1017}" \
     --tp-size 1 --device npu --dtype bfloat16 --kv-cache-dtype bfloat16 \
@@ -75,6 +95,7 @@ DSV41_LAUNCH_ARGS=( \
     --speculative-algorithm DSPARK --speculative-dspark-block-size 5 \
     --max-running-requests 8 \
     --chunked-prefill-size "${DSV41_PREFILL_CHUNK_SIZE}" --mem-fraction-static 0.8 \
-    --host 127.0.0.1 --port 31086 "$@" )
+    "${DSV41_PREFILL_FEATURE_ARGS[@]}" \
+    --host 127.0.0.1 --port 31086 "${DSV41_FORWARD_ARGS[@]}" )
 
 exec "${DSV41_PYTHON}" -m sglang.launch_server "${DSV41_LAUNCH_ARGS[@]}"

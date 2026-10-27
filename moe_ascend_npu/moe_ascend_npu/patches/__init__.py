@@ -58,7 +58,7 @@ def apply_patches():
         from moe_ascend_npu.patches import (
             dsv41_attention, dsv41_cache, dsv41_engram, dsv41_mhc,
             dsv41_moe, dsv41_projection, dsv41_weights, dsv41_draft,
-            dsv41_dspark, dsv41_verify, dsv41_graph,
+            dsv41_dspark, dsv41_verify, dsv41_graph, dsv41_prefill,
         )
 
         dsv41_weights.apply()
@@ -72,6 +72,7 @@ def apply_patches():
         dsv41_draft.apply()
         dsv41_dspark.apply()
         dsv41_graph.apply()
+        dsv41_prefill.apply()
     logger.info("moe_ascend_npu: all SGLang monkey patches applied.")
 
 

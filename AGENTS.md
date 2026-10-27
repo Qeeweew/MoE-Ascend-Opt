@@ -21,8 +21,8 @@ SGLang，而不维护 SGLang 或 `sgl-kernel-npu` 的源码分叉。
   新算子接口只服务 V4.1 / 910B，不承担旧 V4 或其他芯片的兼容工作。
 - 后续独立算子继续补齐；若 AscendFlow 当前缺少必要能力，暂用 Ascend C 显式实现，
   仍沿用 asc-devkit API 合同、独立数值参考和 Graph 验收，不以此启动大规模编译器扩展。
-- 用户要求算子使用 subagent 并行实现与自测，主代理复核和集成；各代理固定使用
-  分配的物理 NPU，构建与测试产物分目录，避免重编译覆盖其他任务已加载的库。
+- 用户当前要求不使用 subagent，由主代理实现、复核和自测。测试显式绑定物理NPU，
+  构建与测试产物分目录，避免重编译覆盖已加载的库。
   Engram 优先验证注册 host memory 的实际设备读取和性能，不能只凭 API 成功推断可用。
 - 新镜像中的 SGLang 算子兼容性需要逐项确认。先沿实际模型调用路径定位缺失算子、
   不支持的 dtype / layout 和硬件限制，再实现或替换；不能由上游存在接口或其他
@@ -34,8 +34,14 @@ SGLang，而不维护 SGLang 或 `sgl-kernel-npu` 的源码分叉。
   不预先并入 `moe_ascend_npu/`。算子资格见该目录 `OPERATOR_STATUS.md`。
   调用接口统一在 `ops/`，共享运行逻辑在 `runtime/`，离线构建在 `builders/`；
   测试组与运行入口见 `deepseek_v4_1_kernels/tests/README.md`。
-- 当前已完成 MXFP4 × INT8 CPU MoE、单 NPU 桥接与部分 SGLang 集成验证，
-  **尚未完成全模型生成和任务质量验证**。单算子通过不能宣称全模型已支持。
+- 当前已完成 MXFP4 × INT8 CPU MoE、单 NPU 桥接，以及 SGLang + DSpark 的
+  短 prompt HTTP 冒烟验证（单请求、6/8 并发、17 请求、串行重复；target/draft
+  Graph 捕获 batch 1..8），以及 Radix 128/256-token 前缀命中的 10 请求回归：
+  冷/热与共享前缀输出 token 和 selected logprob 一致。当前启动脚本默认开启
+  CED、Radix 与 NPU Graph；CED同进程固定prompt、零缓存命中的TTFT实测加速1.81348倍。
+  128-token页对齐保证C2 pair完整，原生请求状态在slot释放时原地清理。
+  **任务质量、跨 batch 数值一致性与encoder replay仍未验收**；
+  不能将这些短请求回归描述为完整模型适配完成。
 - 既有 Qwen3 W4A16 / 动态专家缓存路径继续保留；它们的已验证边界不能直接
   套用到 DeepSeek V4.1，MXFP4 路径也不能直接复用 Q4_0 的权重语义。
 
@@ -81,6 +87,9 @@ SGLang，而不维护 SGLang 或 `sgl-kernel-npu` 的源码分叉。
   当前 SGLang 接入要求模型 MoE TP/EP=1。
 - 默认 **4 个 NUMA 节点，每节点 20 个计算 worker，共 80 个**，大小 batch
   使用相同预算；显式配置可以覆盖。
+- 启动时 repack 也复用这些 NUMA worker，按不重叠 panel 并行写入压缩权重和
+  scale；输出由 worker first-touch，不在 launcher 上预先清零。所有分片成功后
+  才发布专家，异常必须在线程池 join 后传播。首次加载与重复加载应分别计时。
 - 小 batch 优先提高压缩权重读取带宽利用率，大 batch 优先提高计算利用率。
   DSpark 默认一次 6 个 token、每 token top-k=6，按专家聚合跨 token 路由，
   复用权重加载与解码；底层 MR=1..8 均有模板特化，更多行继续分块计算。
@@ -124,6 +133,8 @@ cd moe_ascend_npu && bash tests/run_all.sh
 
 ## 验证与文档
 
+- 文档入口为`docs/README.md`，当前部署见`docs/deepseek_v41.md`。文档只保留用法、
+  合同和验收结论；原始JSON/JSONL/CSV、trace及调试流水账放本地忽略的`runs/`，不提交。
 - DeepSeek V4.1 新增 / 修改算子时，先核对真实调用的 shape、dtype、layout、
   scale 和 clamp 语义，再与独立参考验证；覆盖 prefill、decode、小 batch
   （含 6 token）和较大 batch，NPU 路径还需验证 eager 与 Graph replay。

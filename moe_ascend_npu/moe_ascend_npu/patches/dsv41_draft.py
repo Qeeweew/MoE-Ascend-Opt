@@ -380,6 +380,8 @@ def apply():
                 positions=positions,
                 pool=pool,
             )
+        if main_hidden.shape[0] != swa_loc.numel() or positions.numel() != swa_loc.numel():
+            raise ValueError("V4.1 draft injection requires aligned hidden, positions and SWA locations")
         main = model.project_target_hidden(main_hidden)
         op = position_operator()
         for stage in model.stages:

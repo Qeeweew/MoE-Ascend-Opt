@@ -49,13 +49,14 @@ comb 的 source/destination 方向是 `[j,i]`。主模型最后的 V4.1 head 是
 
 ## 实现和构建入口
 
-AscendFlow `ascendflow_ops/mhc.py` 提供三个 entry：
+AscendFlow `ascendflow_ops/mhc.py` 提供四个 entry：
 
 | entry | 工作 |
 |---|---|
 | `mhc_project` | 全量 FP32 Fn projection + residual square sum，固定 split-K=40 |
 | `mhc_combine_norm` | previous_pre collapse，保留 BF16 中间舍入，再 FP32 主 norm |
 | `mhc_post` | 读取每个 residual tile 一次，生成全部 4 条输出 stream |
+| `mhc_collapse` | SGLang最终head的FP32展平state→BF16 collapse，保留独立final norm边界 |
 
 `mhc_project` 的每个 K 分片是 512 维，输入来自 4×10 个 hidden 分片。每个分片对 24 行
 完整 FP32 Fn 进行乘法/归约，输出 FP32 `[T,40,32]`；前 24 项为 dot partial，第 24 项为
@@ -77,6 +78,7 @@ Fn/scale/base、统计和 Sinkhorn 状态始终是 FP32，residual、collapsed h
 build/mhc/mhc_project/mhc_project.so
 build/mhc/mhc_combine_norm/mhc_combine_norm.so
 build/mhc/mhc_post/mhc_post.so
+build/mhc/mhc_collapse/mhc_collapse.so
 build/native/libdsv41_mhc.so
 ```
 
@@ -103,6 +105,15 @@ with TorchRuntime() as runtime:
 `norm_weight_fp32` 是 FP32 `[5120]`，若源权重为 BF16，可在启动时无损转 FP32 一次。
 forward 不做隐式 dtype/layout 转换。`stats(...)` 和 `combine(...)` 也可分别调用，允许
 调用方自行安排 stats side stream；跨 stream 的 ready/join 依赖必须由调用者建立。
+
+`collapse(fp32_state, last_pre)` 用于当前SGLang已分离的最终head：输入为FP32
+`[T,20480]`或`[T,4,5120]`，输出BF16 `[T,5120]`，随后由原模型final norm归一化。
+该入口不要求复制或重写整个model forward；独立接口仍可用 `head` 一次完成collapse与norm。
+外层补丁 `moe_ascend_npu.patches.dsv41_mhc` 保留官方 `HcState` 状态机，替换stats、
+combine、post与最终collapse，且将BF16主norm权重在load后缓存成FP32。
+真实层0参数的T1/6/33状态机与改输入Graph测试见外层 `tests/test_dsv41_mhc.py`。
+4路FP32归约顺序可能在中间BF16舍入边界两侧，测试同时保留FP64和独立顺序FP32参考，
+并限制相对L2误差；不能把这种差异描述成逐位一致。
 
 `out` 和 `workspace` 可由调用者持有并复用；省略时 eager 会显式分配输出。
 Graph capture 前预分配并 warmup，Graph owner 强引用 operator/runtime、全部输入、workspace

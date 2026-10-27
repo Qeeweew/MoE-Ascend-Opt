@@ -111,6 +111,39 @@ def elementwise(runtime, directory, records):
                     )
                 )
 
+    task_queue_order(runtime, directory, records)
+
+
+def task_queue_order(runtime, directory, records):
+    """Torch producers must be submitted before a cached raw AF consumer.
+
+    Synchronize only after each producer/consumer chain. An intermediate CPU
+    readback would drain the Torch-NPU host task queue and hide stale reads.
+    The deterministic host queue model lives in AF's tensor-runtime tests.
+    """
+    swiglu = ClippedSwiGLU(runtime, directory / "clipped_swiglu/clipped_swiglu.so")
+    gate = torch.ones((128, 2304), device="npu", dtype=torch.bfloat16)
+    up, output = torch.zeros_like(gate), torch.empty_like(gate)
+    expected = (torch.nn.functional.silu(torch.ones((128, 2304))) * 8).bfloat16()
+    for stream in (torch.npu.current_stream(), torch.npu.Stream()):
+        stream.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(stream):
+            invoke = swiglu.kernel.bind(Gate=gate, Up=up, Y=output)
+            invoke()
+            stream.synchronize()
+            for mode in ("bound", "ordinary"):
+                for _ in range(80):
+                    up.zero_()
+                    for _ in range(32):
+                        up.add_(0.25)
+                    if mode == "bound":
+                        invoke()
+                    else:
+                        swiglu(gate, up, out=output)
+                    torch.testing.assert_close(output.cpu(), expected, atol=0, rtol=0)
+                records.append({"case": f"swiglu/task-queue/{mode}/stream{int(stream.npu_stream)}",
+                                "trials": 80, "max_abs": 0.0})
+
 
 def attention(runtime, directory, records, variant=False, large_tokens=0, max_sequence=0):
     b, t, max_seq = (4, 16, 1024) if variant else (1, large_tokens or 6, 4096)

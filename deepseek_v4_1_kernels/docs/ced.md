@@ -117,7 +117,7 @@ canaries. A nondefault-stream Graph replays metadataâ†’BF16/mHC/position gatherâ
 scatter while changing cu and input contents, including all-empty query tails.
 Dummy rows leave the destination state unchanged. No device faults occurred.
 
-Event baselines are in `ced_910b3_validation.json`: five rounds of30 Graph
+Event baselines are retained locally under `runs/`: five rounds of30 Graph
 replays, median per replay. For one8192-row request retaining128 BF16 `[4,5120]`
 rows, metadata/gather/scatter measured15.11/24.43/26.43us respectively. These
 include Graph scheduling gaps and are not isolated device-task measurements.

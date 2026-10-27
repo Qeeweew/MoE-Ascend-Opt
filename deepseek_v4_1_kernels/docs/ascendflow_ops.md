@@ -32,12 +32,10 @@ from deepseek_v4_1_kernels.builders.ascendflow import build_operator
 build_operator("rms_norm", "build/rms", D=5120)  # eps=1e-20
 build_operator("rms_norm", "build/rms-hc", D=5120, EPS=1e-6)
 build_operator("clipped_swiglu", "build/swiglu", D=2304, CLAMP=10.0)
-build_operator("swa", "build/swa", B=1, T=6, MAX_SEQ=4096, BLOCKS=32)
+build_operator("swa", "build/swa", B=1, T=6)
 build_operator("draft_swa", "build/draft_swa", B=1, T=6, S=256)
-build_operator("c1", "build/c1", B=1, T=6, MAX_SEQ=4096,
-               ORI_BLOCKS=32, CMP_BLOCKS=32)
-build_operator("c2", "build/c2", B=1, T=6, MAX_SEQ=4096,
-               ORI_BLOCKS=32, CMP_BLOCKS=32)
+build_operator("c1", "build/c1", B=1, T=6)
+build_operator("c2", "build/c2", B=1, T=6)
 ```
 
 每个构建分别受编译器的 **300 秒总进程组硬上限**保护，包含 Python、分析、ASC 和 CANN。
@@ -50,9 +48,10 @@ RMSNorm 当前实现 D<=8192，D>4096 时要求 128 对齐并分成两块 FP32 r
 这是向量 reduction 指令几何，不是 batch 限制；D=5120 使用 2×2560。
 group 数默认 40，对应目标机器 40 个 AIV，空任务不读输入。
 
-attention 的 B/T/页容量/页数固定在 artifact 中；同一个 artifact 可改变 Cu、实际请求
-长度、页映射、indices 和窗口缩短值。需要不同容量时显式预构建对应 artifact，无自动
-shape fallback。C1/C2 的 MAX_SEQ 要为 1024 倍数：其整行 INT32 页表 DMA 要求 32 B 对齐。
+attention 的 B/T 与 head/tile 几何固定在 artifact 中；物理页数、两张页表的列数均为
+运行时维度。同一个 artifact 可改变 Cu、实际请求长度、页映射、indices 和窗口缩短值，
+也可用于不同逻辑上下文/物理池容量。页表只读取选中位置，不再 DMA 整行，页表列数
+不要求 8 列对齐。旧 MAX_SEQ 参数被 builder 丢弃，不进入缓存键；无自动 shape fallback。
 实际上下文长度不必对齐，可以为零。C0 的基础页大小为 128；C1 压缩页为 128，C2 为 64。
 默认 H=64、D=512、window=128、TopK=512。
 
@@ -148,9 +147,8 @@ C1/TopK512 为 33.865 us，C2/TopK512 为 33.943 us。以上容量/输入属于 
 
 同一 B1/T6 attention 政策的 task 中位数：C0 为 9.658 us，C1 为 29.580 us，
 C2 为 29.200 us。上述 Graph 区间和设备 task 是不同指标，不能相互替换。
-可审计摘要位于 `docs/ascendflow_performance_910b3.json`，原始 op summary CSV 位于
-`docs/benchmarks/ascendflow_*_910b3_op_summary.csv`；摘要包含各 CSV 和共享库 SHA256、
-精确取样顺序及编译器 HEAD。复现 profiler 时使用 `/usr/bin/env` 保持独立 venv 解释器：
+原始统计与共享库身份保存在本地`runs/`。复现时记录取样顺序、库SHA256及编译器HEAD，
+并使用`/usr/bin/env`保持独立venv解释器：
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=4 ASCEND_DEVICE_ID=0 msprof \

@@ -1,0 +1,19 @@
+# 文档
+
+文档只保存当前用法、接口合同、设计与可复核的验收结论。原始 JSON、JSONL、CSV、
+profiler trace、调试转储和逐次实验日志放在本地实验目录，不提交到文档区。
+
+| 内容 | 入口 |
+|---|---|
+| DeepSeek V4.1 / 910B 部署、CED 开关和性能口径 | [部署指南](deepseek_v41.md) |
+| CED 实现与 encoder replay 后续设计 | [Prefill 设计](design/deepseek_v41_prefill_optimizations.md) |
+| SGLang 补丁包架构与参数 | [包架构](../moe_ascend_npu/docs/architecture.md) |
+| MXFP4 CPU 专家计算与 NUMA TP | [CPU MoE](mxfp4_cpu_moe.md) |
+| MXFP4 × INT8 GEMM 数值语义 | [CPU GEMM](mxfp4_cpu_gemm.md) |
+| Kunpeng NUMA 读取带宽 | [带宽测量](numa_read_bandwidth.md) |
+| Qwen3 动态专家缓存 | [缓存设计](design/dynamic_offload.md) |
+| V4.1 独立算子状态与合同 | [算子状态](../deepseek_v4_1_kernels/OPERATOR_STATUS.md) |
+| 独立算子构建与测试入口 | [构建](../deepseek_v4_1_kernels/docs/build.md)、[测试](../deepseek_v4_1_kernels/tests/README.md) |
+
+本机历史实验已归档到 `deepseek_v4_1_kernels/runs/documentation_archive/20261027/`。
+后续原始验证输出统一放在该组件的 `runs/`，构建产物放在 `build/`；两者均由 Git 忽略。

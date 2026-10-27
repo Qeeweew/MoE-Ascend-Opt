@@ -235,7 +235,7 @@ def main():
         "--checkpoint", type=Path, default=Path("/mnt/models/DeepSeek-V4.1-Flash-1017")
     )
     parser.add_argument(
-        "--report", type=Path, default=ROOT / "docs/real_projection_norm_910b3.json"
+        "--report", type=Path, default=ROOT / "runs/checkpoint/real_projection_norm_910b3.json"
     )
     args = parser.parse_args()
     if args.build:

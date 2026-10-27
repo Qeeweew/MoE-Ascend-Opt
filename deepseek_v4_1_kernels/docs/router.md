@@ -57,6 +57,11 @@ ids, weights = router(logits_fp32, correction_bias_fp32,
 
 - `logits`: contiguous FP32 `[M,384]` or `[M,128]`.
 - Optional correction bias: contiguous FP32 `[experts]`.
+- Optional `alternate_bias` (FP32 `[experts]`) and `image_mask` (INT32 `[M]`)
+  must be supplied together. Nonzero mask rows select with the visual bias;
+  other rows select with the ordinary bias. Both paths normalize the same
+  bias-free scores and apply `factor` once. Mixed image/text rows and updated
+  masks/bias/valid-row counts are qualified in eager and Graph replay.
 - Returns contiguous INT32 IDs and FP32 weights `[M,6]` or `[M,3]`, ordered by
   descending selection rank, with lowest ID resolving ties.
 - Optional `valid_rows`: device INT32 `[1]`. Padding IDs=-1 and weights=0;
@@ -99,7 +104,7 @@ nondefault-stream Graph replay changing logits, bias and live-row counts.
 Membership must match the independent oracle exactly for the tested cases;
 weights use `rtol=2e-6`, `atol=2e-7`, with matching NaNs.
 
-Event baselines are recorded in `router_910b3_validation.json`: five rounds,
+Event baselines are retained locally under `runs/`: five rounds,
 30 Graph replays each, median per replay. They include Graph scheduling gaps,
 not isolated device-task time. These establish functionality and a baseline;
 they do not establish full-model support, quality, or a speedup versus native.

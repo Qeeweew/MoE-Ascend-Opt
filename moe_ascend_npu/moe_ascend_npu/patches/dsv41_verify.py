@@ -52,6 +52,8 @@ def _metadata(self, fb, in_capture=False):
     if prefix.numel() < batch:
         prefix = torch.cat((prefix, prefix.new_zeros(batch - prefix.numel())))
     requests = fb.req_pool_indices[:batch].to(device="cpu", dtype=torch.int64)
+    if self.invalid_requests.intersection(requests.tolist()):
+        raise RuntimeError("V4.1 request state is invalid after a failed CED forward; release the request slot")
     dummy = requests == 0
     prefix[dummy] = 0
     if bool((prefix < 0).any()) or bool((prefix + width > self.max_seq).any()):
@@ -105,6 +107,10 @@ def _metadata(self, fb, in_capture=False):
         plan._config.s2Size = self.max_seq // ratio
         plan._config.s1Size = plan._config.maxSeqlenQ = rows
     self.forward_metadata = self._dsv41_verify_meta = meta
+    if self.ced_enabled:
+        self.tail_forward_metadata = None
+        self._ced_pending = None
+        self.pool._dsv41_ced_coverage.invalidate(meta.full_slots)
 
 
 def _record(self, layer, source):

@@ -43,9 +43,7 @@ GM→UB的`valid_rows`现已补齐，复用原有row-prefix访问、定义覆盖
   双侧 canary、padding，以及最早 query 必须看到最后 future draft 行的判别用例。
   该项不是完整模型生成验证。
 
-证据为 `af_draft_window_test_910b3.json`、`peer_draft_910b3.json`，编译器回归报告
-在 `AscendFlow/build/store-index-regression-agent/summary.json`。库真实路径和 SHA256
-记录在 JSON，生成的 ASC/IR 与离线缓存库同目录。
+原始验证结果保存在本地`runs/`，记录实际库路径及SHA256；生成的ASC/IR与离线缓存库同目录。
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=4 ASCEND_DEVICE_ID=0 \
@@ -73,14 +71,13 @@ shell launcher 调用当前 venv Python，防止其解析 Python symlink 后丢�
 Graph event interval 另记录为6.341/6.369、13.578/13.682、9.697/9.508 us
 （各项依次为AF/Ascend C），不与设备 task 混用。
 
-原始 CSV、对应库与生成 ASC 的 SHA256、source SHA256 和采样规则见
-`af_draft_window_performance_910b3.json` 与 `docs/benchmarks/af_draft_window_*_op_summary.csv`。
+本地性能记录保留原始CSV、库与ASC/source的SHA256及采样规则。
 Profiler 的 Graph custom-op label 在两个后端间重复使用；统计脚本按明确的 native
 eager warmup 时间切分两段，再各自取最后500次测量，不按重名标签混合平均。
 `python -m deepseek_v4_1_kernels.benchmarks.summarize_af_draft_window` 可重建统计。
 这只是 gather 算子在当前固定输入下的结果，不是完整模型推理性能。
 
-## 动态行数修订（主代理直接实现）
+## 动态行数
 
 `copy(valid_rows=r)`扩展到GM→UB，复用现有`copy_rows_prefix`；未引入另一个编译入口。
 生产编译器仅修改frontend路由、native lowering/合同和后端DMA方向选择四处。
@@ -97,5 +94,4 @@ msprof device task；Graph event interval单独保存在JSON，不用于下表�
 |6 token、prefix127|4.62µs|4.42µs|
 |126 token、prefix129，两个127行页内片段|8.28µs|5.58µs|
 
-完整证据与当前默认产物身份见[runtime_ub_rows_validation_910b3.json](runtime_ub_rows_validation_910b3.json)，
-同卡性能与raw CSV身份见[draft_window_dynamic_rows_performance_910b3.json](draft_window_dynamic_rows_performance_910b3.json)。
+原始正确性、性能与产物身份保存在本地`runs/`；文档中的性能仅对应上表固定输入。

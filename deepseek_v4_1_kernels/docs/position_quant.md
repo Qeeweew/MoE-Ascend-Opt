@@ -169,7 +169,7 @@ local Graph chain, not complete-model inference or model quality.
 
 ## Baseline measurement
 
-See `position_quant_910b3_validation.json` for per-operation event measurements.
+Per-operation event measurements are retained locally under `runs/`.
 Five rounds of50 Graph replays, median per-replay event time. Timings include
 Graph replay scheduling gaps; a roughly12us floor is visible for tiny kernels,
 so these are not isolated device-task timings or an optimization claim. Inputs,

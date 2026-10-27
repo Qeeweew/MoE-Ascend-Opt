@@ -101,7 +101,7 @@ NPU 传输。M=1..4 也有约 2%..6% 的变化，
 M=6 时 route-pool 36/18/12/9/6 分别产生每专家 1/2/3/4/6 行。
 正确性测试用不同 token 输入和不同路由系数，对照独立 FP64 参考，同时验证逐 token 计算。
 原始数据含新增模板前的重合度对照，以及 MR=1..8 的 A/B：
-[mxfp4_dspark_mr1to8_kunpeng920.jsonl](benchmarks/mxfp4_dspark_mr1to8_kunpeng920.jsonl)。
+本地实验记录（保存在`runs/`，不随文档提交）。
 
 ## CPU 内部 TP 与 NUMA
 
@@ -125,11 +125,52 @@ SGLang 集成要求层的模型 MoE TP/EP=1，以避免上游把完整 CPU 输�
 A2A backend 使用 `none`，shared experts 保持原生独立计算。
 此功能是全层 CPU 卸载，不扩展动态 expert cache 的支持范围。
 
+## 启动时权重 repack
+
+每个专家的 gate/up/down 在 4 个 NUMA launcher 上分配压缩目标缓冲，然后各自
+复用已有的 20 个 worker 按 panel 并行重排。三个矩阵分别均分 panel，避免 gate/up
+的 K 较大、down 的 K 较小造成任务失衡；不增加线程池，也不展开 INT8 权重。
+只有 packed weight 的 byte/scale vector 使用不清零的分配器；worker 完整覆盖
+所有 panel（包括尾部 padding），并直接完成页面 first-touch。激活 vector 仍正常初始化。
+各 worker 单独返回 scale 合法性与异常，全部 join 成功后才一起发布全部 NUMA 分片。
+加载失败不会替换任何旧分片，也不会让异常逃出持久 worker。
+
+真实checkpoint的16个expert、CPU TP4、每节点20个worker对照：首次load从原串行
+211.32 ms降到worker first-touch版72.13 ms；重复load分别为20.68/15.06 ms。
+计时包含分配、重排、scale转换、NUMA发布和旧buffer释放，排除磁盘读取、线程池创建、
+推理及NPU传输。文件缓存未清空，该局部结果不能外推整模型冷启动。
+
+常规 GEMM 回归入口同时执行 repack 的独立逐字节参考、poison 尾部覆盖和异常恢复测试：
+
+```bash
+bash Int8-gemm/test/run_mxfp4.sh
+
+# 选择一个已完成离线构建、未被覆盖的库，输入 I/O 单独计时。
+python Int8-gemm/test/benchmark_mxfp4_repack.py \
+  --library Int8-gemm/build/repack_parallel2/lib/nanovllm_ext*.so \
+  --experts 16 --repeats 3 --workers 20 \
+  --dump-first-expert /tmp/mxfp4-real-expert0.bin \
+  --report /tmp/mxfp4-repack.json
+
+# 对完整真实 expert 的 12 个 NUMA projection shard 验证 packed bytes。
+/tmp/moe-mxfp4-gemm/test_mxfp4_repack /tmp/mxfp4-real-expert0.bin
+
+g++ -O3 -std=c++17 -march=armv8.2-a+dotprod -pthread -I Int8-gemm \
+  Int8-gemm/mxfp4_gemm.cpp Int8-gemm/test/benchmark_mxfp4_repack_phases.cpp \
+  -lnuma -o /tmp/benchmark_mxfp4_repack_phases
+NANOVLLM_TP_THREADS_PER_NODE=20 /tmp/benchmark_mxfp4_repack_phases \
+  /tmp/mxfp4-real-expert0.bin 24 20
+```
+
 ## NPU Graph
 
 `MXFP4MoEContext` 持有固定地址的 pinned 输入、路由、输出缓冲及 CPU handle。
 算子依次入队 D2H、CANN 阻塞 host callback、H2D，正常执行无需 device synchronize。
-每个 device/stream/shape/dtype 复用 context，Graph replay 复用地址。
+Graph context 按 device/stream/shape/top-k/dtype 保留固定地址。
+eager 每个 device/stream/top-k/dtype 只保留最新行数的 context；替换前等待上次
+H2D 后记录的完成事件，保证原始 CANN 回调和异步拷贝不再使用旧 pinned 地址。
+不在 Graph capture/replay 中回收或替换其 context。避免按每种历史 prefill 行数
+永久持有 pinned 输入/输出和 FP32 激活缓冲。
 callback 完成全部 CPU 计算后，设备流才消费输出。
 
 CPU kernel 内没有 Graph padding 上限；`expert_id=-1` 屏蔽 padding，
@@ -267,4 +308,32 @@ M=2048 的完整 kernel 操作吞吐为 192 核纯 SDOT 实测峰值
 M=128 从 26.512 ms 降至 16.937 ms，M=512 从 99.728 ms 降至 65.361 ms；
 小 batch 的 M=1 从 0.655 ms 至 0.647 ms。
 原始各配置计时保存在
-[mxfp4_moe_kunpeng920.jsonl](benchmarks/mxfp4_moe_kunpeng920.jsonl)。
+本地实验记录（保存在`runs/`，不随文档提交）。
+
+## V4.1 有界流式加载
+
+`MOE_DSV41_910B=1` 时默认 `MOE_DSV41_STREAM_EXPERTS=1`。正式 reader 位于
+`patches/dsv41_checkpoint.py`：先读取 safetensors index，过滤 target / native MTP，
+检查每个 expert 的 w1/w3/w2 weight+scale 六件完整，再按 expert 顺序使用有界
+pread 输入。即使 weights/scales 分属不同 shard，也不缓存整层或整个模型的 tensor。
+普通 dense/shared/vision 和 Engram 继续使用 safetensors mmap 与既有 BF16/注册内存路径。
+reader 只预读下一个 expert，与当前 expert 的 NUMA repack 重叠；最多同时保留两个
+expert 输入。两张 Engram 表使用有所有权的 mmap tensor，允许上游异步复制并在结束时
+join，避免把约188.8 GiB表复制也强制串行化。提前关闭或读取异常均等待预读线程退出。
+
+`MXFP4OffloadMethod.create_weights` 仅创建保留 parameter 名称与 loader 属性的空 CPU
+参数。六件输入凑齐后同步调用现有 native `load_expert`，全部 NUMA worker join、成功
+发布后立即释放输入；不同 expert 交错输入会报错，禁止 pending 队列无界增长。
+沿用 SGLang 的 borrowed-buffer 标记强制内联消费，防止其 async loader 提交队列再次
+持有整模型输入。输出仍由 4 NUMA × 20 worker first-touch，FP4 不展开为 INT8。
+packed vector 使用页对齐、页独占分配，并在 worker 写入前对自己的匿名 payload 做
+`MADV_DONTNEED`。这防止 malloc 复用已经由读取线程触页的输入内存；不清零输出、
+不丢弃其他分配或文件缓存。既有 repack 测试用 mincore 检查分配在写入前确实未驻留。
+`MOE_DSV41_STREAM_EXPERTS=0` 保留原始流程供对照；不在运行中切换。
+
+真实 H5120/I2304 每 expert 原始输入 18,800,640 bytes（17.93 MiB），加一个预读 expert
+后的总输入上界为37,601,280 bytes（35.86 MiB），不随层数或专家数增长。
+已有 checkpoint 验证入口增加 `--stream`：比较 reader 原始字节、最终
+packed byte 数以及 M=1/6/33 输出逐位一致，随后仍运行独立数值参考与 CPU TP=1/2/4/8。
+进程 file RSS 和 cgroup page cache 应与匿名 packed/Engram 存储分别计量，不能将 mmap
+源文件页称为额外 raw 匿名权重。全模型部署和当前验收见[部署指南](deepseek_v41.md)；冷文件缓存A/B尚未执行。

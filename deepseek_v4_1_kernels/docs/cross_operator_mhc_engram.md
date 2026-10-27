@@ -81,8 +81,8 @@ ASCEND_RT_VISIBLE_DEVICES=2 ASCEND_DEVICE_ID=0 \
 包含实际库路径、解析后的路径、库 SHA256、测试源码 SHA256、逐项结果与误差。
 
 物理 910B3 卡2组合验收已完成，64 项记录通过：12 个 mHC/shared/Router/post/head
-组合及其逐段 shared 检查，4 个双层 Engram 组合。可审计报告见
-`cross_operator_validation_910b3.json`，其中实际库 SHA256 与测试源码绑定。
+组合及其逐段 shared 检查，4 个双层 Engram 组合。原始报告保留在本地`runs/`，
+其中实际库SHA256与测试源码绑定。
 
 - 完全独立的 mHC/shared/post/head FP32/FP64 全链最大 relative L2：0.0009275035。
 - normalize/head handoff 对三种声明参考的最大 relative L2：0.0001072083。
@@ -96,7 +96,7 @@ BF16 中点：M33 Graph 的 [0,1087]，FP64 collapse 为 -0.07104490813799202，
 逐次 FP32 为 -0.071044921875，后者恰处 BF16 舍入中点。两者分别写 BF16
 -0.07080078125 / -0.0712890625，归一化后为 -0.11279296875 / -0.11376953125；
 设备结果等于后者。使用声明的逐次 FP32 参考保持原容差后通过，没有扩大误差阈值。
-精简证据见 `cross_operator_mhc_rounding_910b3.json`。
+对应舍入证据保留在本地验证结果中。
 
 主代理另在物理NPU6、使用中央mHC和新缓存的projection-final产物独立复验64项通过，
 记录为`../runs/integration/mhc_engram_primary.json`。测试允许用`--health-snapshot`
