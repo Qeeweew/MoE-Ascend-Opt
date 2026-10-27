@@ -1,6 +1,6 @@
 # DeepSeek V4.1 / 910B 实施方案
 
-更新：2026-10-26。模型 `/mnt/models/DeepSeek-V4.1-Flash-1017`。
+更新：2026-10-27。模型 `/mnt/models/DeepSeek-V4.1-Flash-1017`。
 按用户要求先完成独立算子、设备自测、主代理复验与串联，再处理全链路替换。
 优先使用 AscendFlow；缺失能力暂用 Ascend C，不以大规模编译器修改阻塞交付。
 小 bug / 通用小特性可以在独立 compiler worktree 修复，并单独验证。
@@ -13,7 +13,7 @@ NPU流式MXFP4 prefill已实现并通过独立验证，激活留NPU、只传活�
 pinned ring已绑定物理NPU对应NUMA并验证页归属；CPU worker将压缩panel在普通内存中重排后
 连续拷入ring，NPU直接INT4 Cast并广播scale，消除原设备布局Gather。
 每专家一次C++提交减少host开销；设备trace证实重叠改善，仍有传输空隙，未宣称充分重叠。
-新路径server与质量尚未验收，部署显式开启；见[接口与实测](docs/mxfp4_prefill.md)。
+新路径已通过32K chunk及32769-token跨块等23项HTTP回归，脚本默认开启；固定32K prompt同进程TTFT加速2.64倍，完整任务质量尚未验收；见[接口与实测](docs/mxfp4_prefill.md)。
 部署和质量边界见[部署指南](../docs/deepseek_v41.md)。本文其他章节保留原算子阶段安排。
 
 ## 精度与资源合同
@@ -24,7 +24,7 @@ pinned ring已绑定物理NPU对应NUMA并验证页归属；CPU worker将压缩p
 | Indexer Q/K | INT8；QLI head weight / Q scale / K scale ABI 为 FP16 |
 | Engram | 主机 E4M3FN + E8M0 压缩存储，命中行解码 BF16 |
 | shared experts | 独立 NPU BF16 |
-| routed experts | 主机packed MXFP4；CPU激活group32 INT8/FP32 scale；可选大prefill走NPU BF16 |
+| routed experts | 主机packed MXFP4；CPU激活group32 INT8/FP32 scale；大prefill走NPU BF16 |
 | 其余 FP8 计算 | BF16 替代；必要 FP32 统计、累加和状态保留 |
 
 40层、hidden5120、FFN2304、384 routed / top6、shared1、clamp10。

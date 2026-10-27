@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Explicit single-card V4.1 startup. All arguments after this script override
 # scalar defaults; supply --cuda-graph-bs-decode to replace the graph buckets.
-# CED is enabled by default; set DSV41_ENABLE_CED=0 for full-row prefill.
+# CED and 32K streamed NPU prefill are enabled by default; set DSV41_ENABLE_CED=0 for full-row prefill.
 set -e
 
 DSV41_REPO_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -15,7 +15,7 @@ export DSV41_ATTENTION_DIR="${DSV41_ATTENTION_DIR:-${DSV41_REPO_ROOT}/deepseek_v
 export DSV41_DRAFT_DIR="${DSV41_DRAFT_DIR:-${DSV41_REPO_ROOT}/deepseek_v4_1_kernels/build/sglang_draft}"
 export DSV41_DRAFT_BATCH_CAPACITY="${DSV41_DRAFT_BATCH_CAPACITY:-8}"
 export DSV41_DRAFT_WINDOW_CAPACITY="${DSV41_DRAFT_WINDOW_CAPACITY:-256}"
-DSV41_PREFILL_CHUNK_SIZE="${DSV41_PREFILL_CHUNK_SIZE:-8192}"
+DSV41_PREFILL_CHUNK_SIZE="${DSV41_PREFILL_CHUNK_SIZE:-32768}"
 # 32K eager attention retains full Q/output and einsum layout copies. Reserve
 # ~21 GiB before Graph capture on 910B3; the 8K-era 0.8 setting OOMs at wo_a.
 DSV41_MEM_FRACTION_STATIC="${DSV41_MEM_FRACTION_STATIC:-0.65}"
@@ -54,7 +54,7 @@ export DSV41_COMPRESSOR_PROJECTION_DIR="${DSV41_COMPRESSOR_PROJECTION_DIR:-${DSV
 export NANOVLLM_TP_SIZE="${NANOVLLM_TP_SIZE:-4}"
 export NANOVLLM_TP_THREADS_PER_NODE="${NANOVLLM_TP_THREADS_PER_NODE:-20}"
 export MOE_DSV41_STREAM_EXPERTS="${MOE_DSV41_STREAM_EXPERTS:-1}"
-export MOE_DSV41_NPU_PREFILL="${MOE_DSV41_NPU_PREFILL:-0}"
+export MOE_DSV41_NPU_PREFILL="${MOE_DSV41_NPU_PREFILL:-1}"
 export DSV41_NPU_PREFILL_MIN_TOKENS="${DSV41_NPU_PREFILL_MIN_TOKENS:-8192}"
 export DSV41_NPU_PREFILL_TILE_ROWS="${DSV41_NPU_PREFILL_TILE_ROWS:-1024}"
 export DSV41_NPU_PREFILL_NUMA_NODE="${DSV41_NPU_PREFILL_NUMA_NODE:-auto}"

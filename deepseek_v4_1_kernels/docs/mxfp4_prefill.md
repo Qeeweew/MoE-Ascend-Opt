@@ -56,6 +56,14 @@ pinned ring 使用匿名mmap，对每段VMA执行MPOL_BIND并首次写入后注�
 仅两个流水线协调线程在调用者允许的CPU范围内使用目标节点亲和性。
 固定地址的注册缓冲在所有DMA完成后才解除注册；不在forward重新分配ring。
 
+## 32K部署显存
+
+32K时单份Q、attention输出和wo_a布局副本各2 GiB，会在attention阶段同时存活，
+另有mHC残差等活跃张量。全模型临时显存按各阶段峰值与实际生命周期规划，不按层累加；
+它明显大于上述MoE专用workspace。启动脚本使用`mem_fraction_static=0.65`，
+并启用`PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`，为eager临时分配和Graph留出空间，
+同时减少大块内存在不同shape/stream之间复用时的碎片。decode/verify Graph保持开启。
+
 ## 独立验证与性能
 
 ```bash
@@ -98,10 +106,11 @@ profile会增加开销，不能将这些任务时长与上表无profiler的整�
 
 显式NUMA页归属对照见[NUMA/H2D](../../docs/numa_read_bandwidth.md)：
 物理NPU0的近端为NUMA6，NPU5为NUMA0；本地页比不同远端页约快6–32%。
-保守NPU/CPU切换阈值为8192行，建议长请求实验使用32K chunk；CED尾部继续CPU。
-32K减少权重重复搬运，但全模型chunk选择还需包含attention/Indexer和内存开销。
-以上是独立routed MoE，未验收整模型TTFT、质量或GEMM峰值利用率。
-server尚未验证新路径，部署默认关闭；开启方法见[部署指南](../../docs/deepseek_v41.md)。
+保守NPU/CPU切换阈值为8192行，启动脚本默认32K chunk；CED尾部继续CPU。
+32K已通过整模型23项HTTP回归，包括32769-token跨块与冷/热缓存输出一致。
+相同32K chunk/CED/CPU预算、零缓存命中的同进程对照，CPU/NPU TTFT中位数为
+102.61/38.85 s（每臂3次、已预热），实测2.64倍加速。
+完整任务质量、更大chunk和GEMM峰值利用率仍未验收。部署见[指南](../../docs/deepseek_v41.md)。
 
 重测入口为 `benchmarks/mxfp4_prefill.py`，路由分布、token数和tile均显式报告；
 原始数据写入忽略的 `runs/mxfp4_prefill/`。
