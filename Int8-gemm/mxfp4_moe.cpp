@@ -212,22 +212,54 @@ void MoE::load_expert(int e, const uint8_t* w1, const uint8_t* s1,
     if (e < 0 || e >= config().experts || !w1 || !s1 || !w3 || !s3 || !w2 || !s2)
         throw std::invalid_argument("invalid MXFP4 expert load");
     std::vector<std::future<void>> futures;
-    for (auto& node : impl_->nodes) {
-        auto* dest = &node;
-        futures.push_back(node.executor->launcher->submit([&, dest] {
-            Expert packed;
-            packed.gate = pack_weights(dest->width, config().hidden, w1 + size_t(dest->offset) * (config().hidden / 2), s1 + size_t(dest->offset) * (config().hidden / 32));
-            packed.up = pack_weights(dest->width, config().hidden, w3 + size_t(dest->offset) * (config().hidden / 2), s3 + size_t(dest->offset) * (config().hidden / 32));
-            packed.down = pack_weights_strided(config().hidden, dest->width, w2 + dest->offset / 2,
-                s2 + dest->offset / 32, impl_->local_i / 2, impl_->local_i / 32);
+    std::vector<Expert> staged(impl_->nodes.size());
+    for (size_t index = 0; index < impl_->nodes.size(); ++index) {
+        auto* dest = &impl_->nodes[index];
+        futures.push_back(dest->executor->launcher->submit([&, dest, index] {
+            auto& packed = staged[index];
+            const int h = config().hidden, threads = dest->threads;
+            // Allocate on the shard launcher; worker writes first-touch pages.
+            packed.gate = allocate_packed_weights(dest->width, h);
+            packed.up = allocate_packed_weights(dest->width, h);
+            packed.down = allocate_packed_weights(h, dest->width);
+            std::vector<uint8_t> gate_safe(threads), up_safe(threads), down_safe(threads);
+            std::vector<std::exception_ptr> errors(threads);
+            dest->executor->pool->execute_per_thread(threads, [&](int tid) {
+                // Each matrix has a different K, so split each one's panels
+                // across every worker rather than concatenating panel jobs.
+                auto pack = [&](PackedWeights& out, const uint8_t* w, const uint8_t* s,
+                                int value_stride, int scale_stride) {
+                    const size_t panels = (size_t(out.n) + 7) / 8;
+                    return pack_weight_panels(out, w, s, value_stride, scale_stride,
+                                              panels * tid / threads, panels * (tid + 1) / threads);
+                };
+                // Exceptions must not escape a persistent pool worker.
+                try {
+                    gate_safe[tid] = pack(packed.gate, w1 + size_t(dest->offset) * (h / 2),
+                                          s1 + size_t(dest->offset) * (h / 32), h / 2, h / 32);
+                    up_safe[tid] = pack(packed.up, w3 + size_t(dest->offset) * (h / 2),
+                                        s3 + size_t(dest->offset) * (h / 32), h / 2, h / 32);
+                    down_safe[tid] = pack(packed.down, w2 + dest->offset / 2, s2 + dest->offset / 32,
+                                          impl_->local_i / 2, impl_->local_i / 32);
+                } catch (...) { errors[tid] = std::current_exception(); }
+            });
+            for (const auto& error : errors) if (error) std::rethrow_exception(error);
+            auto all_safe = [](const std::vector<uint8_t>& flags) {
+                return std::all_of(flags.begin(), flags.end(), [](uint8_t flag) { return flag != 0; });
+            };
+            packed.gate.biased_dot_safe = all_safe(gate_safe);
+            packed.up.biased_dot_safe = all_safe(up_safe);
+            packed.down.biased_dot_safe = all_safe(down_safe);
             packed.loaded = true;
-            dest->experts[e] = std::move(packed);
         }));
     }
     // Drain every launcher even when one throws: lambdas reference these inputs.
     std::exception_ptr error;
     for (auto& future : futures) { try { future.get(); } catch (...) { if (!error) error = std::current_exception(); } }
     if (error) std::rethrow_exception(error);
+    // Failed loads leave all previous NUMA shards intact.
+    for (size_t index = 0; index < impl_->nodes.size(); ++index)
+        impl_->nodes[index].experts[e] = std::move(staged[index]);
 }
 
 MoeStats MoE::forward(int m, int topk, const float* x, const int32_t* ids, const float* weights, float* out) const {

@@ -1,12 +1,113 @@
 """Exercise the real patch's checkpoint loader/CPU TP without a full model."""
 import argparse
+import json
+import os
 from pathlib import Path
 import sys
+import tempfile
+from threading import Event, enumerate as threads
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from test_mxfp4_moe import load_library, make_weights, reference, compare
 from moe_ascend_npu.patches.mxfp4_offload import MXFP4OffloadMethod, MXFP4CPUDispatcher, is_mxfp4_config
+
+
+def indexed_stream(weights, x, ids, routing):
+    """Real indexed reader + native repack, with cross-shard weights-first input."""
+    from safetensors.torch import save_file
+    from moe_ascend_npu.patches.dsv41_checkpoint import ExpertCheckpoint
+
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+        "MOE_DSV41_910B": "1", "MOE_DSV41_STREAM_EXPERTS": "1"
+    }):
+        root = Path(tmp)
+        shards = [{}, {}]
+        original = {}
+        for expert, pieces in enumerate(weights):
+            for n, value in enumerate(pieces):
+                name = f"layers.0.ffn.experts.{expert}.{('w1', 'w3', 'w2')[n // 2]}.{('weight', 'scale')[n % 2]}"
+                shards[n % 2][name] = value
+                original[name] = value
+        shards[0]["norm.weight"] = torch.ones(64, dtype=torch.bfloat16)
+        shards[0]["layers.0.engram.embed.weight"] = torch.arange(64, dtype=torch.uint8)
+        index = {}
+        for n, tensors in enumerate(shards):
+            file = f"shard{n}.safetensors"
+            save_file(tensors, root / file)
+            index.update({name: file for name in tensors})
+        (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
+        reader = ExpertCheckpoint(root)
+        method = MXFP4OffloadMethod(cpu_tp_size=4)
+        layer = torch.nn.Module()
+        method.create_weights(layer, 3, 64, 256, torch.bfloat16)
+        assert all(p.numel() == 0 for p in layer.parameters()), "raw expert storage was allocated"
+        method.create_moe_runner(layer, SimpleNamespace(activation="silu", is_gated=True,
+            apply_router_weight_on_input=False, swiglu_limit=10.))
+        for name, tensor in reader:
+            if name == "norm.weight":
+                continue
+            if ".engram.embed." in name:
+                assert not getattr(tensor, "_sglang_runai_streamer_tensor", False)
+                owned_engram = tensor
+                continue
+            torch.testing.assert_close(tensor, original[name].view(torch.uint8), rtol=0, atol=0)
+            parts = name.split(".")
+            expert, shard, kind = int(parts[4]), parts[5], parts[6]
+            param_name = ("w2" if shard == "w2" else "w13") + ("_weight_scale_inv" if kind == "scale" else "_weight")
+            method.weight_loader(getattr(layer, param_name), tensor, param_name, shard, expert)
+            assert len(method._pending) <= 5
+        method.process_weights_after_loading(layer)
+        assert method._pending_expert is None and not method._pending
+        assert reader.peak_expert_bytes == sum(t.numel() for t in weights[0])
+        assert method.staging_peak_bytes == reader.peak_expert_bytes
+        # Ordinary mmap inputs remain valid after the reader closes, so the
+        # upstream executor can copy the two Engram table pairs asynchronously.
+        torch.testing.assert_close(owned_engram, torch.arange(64, dtype=torch.uint8))
+        bounded = ExpertCheckpoint(root)
+        read_expert = bounded._read_expert
+        started = []
+        lookahead_ready = Event()
+
+        def record_read(prefix):
+            started.append(prefix)
+            values = read_expert(prefix)
+            if len(started) == 2:
+                lookahead_ready.set()
+            return values
+
+        with patch.object(bounded, "_read_expert", side_effect=record_read):
+            source = iter(bounded)
+            next(source)
+            assert lookahead_ready.wait(5), "next expert was not prefetched"
+            assert len(started) == 2, "reader ran beyond its two-expert input bound"
+            source.close()
+            assert not any(t.name.startswith("dsv41-input") for t in threads()), "reader did not join on close"
+
+        failed = ExpertCheckpoint(root)
+        read_expert = failed._read_expert
+
+        def fail_second(prefix):
+            if prefix.endswith(".1"):
+                raise OSError("checkpoint read failed")
+            return read_expert(prefix)
+
+        with patch.object(failed, "_read_expert", side_effect=fail_second):
+            source = iter(failed)
+            for _ in range(6):
+                next(source)
+            try:
+                next(source)
+            except OSError as error:
+                assert str(error) == "checkpoint read failed"
+            else:
+                raise AssertionError("prefetch error was swallowed")
+            assert not any(t.name.startswith("dsv41-input") for t in threads()), "reader did not join on error"
+        dispatch = SimpleNamespace(hidden_states=x, topk_output=SimpleNamespace(topk_ids=ids, topk_weights=routing))
+        result = method.apply(layer, dispatch).hidden_states.float()
+        compare(result, reference(x.float(), ids, routing, weights), "indexed streaming CPU_TP=4")
+        print(f"PASS indexed streaming: packed={method.handle.packed_bytes()} bytes, <=2 expert inputs, zero raw parameters, close/error joined")
 
 
 def load_weights(method, layer, weights):
@@ -85,6 +186,27 @@ def actual_layer(library, weights, x, ids, routing):
             torch.npu.synchronize()
             compare(output.cpu(), reference(x.float(), ids, nw.cpu(), weights), "upstream FusedMoE NPU graph")
             compare(second_output.cpu(), reference(x.float(), ids, nw.cpu(), weights), "second layer NPU graph")
+        method = layer.quant_method
+        captured = len(method.contexts)
+        queued = []
+        with torch.npu.stream(stream):
+            for rows in (33, 1, 257, 6, 19, 5, 17):
+                host_x = torch.randn(rows, 64).bfloat16()
+                host_ids = torch.randint(0, 3, (rows, 3), dtype=torch.int32)
+                host_routes = torch.rand(rows, 3)
+                routes = SimpleNamespace(topk_ids=host_ids.npu(), topk_weights=host_routes.npu())
+                ticket = method.start(host_x.npu(), routes)
+                result = method.finish(ticket)
+                queued.append((result, reference(host_x.float(), host_ids, host_routes, weights)))
+                assert len(method.contexts) == captured, "eager shapes polluted the pinned Graph cache"
+                assert len(method.eager_contexts) <= 2, "pinned inputs accumulated across row counts"
+        stream.synchronize()
+        for result, expected in queued:
+            compare(result.cpu(), expected, "bounded eager context, callback-safe retirement")
+        graph.replay()
+        torch.npu.synchronize()
+        compare(output.cpu(), reference(x.float(), ids, nw.cpu(), weights), "Graph survived eager context replacement")
+        print("PASS bridge: variable eager row counts bounded, callback events drained, captured Graph replay preserved", flush=True)
     print("PASS upstream FusedMoE constructor/CLI/dispatch/combine, CPU TP=1/2/4/8, single-NPU eager + Graph")
 
 
@@ -99,6 +221,7 @@ def main():
     x = torch.randn(17, 64, generator=rng).bfloat16()
     ids = torch.randint(0, 3, (17, 3), dtype=torch.int32, generator=rng)
     routing = torch.rand(17, 3, generator=rng)
+    indexed_stream(weights, x, ids, routing)
     for cpu_tp in (1, 2, 4, 8):
         method = MXFP4OffloadMethod(cpu_tp_size=cpu_tp)
         layer = torch.nn.Module()

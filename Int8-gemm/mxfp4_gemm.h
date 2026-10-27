@@ -1,6 +1,15 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <new>
+#include <cstdlib>
+#include <limits>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 // Standalone CPU GEMM. No dependency on Torch, NPU or the MoE scheduler.
@@ -10,16 +19,56 @@ namespace mxfp4 {
 constexpr int group_size = 32;
 constexpr int panel_columns = 8;
 
+namespace detail {
+// Weight repacking overwrites every element, including padded rows. Skipping
+// scalar value-initialization lets the owning NUMA workers first-touch pages
+// while packing, instead of having one launcher zero all output buffers first.
+// This allocator is deliberately restricted to the two packed weight vectors;
+// activation vectors retain ordinary zero-initializing std::allocator behavior.
+template<class T>
+struct PackedWeightAllocator : std::allocator<T> {
+    static_assert(std::is_trivial<T>::value, "packed weight storage must be trivial");
+    template<class U> struct rebind { using other = PackedWeightAllocator<U>; };
+    PackedWeightAllocator() noexcept = default;
+    template<class U> PackedWeightAllocator(const PackedWeightAllocator<U>&) noexcept {}
+    T* allocate(std::size_t count) {
+        if (count == 0) return nullptr;
+        const auto page = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+        if (count > (std::numeric_limits<std::size_t>::max() - page + 1) / sizeof(T))
+            throw std::bad_alloc();
+        const auto bytes = (count * sizeof(T) + page - 1) / page * page;
+        void* buffer = nullptr;
+        if (::posix_memalign(&buffer, page, bytes) != 0) throw std::bad_alloc();
+        // Streaming input frees small buffers between experts. malloc can
+        // recycle their already-faulted pages into an output on another NUMA
+        // node. A page-exclusive allocation lets us discard that residency
+        // without touching allocator metadata or a neighbouring live vector.
+        // Repack workers then perform the actual first writes on their node.
+        if (::madvise(buffer, bytes, MADV_DONTNEED) != 0) {
+            ::free(buffer);
+            throw std::bad_alloc();
+        }
+        return static_cast<T*>(buffer);
+    }
+    void deallocate(T* buffer, std::size_t) noexcept { ::free(buffer); }
+    template<class U> void construct(U* p) { ::new (static_cast<void*>(p)) U; }
+    template<class U, class... Args> void construct(U* p, Args&&... args) {
+        ::new (static_cast<void*>(p)) U(std::forward<Args>(args)...);
+    }
+};
+template<class T> using PackedWeightVector = std::vector<T, PackedWeightAllocator<T>>;
+}  // namespace detail
+
 struct PackedWeights {
     int n = 0, k = 0;
     bool biased_dot_safe = true;
     // [ceil(N/8), K/32, 4 K8 steps, 8 columns, 4 bytes].
     // Byte j packs codes k=j (low nibble) and k=j+4 (high nibble).
-    std::vector<uint8_t> values;
+    detail::PackedWeightVector<uint8_t> values;
     // [ceil(N/8), K/32, 8]. Exact BF16 representation of 2^(E8M0-128),
     // absorbing the doubled E2M1 lookup table's factor of 1/2 at pack time.
     // This converts scales only; weights remain four bits per element.
-    std::vector<uint16_t> scales;
+    detail::PackedWeightVector<uint16_t> scales;
 };
 
 struct PackedActivations {
@@ -40,6 +89,17 @@ PackedWeights pack_weights(int n, int k, const uint8_t* values,
                            const uint8_t* e8m0_scales);
 PackedWeights pack_weights_strided(int n, int k, const uint8_t* values,
                                    const uint8_t* scales, int value_stride, int scale_stride);
+
+// Split allocation from packing so callers can reuse their NUMA worker pool.
+// Allocation leaves both weight buffers uninitialized. Every panel must be
+// packed before publication/compute; pack_weight_panels overwrites its full range.
+// Disjoint [panel_begin,panel_end) ranges may be packed concurrently into out.
+// Each call returns its local scale-safety flag; the caller combines the flags
+// after joining workers and sets out.biased_dot_safe. No INT8 weight storage.
+PackedWeights allocate_packed_weights(int n, int k);
+bool pack_weight_panels(PackedWeights& out, const uint8_t* values,
+                        const uint8_t* scales, int value_stride, int scale_stride,
+                        size_t panel_begin, size_t panel_end);
 
 // Finite FP32 activations, lda >= K, no batch size limit. Zero blocks use scale 0.
 PackedActivations quantize_activations(int m, int k, const float* a, int lda);

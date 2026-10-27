@@ -152,3 +152,35 @@ def mhc_post(
                 N.add(total, work, out=total)
                 N.cast(total, out=packed)
                 N.copy(packed, Out[row, destination, start : start + 512])
+
+
+@N.prim_func(disjoint_external=True)
+def mhc_collapse(
+    Residual: N.Tensor((M, 4, 5120), N.f32),
+    PreviousPre: N.Tensor((M, 4), N.f32),
+    Out: N.Tensor((M, 5120), N.bf16, access="write", write_disjoint=True),
+    M: N.i64,
+    GROUPS: N.constexpr = 40,
+):
+    """SGLang's final head boundary, before the separate model RMSNorm.
+
+    The upstream caller explicitly converts the flattened BF16 stream state
+    to FP32.  Consume that representation directly and round only the collapsed
+    rows; this keeps the head separate without copying the whole model loop.
+    """
+    with N.Kernel(GROUPS, kind="vector") as group:
+        streams = N.alloc_ub((4, 5120), N.f32)
+        total = N.alloc_ub((5120,), N.f32)
+        work = N.alloc_ub((5120,), N.f32)
+        rounded = N.alloc_ub((5120,), N.bf16)
+        for task in N.serial(N.ceildiv(N.max(0, M - group), GROUPS)):
+            row = group + task * GROUPS
+            N.copy(Residual[row, :, :], streams)
+            first = N.load_scalar(PreviousPre[row, 0:1])
+            N.mul(streams[0, :], first, out=total)
+            for stream in N.serial(1, 4):
+                factor = N.load_scalar(PreviousPre[row, stream : stream + 1])
+                N.mul(streams[stream, :], factor, out=work)
+                N.add(total, work, out=total)
+            N.cast(total, out=rounded)
+            N.copy(rounded, Out[row, :])

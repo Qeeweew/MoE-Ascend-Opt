@@ -12,7 +12,7 @@ import torch
 import torch_npu  # noqa: F401
 
 from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.native import NativeOperator, load_library, overlaps
+from deepseek_v4_1_kernels.runtime.native import NativeOperator, load_library, overlaps, record_inputs
 
 
 class TailMetadata(NamedTuple):
@@ -63,9 +63,7 @@ class CED(NativeOperator):
 
     def _queue(self, fn, args):
         stream = torch.npu.current_stream(self.device)
-        self._last = tuple(x for x in args if isinstance(x, torch.Tensor))
-        for x in self._last:
-            x.record_stream(stream)
+        record_inputs(self, args, stream)
         with torch.npu.device(self.device):
             fn(
                 int(stream.npu_stream),

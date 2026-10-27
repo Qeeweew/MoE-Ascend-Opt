@@ -158,11 +158,15 @@ def _library(path):
 @cache
 def _lookup_tables(device):
     # CPU FP8 decoding is only used to build the tiny 256-entry LUT at startup.
-    fp8 = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
-    scale = torch.tensor([2.0 ** (i - 127) for i in range(255)] + [float("nan")])
+    # Model construction runs under a default NPU device context. These tiny
+    # lookup tables are decoded on CPU because 910B has no native FP8 cast.
+    fp8 = torch.arange(256, dtype=torch.uint8, device="cpu").view(torch.float8_e4m3fn).float()
+    scale = torch.tensor(
+        [2.0 ** (i - 127) for i in range(255)] + [float("nan")], device="cpu"
+    )
     with torch.npu.device(device):
         lut = torch.cat([fp8, scale]).to(f"npu:{device}")
-        groups = (torch.arange(256, dtype=torch.int32) // 32 * 4).to(f"npu:{device}")
+        groups = (torch.arange(256, dtype=torch.int32, device="cpu") // 32 * 4).to(f"npu:{device}")
         # Startup only; permits later use on arbitrary caller streams.
         torch.npu.synchronize()
     return lut, groups

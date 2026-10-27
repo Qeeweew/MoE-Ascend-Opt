@@ -7,6 +7,10 @@ compiler="${CXX:-g++}"
 flags=(-O3 -g -Wall -Wextra -std=c++17 -march=armv8.2-a+dotprod -I "$src_dir")
 "$compiler" "${flags[@]}" "$src_dir/mxfp4_gemm.cpp" "$src_dir/test/test_mxfp4_gemm.cpp" -o "$build_dir/test_mxfp4_gemm"
 "$build_dir/test_mxfp4_gemm"
+"$compiler" "${flags[@]}" -pthread "$src_dir/mxfp4_gemm.cpp" "$src_dir/mxfp4_moe.cpp" \
+    "$src_dir/test/test_mxfp4_repack.cpp" -lnuma -o "$build_dir/test_mxfp4_repack"
+NANOVLLM_TP_THREADS_PER_NODE="${NANOVLLM_TP_THREADS_PER_NODE:-2}" \
+    "$build_dir/test_mxfp4_repack"
 "$compiler" "${flags[@]}" "$src_dir/mxfp4_gemm.cpp" "$src_dir/test/benchmark_mxfp4_gemm.cpp" -o "$build_dir/benchmark_mxfp4_gemm"
 if [[ "${1:-}" == "--benchmark" ]]; then
     "$build_dir/benchmark_mxfp4_gemm" "${2:-0}"

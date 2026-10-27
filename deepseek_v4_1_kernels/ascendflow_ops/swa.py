@@ -63,24 +63,24 @@ def window_finish(products, sums, destination, buffers, sid, REFINE):
 def swa_mla(
     q: N.Tensor((T, H, D), N.bf16),
     kv: N.Tensor((BLOCKS, 128, 1, D), N.bf16),
-    block_table: N.Tensor((B, MAX_SEQ // 128), N.i32),
+    block_table: N.Tensor((B, TABLE_PAGES), N.i32),
     cu_seqlens_q: N.Tensor((B + 1,), N.i32),
     seqused_kv: N.Tensor((B,), N.i32),
     window_lengths: N.Tensor((T, 1), N.i32),
     sinks: N.Tensor((H,), N.f32),
     attention_out: N.Tensor((T, H, D), N.bf16, access="write", write_disjoint=True),
+    BLOCKS: N.i64,
+    TABLE_PAGES: N.i64,
     B: N.constexpr = 1,
     T: N.constexpr = 6,
     H: N.constexpr = 64,
     D: N.constexpr = 512,
-    MAX_SEQ: N.constexpr = 4096,
-    BLOCKS: N.constexpr = 32,
     GROUPS: N.constexpr = 20,
     SCALE: N.constexpr = 0.04419417382415922,
 ):
     with N.Kernel(N.min(GROUPS, T * (H // 64)), kind="mixed") as group:
         assert B > 0 and T > 0 and H % 64 == 0, "nonempty full-head TND tiles"
-        assert D % 256 == 0 and MAX_SEQ % 128 == 0 and SCALE > 0.0, "window geometry"
+        assert D % 256 == 0 and SCALE > 0.0, "window geometry"
         WORKERS = N.min(GROUPS, T * (H // 64))
         Score = N.alloc_workspace((WORKERS, 2, 64, 128), N.f32, name="Score")
         P = N.alloc_workspace((WORKERS, 2, 64, 128), N.bf16, name="P")
@@ -133,7 +133,7 @@ def swa_mla(
                 )
                 N.copy(q[token, head : head + 64, :], q1)
                 qk_tiles(cache, (batch, right, visible), scores.at(task), l1, l0,
-                         S=128, PAGE=128, D=D, C=128, MAX_SEQ=MAX_SEQ,
+                         S=128, PAGE=128, D=D, C=128, TABLE_PAGES=TABLE_PAGES,
                          KEEP=1, CACHE_Q=True, WINDOW_RING=False, WINDOW_ROWS=visible)
             with N.Vector() as sid, N.Stage(1, name="softmax"):
                 batch, count, offset, right, visible = query_metadata(
@@ -145,7 +145,7 @@ def swa_mla(
             with N.Cube(), N.Stage(1, name="pv"):
                 pv_tile(cache, (0, 0, 0), probabilities.at(task), products.at(task),
                         l1, p1, l0, S=128, PAGE=128, D=D, C=128,
-                        MAX_SEQ=MAX_SEQ, KEEP=1)
+                        TABLE_PAGES=TABLE_PAGES, KEEP=1)
             with N.Vector() as sid, N.Stage(2, name="finish"):
                 # The refine handle is unused in the causal specialization.
                 window_finish(products.at(task), final_l.at(task),

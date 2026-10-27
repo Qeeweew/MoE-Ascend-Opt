@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import gc
+import weakref
 from pathlib import Path
 
 import torch
@@ -32,6 +34,7 @@ def numeric(op):
                     weights_out=wg,
                 )
                 compare(ids, w, reference(x, bias))
+                assert not op._last, "eager router retained logits"
                 assert bool((is_[m * k :].cpu() == -1234).all())
                 assert bool((ws[m * k :].cpu() == -1234).all())
                 cases += 1
@@ -88,11 +91,62 @@ def graph(op, e):
         x.copy_(torch.randn(m, e))
         bias.copy_(torch.randn(e) * 0.1)
         live.fill_(valid)
+        temporary = torch.randn(257, e, device="npu")
+        borrowed = weakref.ref(temporary)
+        op(temporary)
+        del temporary
+        gc.collect()
+        assert borrowed() is None, "router held an eager activation after return"
         torch.npu.synchronize()
         g.replay()
         torch.npu.synchronize()
         compare(ids, w, reference(x.cpu(), bias.cpu(), live=valid))
     print(json.dumps({"graph_experts": e, "status": "pass"}), flush=True)
+
+
+def vision(op, e):
+    """Mixed text/image correction affects selection, never output weights."""
+    m, k = 6, 6 if e == 384 else 3
+    x = torch.randn(m, e, device="npu") * .1
+    bias = torch.zeros(e, device="npu")
+    alt = torch.zeros_like(bias)
+    bias[:k] = 10.
+    alt[-k:] = 10.
+    mask = torch.tensor([0, 1, 1, 0, 0, 1], dtype=torch.int32, device="npu")
+    live = torch.tensor([m], dtype=torch.int32, device="npu")
+    ids = torch.empty(m, k, dtype=torch.int32, device="npu")
+    w = torch.empty(m, k, device="npu")
+    def run():
+        return op(x, bias, alternate_bias=alt, image_mask=mask,
+                  valid_rows=live, ids_out=ids, weights_out=w)
+    def check():
+        expected = [reference(x[row:row + 1].cpu(), alt.cpu() if flag else bias.cpu())
+                    for row, flag in enumerate(mask.cpu().tolist())]
+        ei = torch.cat([v[0] for v in expected])
+        ew = torch.cat([v[1] for v in expected])
+        count = int(live.cpu()[0])
+        ei[count:] = -1
+        ew[count:] = 0
+        compare(ids, w, (ei, ew))
+    run()
+    check()
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        run()
+    stream.synchronize()
+    g = torch.npu.NPUGraph()
+    with torch.npu.graph(g, stream=stream):
+        run()
+    for count in (6, 5, 1, 0):
+        mask.copy_(1 - mask)
+        x.normal_(0, .1)
+        live.fill_(count)
+        torch.npu.synchronize()
+        g.replay()
+        torch.npu.synchronize()
+        check()
+    print(json.dumps({"vision_experts": e, "status": "pass"}), flush=True)
 
 
 def main():
@@ -107,6 +161,7 @@ def main():
     count = numeric(op)
     for e in (384, 128):
         graph(op, e)
+        vision(op, e)
     print(json.dumps({"cases": count, "status": "pass"}), flush=True)
 
 

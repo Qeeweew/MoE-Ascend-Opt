@@ -15,7 +15,7 @@ import torch
 import torch_npu  # noqa: F401
 
 from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.native import load_library
+from deepseek_v4_1_kernels.runtime.native import load_library, record_inputs
 
 
 class _Tiling(C.Structure):
@@ -397,12 +397,9 @@ class QLIPlan:
             candidate_output,
             self.workspace,
         )
-        self._last_inputs = args
         # Raw C launches bypass dispatcher recording. Protect eager allocator
         # reuse; captured tensors additionally must live as long as the Graph.
-        for tensor in args:
-            if tensor is not None:
-                tensor.record_stream(stream)
+        record_inputs(self, args, stream, attribute="_last_inputs")
         if self.rows:
             self._launch(
                 stream_id,

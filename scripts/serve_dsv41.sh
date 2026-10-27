@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Explicit single-card V4.1 startup. All arguments after this script override
+# scalar defaults; supply --cuda-graph-bs-decode to replace the graph buckets.
+set -e
+
+DSV41_REPO_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd "${DSV41_REPO_ROOT}"
+source "${DSV41_CANN_ENV:-/usr/local/Ascend/cann-9.1.0/set_env.sh}"
+
+export MOE_DSV41_910B=1
+export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0}"
+export ASCEND_DEVICE_ID=0
+export DSV41_ATTENTION_DIR="${DSV41_ATTENTION_DIR:-${DSV41_REPO_ROOT}/deepseek_v4_1_kernels/build/sglang_dynamic_attention}"
+export DSV41_DRAFT_DIR="${DSV41_DRAFT_DIR:-${DSV41_REPO_ROOT}/deepseek_v4_1_kernels/build/sglang_draft}"
+export DSV41_DRAFT_BATCH_CAPACITY="${DSV41_DRAFT_BATCH_CAPACITY:-8}"
+export DSV41_DRAFT_WINDOW_CAPACITY="${DSV41_DRAFT_WINDOW_CAPACITY:-256}"
+DSV41_PREFILL_CHUNK_SIZE="${DSV41_PREFILL_CHUNK_SIZE:-8192}"
+# Check the effective scalar override before loading hundreds of GiB of weights.
+DSV41_EXTRA_ARGS=("$@")
+for ((DSV41_ARG_INDEX=0; DSV41_ARG_INDEX<${#DSV41_EXTRA_ARGS[@]}; DSV41_ARG_INDEX++)); do
+    case "${DSV41_EXTRA_ARGS[DSV41_ARG_INDEX]}" in
+        --chunked-prefill-size)
+            DSV41_PREFILL_CHUNK_SIZE="${DSV41_EXTRA_ARGS[DSV41_ARG_INDEX+1]:-}"
+            ;;
+        --chunked-prefill-size=*)
+            DSV41_PREFILL_CHUNK_SIZE="${DSV41_EXTRA_ARGS[DSV41_ARG_INDEX]#*=}"
+            ;;
+    esac
+done
+export DSV41_COMPRESSOR_PROJECTION_DIR="${DSV41_COMPRESSOR_PROJECTION_DIR:-${DSV41_REPO_ROOT}/deepseek_v4_1_kernels/build/af/compressor_projection}"
+export NANOVLLM_TP_SIZE="${NANOVLLM_TP_SIZE:-4}"
+export NANOVLLM_TP_THREADS_PER_NODE="${NANOVLLM_TP_THREADS_PER_NODE:-20}"
+export MOE_DSV41_STREAM_EXPERTS="${MOE_DSV41_STREAM_EXPERTS:-1}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
+export SGLANG_RAGGED_VERIFY_MODE="${SGLANG_RAGGED_VERIFY_MODE:-static}"
+export SGLANG_DSPARK_USE_GREEDY_DRAFT="${SGLANG_DSPARK_USE_GREEDY_DRAFT:-1}"
+export NANOVLLM_LIBRARY_DIR="${NANOVLLM_LIBRARY_DIR:-${DSV41_REPO_ROOT}/Int8-gemm/build/stream_first_touch/lib}"
+export PYTHONPATH="${NANOVLLM_LIBRARY_DIR}:${DSV41_REPO_ROOT}:${DSV41_REPO_ROOT}/moe_ascend_npu:${PYTHONPATH:-}"
+DSV41_PYTHON="${DSV41_PYTHON:-${DSV41_REPO_ROOT}/deepseek_v4_1_kernels/.venv/bin/python}"
+
+if [[ ! -x "${DSV41_PYTHON}" ]]; then
+    echo "Missing Python environment: ${DSV41_PYTHON}" >&2
+    exit 1
+fi
+if [[ ! -d "${DSV41_ATTENTION_DIR}" ]]; then
+    echo "Missing prebuilt attention buckets: ${DSV41_ATTENTION_DIR}" >&2
+    echo "See moe_ascend_npu/docs/deepseek_v41_integration.md for offline build commands." >&2
+    exit 1
+fi
+"${DSV41_PYTHON}" - <<'PY'
+import importlib.util
+import os
+from pathlib import Path
+
+spec = importlib.util.find_spec("nanovllm_ext")
+expected = Path(os.environ["NANOVLLM_LIBRARY_DIR"]).resolve()
+if spec is None or Path(spec.origin).absolute().parent.resolve() != expected:
+    raise SystemExit(f"Build the CPU extension in {expected}; refusing a fallback nanovllm_ext")
+print(f"CPU extension: {Path(spec.origin).resolve()}", flush=True)
+PY
+"${DSV41_PYTHON}" scripts/prepare_dsv41.py --check-only \
+    --output "${DSV41_ATTENTION_DIR}" --draft-output "${DSV41_DRAFT_DIR}" \
+    --projection-output "${DSV41_COMPRESSOR_PROJECTION_DIR}" \
+    --batch "${DSV41_DRAFT_BATCH_CAPACITY}" \
+    --chunked-prefill-size "${DSV41_PREFILL_CHUNK_SIZE}"
+DSV41_LAUNCH_ARGS=( \
+    --model-path "${DSV41_MODEL_PATH:-/mnt/models/DeepSeek-V4.1-Flash-1017}" \
+    --tp-size 1 --device npu --dtype bfloat16 --kv-cache-dtype bfloat16 \
+    --enable-moe-offload --moe-offload-quant-type mxfp4 \
+    --disable-shared-experts-fusion \
+    --mm-attention-backend ascend_attn --image-processor-backend pil \
+    --tool-call-parser deepseekv41 --reasoning-parser deepseek-v41 \
+    --attention-backend dsv4 --cuda-graph-bs-decode 1 2 3 4 5 6 7 8 \
+    --speculative-algorithm DSPARK --speculative-dspark-block-size 5 \
+    --max-running-requests 8 \
+    --chunked-prefill-size "${DSV41_PREFILL_CHUNK_SIZE}" --mem-fraction-static 0.8 \
+    --host 127.0.0.1 --port 31086 "$@" )
+
+exec "${DSV41_PYTHON}" -m sglang.launch_server "${DSV41_LAUNCH_ARGS[@]}"

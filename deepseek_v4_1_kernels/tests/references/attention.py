@@ -5,15 +5,22 @@ from __future__ import annotations
 import torch
 
 
-def attention_data(mode, batch, total, max_seq, case, qlens):
+def attention_data(mode, batch, total, max_seq, case, qlens, *, physical_blocks=None):
     ratio = 1 if mode == "c1" else 2
     per_batch = max_seq // 128
     blocks = batch * per_batch
+    ori_blocks, cmp_blocks = physical_blocks or (blocks, blocks)
     q = torch.randn(total, 64, 512).bfloat16()
-    kv = (torch.randn(blocks, 128, 1, 512) * 0.3).bfloat16()
-    cmp = (torch.randn(blocks, 128 // ratio, 1, 512) * 0.3).bfloat16()
-    tables = torch.randperm(blocks).int().reshape(batch, per_batch)
-    cmp_tables = torch.randperm(blocks).int().reshape(batch, per_batch)
+    kv = (torch.randn(ori_blocks, 128, 1, 512) * 0.3).bfloat16()
+    cmp = (torch.randn(cmp_blocks, 128 // ratio, 1, 512) * 0.3).bfloat16()
+    if physical_blocks is None:
+        tables = torch.randperm(blocks).int().reshape(batch, per_batch)
+        cmp_tables = torch.randperm(blocks).int().reshape(batch, per_batch)
+    else:
+        # Small physical pools deliberately alias logical pages. The oracle
+        # reads only selected rows, so high absolute positions need no 1M KV.
+        tables = torch.randint(ori_blocks, (batch, per_batch), dtype=torch.int32)
+        cmp_tables = torch.randint(cmp_blocks, (batch, per_batch), dtype=torch.int32)
     cu = torch.tensor(
         [0] + list(torch.tensor(qlens).cumsum(0).tolist()), dtype=torch.int32
     )
@@ -65,7 +72,7 @@ def attention_data(mode, batch, total, max_seq, case, qlens):
     return args
 
 
-def attention_oracle(mode, args):
+def attention_oracle(mode, args, *, token_indices=None):
     if mode == "swa":
         q, kv, table, cu, lengths, sinks, window = args
     else:
@@ -83,12 +90,16 @@ def attention_oracle(mode, args):
             window,
             sinks,
         ) = args
-    result = torch.empty_like(q)
+    selected = None if token_indices is None else {int(t): i for i, t in enumerate(token_indices)}
+    result = torch.empty_like(q) if selected is None else q.new_empty((len(selected), *q.shape[1:]))
     ratio = 1 if mode == "c1" else 2
     for b in range(len(lengths)):
         n = int(cu[b + 1] - cu[b])
         for j in range(n):
             t = int(cu[b]) + j
+            if selected is not None and t not in selected:
+                continue
+            output_row = t if selected is None else selected[t]
             right = max(0, int(lengths[b]) - n + j + 1)
             visible = min(128, right)
             if int(window[t, 0]) > 0:
@@ -113,10 +124,10 @@ def attention_oracle(mode, args):
                             ]
                         )
             if not rows:
-                result[t].zero_()
+                result[output_row].zero_()
                 continue
             values = torch.stack(rows).float()
             scores = q[t].float() @ values.T * (512**-0.5)
             p = torch.cat([scores, sinks[:, None]], 1).softmax(-1)[:, :-1]
-            result[t] = (p @ values).bfloat16()
+            result[output_row] = (p @ values).bfloat16()
     return result

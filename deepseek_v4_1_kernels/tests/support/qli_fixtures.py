@@ -20,6 +20,7 @@ def make_case(
     padded=False,
     page_size=128,
     signed=False,
+    reference_rows=None,
 ):
     torch.manual_seed(seed)
     batch, total = len(row_counts), sum(row_counts)
@@ -66,7 +67,8 @@ def make_case(
     else:
         candidate_device = None
     score, valid, candidate_expected = oracle(
-        q, k, w, qs, ks, pages, cu, lengths, residual, ratio, mode, candidate_input
+        q, k, w, qs, ks, pages, cu, lengths, residual, ratio, mode, candidate_input,
+        row_indices=reference_rows,
     )
     output_storage = torch.full(
         (total * 512 + 128,), -1234567, dtype=torch.int32, device="npu"
@@ -80,7 +82,7 @@ def make_case(
         *device_inputs, candidates=candidate_device, out=output
     )
     torch.npu.synchronize()
-    compare(result, score, valid)
+    compare(result if reference_rows is None else result[reference_rows], score, valid)
     assert bool((output_storage[total * 512 :].cpu() == -1234567).all()), (
         "output canary"
     )
@@ -89,14 +91,15 @@ def make_case(
     )
     if mode == "source":
         actual = candidate_result.cpu()
-        for row, valid_n in enumerate(valid):
+        for expected_row, valid_n in enumerate(valid):
+            row = expected_row if reference_rows is None else reference_rows[expected_row]
             n = min(2048, (valid_n + 7) // 8)
             assert actual[row, :n].unique().numel() == n
             assert bool((actual[row, n:] == -1).all())
             # All blocks for short contexts; for long contexts compare selected
             # candidate-score boundary independently below via expected set.
             assert set(actual[row, :n].tolist()) == set(
-                candidate_expected[row, :n].tolist()
+                candidate_expected[expected_row, :n].tolist()
             ), ("candidate set", row)
             if n:
                 assert int(actual[row, 0]) == (valid_n - 1) // 8, "latest block pin"

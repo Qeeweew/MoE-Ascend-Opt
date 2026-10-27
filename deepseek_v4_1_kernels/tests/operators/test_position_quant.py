@@ -397,6 +397,18 @@ def main():
     graph_stream(op)
     cache_gather_cases(op)
     cache_gather_graph(op)
+    import gc
+    import weakref
+    temporary = torch.randn(33, 64, 512, dtype=torch.bfloat16, device="npu")
+    borrowed = weakref.ref(temporary)
+    cos = torch.ones(33, 32, device="npu")
+    sin = torch.zeros_like(cos)
+    result = op.rope(temporary, cos, sin)
+    del temporary
+    gc.collect()
+    assert borrowed() is None, "position operator retained an eager activation"
+    torch.npu.synchronize()
+    assert bool(torch.isfinite(result).all().cpu())
     print(json.dumps({"numeric_cases": count, "status": "pass"}), flush=True)
 
 

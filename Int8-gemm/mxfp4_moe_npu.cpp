@@ -6,6 +6,11 @@
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <arm_neon.h>
 #include <cstdio>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 
 namespace {
 struct Pinned {
@@ -24,6 +29,16 @@ struct MXFP4MoEContext : torch::CustomClassHolder {
     std::vector<float> input_float;
     int m, h, topk;
     at::ScalarType dtype;
+    std::mutex mutex;
+    std::condition_variable ready;
+    bool in_flight = false, done = false;
+    // Monotonic host timestamps, for checking overlap without device/host
+    // clock calibration. Read only after synchronizing the owning stream.
+    int64_t submit_ns = 0, compute_start_ns = 0, compute_end_ns = 0, join_ns = 0;
+    std::vector<int64_t> timing() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return {submit_ns, compute_start_ns, compute_end_ns, join_ns};
+    }
     MXFP4MoEContext(c10::intrusive_ptr<MXFP4MoEHandle> engine, int64_t rows, int64_t k, int64_t dtype_code)
         : handle(std::move(engine)) {
         TORCH_CHECK(rows >= 0 && rows <= std::numeric_limits<int>::max() && k > 0 && k <= std::numeric_limits<int>::max(), "invalid MXFP4 context shape");
@@ -36,6 +51,11 @@ struct MXFP4MoEContext : torch::CustomClassHolder {
         input_float.resize(size_t(m) * h);
     }
 };
+
+int64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 void compute_callback(void* pointer) noexcept {
     auto& ctx = *static_cast<MXFP4MoEContext*>(pointer);
@@ -60,8 +80,74 @@ void compute_callback(void* pointer) noexcept {
     }
 }
 
-void forward_out(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& weights,
-                 const c10::intrusive_ptr<MXFP4MoEContext>& ctx, at::Tensor& out) {
+// A coordinator must not occupy a NUMA compute worker: engine->forward waits
+// for those workers. One process-wide coordinator also preserves ordering
+// between layers sharing the CPU pools and avoids one thread per Graph shape.
+class Executor {
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::deque<MXFP4MoEContext*> jobs;
+    bool stop = false;
+    std::thread worker;
+    void run() {
+        for (;;) {
+            MXFP4MoEContext* ctx;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                ready.wait(lock, [&] { return stop || !jobs.empty(); });
+                if (stop && jobs.empty()) return;
+                ctx = jobs.front(); jobs.pop_front();
+            }
+            {
+                std::lock_guard<std::mutex> lock(ctx->mutex);
+                ctx->compute_start_ns = now_ns();
+            }
+            compute_callback(ctx);
+            {
+                std::lock_guard<std::mutex> lock(ctx->mutex);
+                ctx->compute_end_ns = now_ns();
+                ctx->done = true;
+            }
+            ctx->ready.notify_one();
+        }
+    }
+    Executor() : worker(&Executor::run, this) {}
+public:
+    static Executor& instance() { static Executor value; return value; }
+    ~Executor() {
+        { std::lock_guard<std::mutex> lock(mutex); stop = true; }
+        ready.notify_one();
+        worker.join();
+    }
+    void submit(MXFP4MoEContext* ctx) {
+        { std::lock_guard<std::mutex> lock(mutex); jobs.push_back(ctx); }
+        ready.notify_one();
+    }
+};
+
+void start_callback(void* pointer) noexcept {
+    auto* ctx = static_cast<MXFP4MoEContext*>(pointer);
+    {
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        if (ctx->in_flight) std::terminate();
+        ctx->in_flight = true; ctx->done = false;
+        ctx->submit_ns = now_ns();
+        ctx->compute_start_ns = ctx->compute_end_ns = ctx->join_ns = 0;
+    }
+    Executor::instance().submit(ctx);
+}
+
+void join_callback(void* pointer) noexcept {
+    auto* ctx = static_cast<MXFP4MoEContext*>(pointer);
+    std::unique_lock<std::mutex> lock(ctx->mutex);
+    ctx->join_ns = now_ns();
+    if (!ctx->in_flight) std::terminate();
+    ctx->ready.wait(lock, [&] { return ctx->done; });
+    ctx->in_flight = false;
+}
+
+void check_input(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& weights,
+                 const c10::intrusive_ptr<MXFP4MoEContext>& ctx) {
     TORCH_CHECK(x.device().type() == c10::DeviceType::PrivateUse1 && x.is_contiguous() &&
                 x.dim() == 2 && x.size(0) == ctx->m && x.size(1) == ctx->h && x.scalar_type() == ctx->dtype,
                 "invalid MXFP4 NPU input/context");
@@ -70,24 +156,69 @@ void forward_out(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& w
                 "invalid MXFP4 NPU route ids");
     TORCH_CHECK(weights.device() == x.device() && weights.is_contiguous() && weights.scalar_type() == at::kFloat && weights.sizes() == ids.sizes(),
                 "invalid MXFP4 NPU routing weights");
-    TORCH_CHECK(out.device() == x.device() && out.is_contiguous() && out.scalar_type() == at::kFloat && out.sizes() == x.sizes(),
-                "MXFP4 NPU output must be contiguous FP32 [M,H]");
+}
+
+void copy_input(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& weights,
+                const c10::intrusive_ptr<MXFP4MoEContext>& ctx) {
     if (!ctx->m) return;
     const auto stream = c10_npu::getCurrentNPUStream(x.get_device()).stream();
     for (const auto& pair : {std::make_pair(&ctx->input, &x), std::make_pair(&ctx->ids, &ids), std::make_pair(&ctx->weights, &weights)})
         TORCH_CHECK(aclrtMemcpyAsync(pair.first->data, pair.first->size, pair.second->const_data_ptr(), pair.second->nbytes(),
                                     ACL_MEMCPY_DEVICE_TO_HOST, stream) == ACL_SUCCESS, "MXFP4 D2H copy failed");
-    TORCH_CHECK(aclrtLaunchCallback(compute_callback, ctx.get(), ACL_CALLBACK_BLOCK, stream) == ACL_SUCCESS, "MXFP4 callback launch failed");
+}
+
+void copy_output(at::Tensor& out, const c10::intrusive_ptr<MXFP4MoEContext>& ctx) {
+    TORCH_CHECK(out.device().type() == c10::DeviceType::PrivateUse1 && out.is_contiguous() &&
+                out.scalar_type() == at::kFloat && out.dim() == 2 && out.size(0) == ctx->m && out.size(1) == ctx->h,
+                "MXFP4 NPU output must be contiguous FP32 [M,H]");
+    if (!ctx->m) return;
+    const auto stream = c10_npu::getCurrentNPUStream(out.get_device()).stream();
     TORCH_CHECK(aclrtMemcpyAsync(out.mutable_data_ptr(), out.nbytes(), ctx->output.data, ctx->output.size,
                                 ACL_MEMCPY_HOST_TO_DEVICE, stream) == ACL_SUCCESS, "MXFP4 H2D copy failed");
+}
+
+void forward_out(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& weights,
+                 const c10::intrusive_ptr<MXFP4MoEContext>& ctx, at::Tensor& out) {
+    check_input(x, ids, weights, ctx);
+    copy_input(x, ids, weights, ctx);
+    if (ctx->m) {
+        const auto stream = c10_npu::getCurrentNPUStream(x.get_device()).stream();
+        TORCH_CHECK(aclrtLaunchCallback(compute_callback, ctx.get(), ACL_CALLBACK_BLOCK, stream) == ACL_SUCCESS, "MXFP4 callback launch failed");
+    }
+    copy_output(out, ctx);
+}
+
+void forward_start(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& weights,
+                   const c10::intrusive_ptr<MXFP4MoEContext>& ctx) {
+    check_input(x, ids, weights, ctx);
+    // Initialize the coordinator on the caller thread before capture submits
+    // callbacks; captured nodes only reference stable, caller-owned contexts.
+    (void)Executor::instance();
+    copy_input(x, ids, weights, ctx);
+    if (!ctx->m) return;
+    const auto stream = c10_npu::getCurrentNPUStream(x.get_device()).stream();
+    TORCH_CHECK(aclrtLaunchCallback(start_callback, ctx.get(), ACL_CALLBACK_BLOCK, stream) == ACL_SUCCESS, "MXFP4 async start launch failed");
+}
+
+void forward_wait(at::Tensor& out, const c10::intrusive_ptr<MXFP4MoEContext>& ctx) {
+    if (ctx->m) {
+        const auto stream = c10_npu::getCurrentNPUStream(out.get_device()).stream();
+        TORCH_CHECK(aclrtLaunchCallback(join_callback, ctx.get(), ACL_CALLBACK_BLOCK, stream) == ACL_SUCCESS, "MXFP4 async join launch failed");
+    }
+    copy_output(out, ctx);
 }
 }  // namespace
 
 void register_mxfp4_moe_npu(torch::Library& m) {
     m.class_<MXFP4MoEContext>("MXFP4MoEContext")
-        .def(torch::init<c10::intrusive_ptr<MXFP4MoEHandle>, int64_t, int64_t, int64_t>());
+        .def(torch::init<c10::intrusive_ptr<MXFP4MoEHandle>, int64_t, int64_t, int64_t>())
+        .def("timing", &MXFP4MoEContext::timing);
     m.def("mxfp4_moe_npu_out(Tensor x, Tensor ids, Tensor weights, __torch__.torch.classes.nanovllm.MXFP4MoEContext context, Tensor(a!) out) -> ()");
     static torch::Library device_impl(torch::Library::IMPL, "nanovllm", c10::DispatchKey::PrivateUse1, __FILE__, __LINE__);
     device_impl.impl("mxfp4_moe_npu_out", &forward_out);
+    m.def("mxfp4_moe_npu_start(Tensor x, Tensor ids, Tensor weights, __torch__.torch.classes.nanovllm.MXFP4MoEContext context) -> ()");
+    m.def("mxfp4_moe_npu_wait_out(Tensor(a!) out, __torch__.torch.classes.nanovllm.MXFP4MoEContext context) -> ()");
+    device_impl.impl("mxfp4_moe_npu_start", &forward_start);
+    device_impl.impl("mxfp4_moe_npu_wait_out", &forward_wait);
 }
 #endif

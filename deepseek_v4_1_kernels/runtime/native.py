@@ -53,6 +53,19 @@ def require_disjoint(outputs, inputs=()):
             seen.append(output)
 
 
+def record_inputs(owner, args, stream, *, attribute="_last"):
+    """Protect raw launches without retaining the last eager activation.
+
+    record_stream delays allocator reuse until the consumer stream completes.
+    Graph callers still own their inputs; retain the capture-time references
+    as before, while eager calls release their large temporary tensors.
+    """
+    tensors = tuple(value for value in args if isinstance(value, torch.Tensor))
+    for tensor in tensors:
+        tensor.record_stream(stream)
+    setattr(owner, attribute, tensors if torch.npu.is_current_stream_capturing() else ())
+
+
 @cache
 def load_library(path):
     """Callers resolve version-selecting symlinks before entering this cache."""

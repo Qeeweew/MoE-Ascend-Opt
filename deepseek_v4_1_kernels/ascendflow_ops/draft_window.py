@@ -14,14 +14,14 @@ def draft_window(
     lengths: N.Tensor((B,), N.i32),
     window: N.Tensor((B, S, 512), N.bf16, access="write"),
     visible: N.Tensor((B, 8), N.i32, access="write", write_disjoint=True),
+    PAGES: N.i64,
+    COLUMNS: N.i64,
     B: N.constexpr = 1,
     S: N.constexpr = 256,
-    PAGES: N.constexpr = 8,
-    COLUMNS: N.constexpr = 8,
     GROUPS: N.constexpr = 40,
 ):
     with N.Kernel(N.min(B, GROUPS), kind="vector") as worker:
-        assert B > 0 and PAGES > 0 and COLUMNS > 0, "nonempty paging geometry"
+        assert B > 0, "nonempty request geometry"
         assert S >= 128 and S % 128 == 0, "complete128-row window tiles"
         raw = N.alloc_ub((128, 512), N.bf16)
         count = N.alloc_ub((8,), N.i32)

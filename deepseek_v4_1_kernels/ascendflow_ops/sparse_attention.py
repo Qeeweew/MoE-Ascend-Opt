@@ -19,7 +19,7 @@ NEG_INF = float("-inf")
 
 
 @N.inline
-def load_cache(cache, geometry, destination, first, feature, IS_WINDOW, PAGE, C, MAX_SEQ):
+def load_cache(cache, geometry, destination, first, feature, IS_WINDOW, PAGE, C, TABLE_PAGES):
     ori_kv, ori_block_table, KV = cache
     batch, length, visible = geometry
     if IS_WINDOW:
@@ -33,7 +33,7 @@ def load_cache(cache, geometry, destination, first, feature, IS_WINDOW, PAGE, C,
             feature=feature,
             PAGE=PAGE,
             C=C,
-            MAX_SEQ=MAX_SEQ,
+            TABLE_PAGES=TABLE_PAGES,
         )
     else:
         N.copy(KV[first : first + 128, feature : feature + C], destination)
@@ -50,7 +50,7 @@ def qk_tiles(
     PAGE,
     D,
     C,
-    MAX_SEQ,
+    TABLE_PAGES,
     KEEP,
     CACHE_Q,
     WINDOW_RING,
@@ -84,7 +84,7 @@ def qk_tiles(
                                 feature=d,
                                 PAGE=PAGE,
                                 C=LC,
-                                MAX_SEQ=MAX_SEQ,
+                                TABLE_PAGES=TABLE_PAGES,
                             )
                         else:
                             load_cache(
@@ -96,7 +96,7 @@ def qk_tiles(
                                 IS_WINDOW=plane == 0,
                                 PAGE=PAGE,
                                 C=LC,
-                                MAX_SEQ=MAX_SEQ,
+                                TABLE_PAGES=TABLE_PAGES,
                             )
                     else:
                         load_cache(
@@ -108,7 +108,7 @@ def qk_tiles(
                             IS_WINDOW=plane == 0,
                             PAGE=PAGE,
                             C=LC,
-                            MAX_SEQ=MAX_SEQ,
+                            TABLE_PAGES=TABLE_PAGES,
                         )
                 with N.Stage(1, name="qk_operand"):
                     for part in N.unroll(LC // C):
@@ -145,7 +145,7 @@ def qk_tiles(
 
 
 @N.inline
-def pv_tile(cache, geometry, P, PV, l1, p1, l0, S, PAGE, D, C, MAX_SEQ, KEEP):
+def pv_tile(cache, geometry, P, PV, l1, p1, l0, S, PAGE, D, C, TABLE_PAGES, KEEP):
     _ori_kv, _ori_block_table, KV = cache
     cached_p, v1, resident = l1
     a0, b0, c0 = l0
@@ -178,7 +178,7 @@ def pv_tile(cache, geometry, P, PV, l1, p1, l0, S, PAGE, D, C, MAX_SEQ, KEEP):
                         IS_WINDOW=chunk == 0,
                         PAGE=PAGE,
                         C=NC * C,
-                        MAX_SEQ=MAX_SEQ,
+                        TABLE_PAGES=TABLE_PAGES,
                     )
             with N.Stage(1, name="pv_operand"):
                 if chunk >= PC // 128:
@@ -213,8 +213,8 @@ def sparse_mla(
     ori_kv: N.Tensor((ORI_BLOCKS, PAGE, 1, D), DTYPE),
     cmp_kv: N.Tensor((CMP_BLOCKS, PAGE // RATIO, 1, D), DTYPE),
     cmp_sparse_indices: N.Tensor((T, 1, TOPK), N.i32),
-    ori_block_table: N.Tensor((B, MAX_SEQ // PAGE), N.i32),
-    cmp_block_table: N.Tensor((B, MAX_SEQ // PAGE), N.i32),
+    ori_block_table: N.Tensor((B, ORI_TABLE_PAGES), N.i32),
+    cmp_block_table: N.Tensor((B, CMP_TABLE_PAGES), N.i32),
     cu_seqlens_q: N.Tensor((B + 1,), N.i32),
     seqused_ori_kv: N.Tensor((B,), N.i32),
     seqused_cmp_kv: N.Tensor((B,), N.i32),
@@ -222,15 +222,16 @@ def sparse_mla(
     ori_topk_length: N.Tensor((T, 1), N.i32),
     sinks: N.Tensor((H,), N.f32),
     attention_out: N.Tensor((T, H, D), DTYPE, access="write", write_disjoint=True),
+    ORI_BLOCKS: N.i64,
+    CMP_BLOCKS: N.i64,
+    ORI_TABLE_PAGES: N.i64,
+    CMP_TABLE_PAGES: N.i64,
     B: N.constexpr = 4,
     T: N.constexpr = 16,
     H: N.constexpr = 64,
     D: N.constexpr = 512,
     PAGE: N.constexpr = 128,
     RATIO: N.constexpr = 2,
-    MAX_SEQ: N.constexpr = 4096,
-    ORI_BLOCKS: N.constexpr = 128,
-    CMP_BLOCKS: N.constexpr = 128,
     WINDOW: N.constexpr = 128,
     TOPK: N.constexpr = 512,
     ROWS: N.constexpr = 32,
@@ -256,7 +257,7 @@ def sparse_mla(
         assert D % C == 0 and S == WINDOW + N.ceildiv(TOPK, BK) * BK, "complete selected capacities"
         assert PARTS == 1 and (ROWS == 16 or ROWS == 32) and GROUPS > 0, "sparse query policy"
         assert (VR == 4 or VR == 8 or VR == 16) and (BM // 2) % VR == 0, "softmax row groups"
-        assert (RATIO == 1 or RATIO == 2) and MAX_SEQ % PAGE == 0, "complete C1/C2 pages"
+        assert (RATIO == 1 or RATIO == 2), "complete C1/C2 pages"
         WIDTH = S - WINDOW
         assert N.ceildiv(S, 512) * 512 <= 4096, "resident softmax capacity"
         assert SCALE > 0.0, "positive attention scale"
@@ -282,7 +283,6 @@ def sparse_mla(
         gather_rows = N.alloc_ub((ROWS, D), DTYPE, slots=GATHER_SLOTS)
         gather_masks = N.alloc_ub((ROWS,), N.f32, slots=GATHER_SLOTS)
         indices = N.alloc_ub((TOPK,), N.i32, name="cached_indices")
-        pages = N.alloc_ub((MAX_SEQ // PAGE,), N.i32, name="cached_pages")
         score = N.alloc_ub((VR, WIDTH), N.f32)
         window_score = N.alloc_ub((VR, WINDOW), N.f32)
         bias = N.alloc_ub((WIDTH,), N.f32)
@@ -340,10 +340,11 @@ def sparse_mla(
                 residual = N.load_index(cmp_residual_kv[batch : batch + 1])
                 cutoff = N.max(0, available * RATIO + residual - qlen + offset + 1) // RATIO
                 index_values = N.copy(cmp_sparse_indices[token, 0, :], indices)
-                page_values = N.copy(cmp_block_table[batch, :], pages)
                 gather_compressed(
                     Cmp=cmp_kv,
-                    CmpTable=page_values,
+                    CmpTable=cmp_block_table,
+                    batch=batch,
+                    TABLE_PAGES=CMP_TABLE_PAGES,
                     Indices=index_values,
                     available=available,
                     cutoff=cutoff,
@@ -389,7 +390,7 @@ def sparse_mla(
                     PAGE=PAGE,
                     D=D,
                     C=C,
-                    MAX_SEQ=MAX_SEQ,
+                    TABLE_PAGES=ORI_TABLE_PAGES,
                     KEEP=KEEP,
                     CACHE_Q=CACHE_Q,
                     WINDOW_RING=WINDOW_RING,
@@ -509,7 +510,7 @@ def sparse_mla(
                     PAGE=PAGE,
                     D=D,
                     C=C,
-                    MAX_SEQ=MAX_SEQ,
+                    TABLE_PAGES=ORI_TABLE_PAGES,
                     KEEP=KEEP,
                 )
             with N.Vector() as sid, N.Stage(2, name="finish"):

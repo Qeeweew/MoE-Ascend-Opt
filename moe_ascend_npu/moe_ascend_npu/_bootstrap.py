@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import builtins
 import logging
+import os
 import sys
 import warnings
 
@@ -51,6 +52,8 @@ def _install_hook() -> None:
 
                 apply_patches()
             except Exception as exc:  # pragma: no cover - never break startup
+                if os.environ.get("MOE_DSV41_910B") == "1":
+                    raise RuntimeError("V4.1 / 910B patch installation failed") from exc
                 warnings.warn(
                     f"moe_ascend_npu: failed to apply SGLang patches: {exc!r}",
                     RuntimeWarning,

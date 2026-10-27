@@ -37,11 +37,11 @@ def query_metadata(cu_seqlens_q, seqused_ori_kv, ori_topk_length, token, B, WIND
 
 @N.inline
 def copy_window_pages(
-    Ori, OriTable, destination, batch, length, visible, feature, PAGE, C, MAX_SEQ
+    Ori, OriTable, destination, batch, length, visible, feature, PAGE, C, TABLE_PAGES
 ):
     position = N.max(0, length - visible)
     first_rows = N.min(visible, PAGE - position % PAGE)
-    table_column = N.min(position // PAGE, MAX_SEQ // PAGE - 1)
+    table_column = N.min(position // PAGE, TABLE_PAGES - 1)
     page = N.load_index(OriTable[batch, table_column : table_column + 1])
     # Overlay only real page fragments onto an initialized resident NZ plane.
     # Rows outside visible are ignored by the per-query softmax mask.
@@ -51,7 +51,7 @@ def copy_window_pages(
         valid_rows=first_rows,
     )
     second_rows = visible - first_rows
-    table_column2 = N.min((position + first_rows) // PAGE, MAX_SEQ // PAGE - 1)
+    table_column2 = N.min((position + first_rows) // PAGE, TABLE_PAGES - 1)
     page2 = N.load_index(OriTable[batch, table_column2 : table_column2 + 1])
     N.copy(
         Ori[page2, :128, 0, feature : feature + C],
@@ -61,20 +61,20 @@ def copy_window_pages(
 
 
 @N.inline
-def copy_window_ring(Ori, OriTable, destination, length, rows, feature, PAGE, C, MAX_SEQ):
+def copy_window_ring(Ori, OriTable, destination, length, rows, feature, PAGE, C, TABLE_PAGES):
     # B1 prefill stores each logical window position at position % 128.
     # Page and ring boundaries coincide; at most two real page fragments.
     position = N.max(0, length - rows)
     offset = position % 128
     first = N.min(rows, PAGE - offset)
-    column = N.min(position // PAGE, MAX_SEQ // PAGE - 1)
+    column = N.min(position // PAGE, TABLE_PAGES - 1)
     page = N.load_index(OriTable[0, column : column + 1])
     N.copy(
         Ori[page, offset : offset + 128, 0, feature : feature + C],
         destination[offset : offset + 128, :],
         valid_rows=first,
     )
-    column2 = N.min((position + first) // PAGE, MAX_SEQ // PAGE - 1)
+    column2 = N.min((position + first) // PAGE, TABLE_PAGES - 1)
     page2 = N.load_index(OriTable[0, column2 : column2 + 1])
     N.copy(
         Ori[page2, :128, 0, feature : feature + C],
@@ -87,6 +87,8 @@ def copy_window_ring(Ori, OriTable, destination, length, rows, feature, PAGE, C,
 def gather_compressed(
     Cmp,
     CmpTable,
+    batch,
+    TABLE_PAGES,
     Indices,
     KV,
     Bias,
@@ -115,9 +117,9 @@ def gather_compressed(
                 index_slot = start + row
                 if index_slot < count:
                     index = N.load_index(Indices[index_slot : index_slot + 1])
-                    if index >= 0 and index < cutoff:
+                    if index >= 0 and index < N.min(available, cutoff) and index // (PAGE // RATIO) < TABLE_PAGES:
                         page = N.load_index(
-                            CmpTable[index // (PAGE // RATIO) : index // (PAGE // RATIO) + 1]
+                            CmpTable[batch, index // (PAGE // RATIO) : index // (PAGE // RATIO) + 1]
                         )
                         N.copy(Cmp[page, index % (PAGE // RATIO), 0, :], rows.at(block)[row, :])
                         N.store_scalar(zero, out=masks.at(block)[row : row + 1])

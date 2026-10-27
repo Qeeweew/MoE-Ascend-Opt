@@ -81,6 +81,8 @@ class MHC:
             Path(native_library or ROOT / "build/native/libdsv41_mhc.so").resolve()
         )
         self.rms_eps = float(rms_eps)
+        self.runtime, self.artifacts = runtime, artifacts
+        self.collapse_kernel = None
         if self.rms_eps <= 0:
             raise ValueError("mHC RMS epsilon must be positive")
 
@@ -209,3 +211,24 @@ class MHC:
         if last_pre is None:
             raise ValueError("V4.1 head requires the last connection's pre")
         return self.combine(residual, last_pre, norm_weight, out=out)
+
+    def collapse(self, residual, last_pre, *, out=None):
+        """FP32 upstream head state -> BF16 rows, with its norm left separate."""
+        if residual.device.type != "npu" or residual.device.index != 0:
+            raise ValueError("head residual must reside on logical NPU-0")
+        if residual.ndim == 2 and residual.shape[1] == 20480:
+            residual = residual.view(-1, 4, 5120)
+        m, device = residual.shape[0], residual.device
+        check_tensor(residual, torch.float32, (m, 4, 5120), device, "residual")
+        check_tensor(last_pre, torch.float32, (m, 4), device, "last_pre")
+        out = torch.empty((m, 5120), dtype=torch.bfloat16, device=device) if out is None else out
+        check_tensor(out, torch.bfloat16, (m, 5120), device, "out")
+        require_disjoint((out,), (residual, last_pre))
+        if m:
+            if self.collapse_kernel is None:
+                self.collapse_kernel = self.runtime.kernel(
+                    (self.artifacts / "mhc_collapse/mhc_collapse.so").resolve(),
+                    "mhc_collapse",
+                )
+            self.collapse_kernel(Residual=residual, PreviousPre=last_pre, Out=out)
+        return out

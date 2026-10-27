@@ -6,15 +6,22 @@ import torch
 
 
 def oracle(
-    q, k, w, qs, ks, pages, cu, lengths, residual, ratio, mode="off", candidates=None
+    q, k, w, qs, ks, pages, cu, lengths, residual, ratio, mode="off", candidates=None,
+    *, row_indices=None,
 ):
     """Separate integer-dot/FP16-round/FP64-head-sum reference; no vendor code."""
     scores, valid_counts = [], []
     candidate_rows = []
+    selected = None if row_indices is None else set(row_indices)
     for b, length in enumerate(lengths):
-        logical_k = k[pages[b].long()].reshape(-1, 128)[:length].to(torch.int64)
+        # Every INT8 dot has 128 terms and magnitude < 2**22. FP64 GEMM
+        # represents all products and partial sums exactly, while avoiding
+        # the scalar INT64 matmul bottleneck for the 1M-position reference.
+        logical_k = k[pages[b].long()].reshape(-1, 128)[:length].double()
         logical_scale = ks[pages[b].long()].reshape(-1)[:length].double()
         for row in range(cu[b], cu[b + 1]):
+            if selected is not None and row not in selected:
+                continue
             n_q = cu[b + 1] - cu[b]
             valid = max(
                 0,
@@ -23,7 +30,7 @@ def oracle(
                     (length * ratio + residual[b] - n_q + row - cu[b] + 1) // ratio,
                 ),
             )
-            dot = q[row].to(torch.int64) @ logical_k.T
+            dot = q[row].double() @ logical_k.T
             relu = (dot.double() / 1024).clamp_min(0).half().double()
             head_weight = (w[row] * qs[row]).half().double()
             score = (
@@ -32,20 +39,18 @@ def oracle(
             score[valid:] = -torch.inf
             candidate = torch.full((2048,), -1, dtype=torch.int32)
             if valid:
-                block_scores = torch.full(((valid + 7) // 8,), -torch.inf)
-                for block in range(block_scores.numel()):
-                    block_scores[block] = score[
-                        block * 8 : min((block + 1) * 8, valid)
-                    ].max()
+                padded = torch.nn.functional.pad(score[:valid], (0, -valid % 8), value=-torch.inf)
+                block_scores = padded.reshape(-1, 8).amax(1)
                 block_scores[-1] = torch.inf
                 order = block_scores.argsort(descending=True, stable=True)
                 candidate[: min(2048, order.numel())] = order[:2048].int()
             candidate_rows.append(candidate)
             if mode == "consumer":
-                allowed = {int(x) for x in candidates[row].tolist() if x >= 0}
-                for key in range(valid):
-                    if key // 8 not in allowed:
-                        score[key] = -1e30
+                allowed = candidates[row].long()
+                allowed = allowed[(allowed >= 0) & (allowed < (length + 7) // 8)]
+                blocks = torch.zeros((length + 7) // 8, dtype=torch.bool)
+                blocks[allowed] = True
+                score[:valid].masked_fill_(~blocks[torch.arange(valid) // 8], -1e30)
             scores.append(score)
             valid_counts.append(valid)
     return (

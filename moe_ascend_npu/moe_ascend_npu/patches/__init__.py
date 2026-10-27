@@ -52,6 +52,26 @@ def apply_patches():
     wna16_moe.apply()
     fused_moe_method.apply()
     minimax_m2.apply()
+    import os
+
+    if os.environ.get("MOE_DSV41_910B") == "1":
+        from moe_ascend_npu.patches import (
+            dsv41_attention, dsv41_cache, dsv41_engram, dsv41_mhc,
+            dsv41_moe, dsv41_projection, dsv41_weights, dsv41_draft,
+            dsv41_dspark, dsv41_verify, dsv41_graph,
+        )
+
+        dsv41_weights.apply()
+        dsv41_engram.apply()
+        dsv41_moe.apply()
+        dsv41_cache.apply()
+        dsv41_attention.apply()
+        dsv41_projection.apply()
+        dsv41_mhc.apply()
+        dsv41_verify.apply()
+        dsv41_draft.apply()
+        dsv41_dspark.apply()
+        dsv41_graph.apply()
     logger.info("moe_ascend_npu: all SGLang monkey patches applied.")
 
 

@@ -9,7 +9,7 @@ import torch
 import torch_npu  # noqa: F401
 
 from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.native import NativeOperator, load_library, overlaps
+from deepseek_v4_1_kernels.runtime.native import NativeOperator, load_library, overlaps, record_inputs
 
 
 class DSparkSchedule(NativeOperator):
@@ -79,12 +79,11 @@ class DSparkSchedule(NativeOperator):
             or overlaps(survival, out)
         ):
             raise ValueError("schedule input, workspace and output must not alias")
-        self._last = confidence, survival, out
         if not rows:
+            self._last = ()
             return out
         stream = torch.npu.current_stream(self.device)
-        for tensor in self._last:
-            tensor.record_stream(stream)
+        record_inputs(self, (confidence, survival, out), stream)
         columns, stride = shape
         blocks = min(self.cores, (rows + 7) // 8)
         with torch.npu.device(self.device):

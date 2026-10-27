@@ -25,6 +25,7 @@ LOCAL_OPERATORS = {
     "mhc_project": ("mhc.py", "mhc_project"),
     "mhc_combine_norm": ("mhc.py", "mhc_combine_norm"),
     "mhc_post": ("mhc.py", "mhc_post"),
+    "mhc_collapse": ("mhc.py", "mhc_collapse"),
     "dense_projection": ("projection.py", "dense_projection"),
     "wo_a_projection": ("projection.py", "wo_a_projection"),
 }
@@ -33,7 +34,9 @@ LOCAL_OPERATORS = {
 def build_operator(name, output, *, force=False, **parameters):
     """Build one specialization under AscendFlow's 300 s process-group limit.
 
-    Attention specializes B/T, physical block capacities and MAX_SEQ;
+    Attention specializes B/T; page-table and physical pool capacities are runtime
+    dimensions inferred from input tensors. Legacy capacity arguments
+    are accepted and discarded before computing the artifact cache key.
     elementwise, mHC and projections use dynamic M. Attention sources and helpers
     live under this package's ascendflow_ops directory.
     Explicit builds require this repository's AscendFlow worktree, xdsl and CANN.
@@ -42,6 +45,17 @@ def build_operator(name, output, *, force=False, **parameters):
     from deepseek_v4_1_kernels.builders.cache import cached_build
 
     parameters = dict(parameters)
+    if name in {"swa", "c1", "c2"}:
+        for capacity in ("MAX_SEQ", "TABLE_PAGES", "ORI_TABLE_PAGES", "CMP_TABLE_PAGES"):
+            parameters.pop(capacity, None)
+    if name == "swa":
+        parameters.pop("BLOCKS", None)
+    elif name in {"c1", "c2"}:
+        parameters.pop("ORI_BLOCKS", None)
+        parameters.pop("CMP_BLOCKS", None)
+    elif name == "draft_window":
+        parameters.pop("PAGES", None)
+        parameters.pop("COLUMNS", None)
     if name in LOCAL_OPERATORS:
         filename, entry = LOCAL_OPERATORS[name]
         source = ROOT / "ascendflow_ops" / filename
@@ -51,20 +65,11 @@ def build_operator(name, output, *, force=False, **parameters):
         if "RATIO" in parameters and parameters["RATIO"] != ratio:
             raise ValueError("attention name and RATIO disagree")
         parameters["RATIO"] = ratio
-        if (
-            parameters.get("MAX_SEQ", 4096) < 1024
-            or parameters.get("MAX_SEQ", 4096) % 1024
-        ):
-            raise ValueError(
-                "C1/C2 MAX_SEQ must cover complete 32-byte INT32 page-table rows (multiple of 1024)"
-            )
         if str(parameters.get("DTYPE", "bf16")) != "bf16":
             raise ValueError("V4.1 attention cache and compute storage must use BF16")
         parameters["DTYPE"] = "bf16"
         parameters.setdefault("T", 6)
         parameters.setdefault("B", 1)
-        parameters.setdefault("ORI_BLOCKS", 32)
-        parameters.setdefault("CMP_BLOCKS", 32)
     else:
         raise ValueError(f"unknown AscendFlow operator: {name}")
 
@@ -119,6 +124,7 @@ NAMES = (
     "mhc_project",
     "mhc_combine_norm",
     "mhc_post",
+    "mhc_collapse",
     "dense_projection",
     "wo_a_projection",
 )
@@ -132,7 +138,7 @@ def main(argv=None):
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--tokens", type=int, default=6)
-    parser.add_argument("--max-seq", type=int, default=4096)
+    parser.add_argument("--max-seq", type=int, default=4096, help="legacy option; attention capacity is runtime")
     parser.add_argument("--original-blocks", type=int, default=32)
     parser.add_argument("--compressed-blocks", type=int, default=32)
     parser.add_argument("--window-capacity", type=int, default=256)
@@ -157,8 +163,6 @@ def main(argv=None):
         < 1
     ):
         parser.error("jobs, batch, tokens and block capacities must be positive")
-    if args.max_seq < 1024 or args.max_seq % 1024:
-        parser.error("max-seq must be a positive multiple of 1024")
     if args.window_capacity < 128 or args.window_capacity % 128:
         parser.error("window-capacity must be a positive multiple of 128")
     if min(args.k, args.columns, args.wo_k, args.wo_rank, args.wo_groups) < 1:
@@ -166,7 +170,7 @@ def main(argv=None):
     if args.one:
         parameters = {}
         if args.one in ("swa", "c1", "c2"):
-            parameters = {"B": args.batch, "T": args.tokens, "MAX_SEQ": args.max_seq}
+            parameters = {"B": args.batch, "T": args.tokens}
             parameters.update(
                 {"BLOCKS": args.original_blocks}
                 if args.one == "swa"

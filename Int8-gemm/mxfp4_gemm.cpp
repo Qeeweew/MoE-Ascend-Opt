@@ -152,11 +152,9 @@ PackedWeights pack_weights(int n, int k, const uint8_t* values, const uint8_t* s
     return pack_weights_strided(n, k, values, scales, k / 2, k / 32);
 }
 
-PackedWeights pack_weights_strided(int n, int k, const uint8_t* values, const uint8_t* scales,
-                                   int value_stride, int scale_stride) {
+PackedWeights allocate_packed_weights(int n, int k) {
     check_k(k);
-    if (n < 0 || value_stride < k / 2 || scale_stride < k / 32 || (n && (!values || !scales)))
-        throw std::invalid_argument("invalid MXFP4 weight input");
+    if (n < 0) throw std::invalid_argument("negative MXFP4 weight rows");
     PackedWeights out;
     out.n = n;
     out.k = k;
@@ -164,13 +162,27 @@ PackedWeights pack_weights_strided(int n, int k, const uint8_t* values, const ui
     const size_t panels = (size_t(n) + 7) / 8;
     out.values.resize(panels * groups * 128);
     out.scales.resize(panels * groups * 8);
-    for (size_t p = 0; p < panels; ++p)
+    return out;
+}
+
+bool pack_weight_panels(PackedWeights& out, const uint8_t* values, const uint8_t* scales,
+                        int value_stride, int scale_stride, size_t panel_begin, size_t panel_end) {
+    const int n = out.n, k = out.k;
+    check_k(k);
+    const int groups = k / 32;
+    const size_t panels = (size_t(n) + 7) / 8;
+    if (n < 0 || value_stride < k / 2 || scale_stride < groups || (n && (!values || !scales)) ||
+        panel_begin > panel_end || panel_end > panels ||
+        out.values.size() != panels * groups * 128 || out.scales.size() != panels * groups * 8)
+        throw std::invalid_argument("invalid MXFP4 weight panels/input");
+    bool biased_dot_safe = true;
+    for (size_t p = panel_begin; p < panel_end; ++p)
         for (int g = 0; g < groups; ++g)
             for (int j = 0; j < 8; ++j) {
                 const size_t row = p * 8 + j;
                 const size_t off = p * groups + g;
                 const uint8_t e = row < size_t(n) ? scales[row * scale_stride + g] : 127;
-                out.biased_dot_safe &= e >= 2 && e <= 232;
+                biased_dot_safe &= e >= 2 && e <= 232;
                 out.scales[off * 8 + j] = row < size_t(n) ? half_e8m0_bf16(e) : 0;
                 for (int step = 0; step < 4; ++step)
                     for (int i = 0; i < 4; ++i) {
@@ -183,6 +195,14 @@ PackedWeights pack_weights_strided(int n, int k, const uint8_t* values, const ui
                                     (code(g * 32 + step * 8 + i + 4) << 4));
                     }
             }
+    return biased_dot_safe;
+}
+
+PackedWeights pack_weights_strided(int n, int k, const uint8_t* values, const uint8_t* scales,
+                                   int value_stride, int scale_stride) {
+    auto out = allocate_packed_weights(n, k);
+    out.biased_dot_safe = pack_weight_panels(out, values, scales, value_stride, scale_stride,
+                                           0, (size_t(n) + 7) / 8);
     return out;
 }
 

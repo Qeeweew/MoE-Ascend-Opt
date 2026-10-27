@@ -12,6 +12,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("--library", type=Path)
+    parser.add_argument("--stream", action="store_true", help="also validate the production bounded checkpoint reader")
     args = parser.parse_args()
     torch.set_num_threads(1)
     load_library(args.library)
@@ -41,6 +42,37 @@ def main():
             matrices.extend((read(stem + ".weight"), read(stem + ".scale")))
         weights.append(matrices)
     h, inter = weights[0][0].shape[1] * 2, weights[0][0].shape[0]
+    if args.stream:
+        from itertools import islice
+        import os
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from moe_ascend_npu.patches.dsv41_checkpoint import ExpertCheckpoint
+        from moe_ascend_npu.patches.mxfp4_offload import MXFP4OffloadMethod
+
+        with patch.dict(os.environ, {"MOE_DSV41_910B": "1", "MOE_DSV41_STREAM_EXPERTS": "1"}):
+            method = MXFP4OffloadMethod(cpu_tp_size=4)
+            layer = torch.nn.Module()
+            method.create_weights(layer, 3, h, inter, torch.bfloat16)
+            method.create_moe_runner(layer, SimpleNamespace(activation="silu", is_gated=True,
+                apply_router_weight_on_input=False, swiglu_limit=10.))
+            reader = ExpertCheckpoint(args.model)
+            for name, tensor in islice(reader, 18):
+                parts = name.split(".")
+                expert, shard, kind = int(parts[4]), parts[5], parts[6]
+                n = ("w1", "w3", "w2").index(shard) * 2 + int(kind == "scale")
+                torch.testing.assert_close(tensor, weights[expert][n], rtol=0, atol=0)
+                param_name = ("w2" if shard == "w2" else "w13") + ("_weight_scale_inv" if kind == "scale" else "_weight")
+                method.weight_loader(getattr(layer, param_name), tensor, param_name, shard, expert)
+            method.process_weights_after_loading(layer)
+            baseline = make_engine(weights, h, inter, tp=4, threads=20)
+            assert baseline.packed_bytes() == method.handle.packed_bytes()
+            for rows in (1, 6, 33):
+                x = torch.randn(rows, h).bfloat16()
+                ids = torch.arange(3, dtype=torch.int32)[None].expand(rows, -1).contiguous()
+                route = torch.rand(rows, 3)
+                torch.testing.assert_close(method.handle.forward(x, ids, route), baseline.forward(x, ids, route), rtol=0, atol=0)
+            print(f"PASS real streaming: raw input={method.staging_peak_bytes} bytes/expert, packed={method.handle.packed_bytes()} bytes, bitwise output M=1/6/33", flush=True)
     rng = torch.Generator().manual_seed(20261026)
     for m in (1, 5, 6, 7, 8, 33):
         x = torch.randn(m, h, generator=rng).bfloat16()

@@ -36,6 +36,8 @@ class WindowAttention(Operator):
             out = q.new_empty(q.shape)
         if q.shape[0] == 0:
             return self._empty_attention(q, out)
+        if block_table.ndim != 2 or block_table.shape[1] < 1:
+            raise ValueError("nonempty attention requires a positive page-table capacity")
         self.kernel(
             q=q,
             kv=kv,
@@ -80,6 +82,8 @@ class SparseAttention(Operator):
             out = q.new_empty(q.shape)
         if q.shape[0] == 0:
             return self._empty_attention(q, out)
+        if any(table.ndim != 2 or table.shape[1] < 1 for table in (block_table, compressed_table)):
+            raise ValueError("nonempty attention requires positive original/compressed page-table capacities")
         self.kernel(
             q=q,
             ori_kv=kv,

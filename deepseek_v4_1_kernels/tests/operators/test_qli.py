@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import gc
+import weakref
 from pathlib import Path
 
 import torch
@@ -196,6 +198,10 @@ def edge_contracts(library_dir):
         assert "alias" in str(exc)
     else:
         raise AssertionError("overlapping output accepted")
+    query_ref = weakref.ref(inputs[0])
+    del inputs
+    gc.collect()
+    assert query_ref() is None, "QLI retained an eager query after launch"
     print(
         json.dumps(
             {
@@ -207,15 +213,89 @@ def edge_contracts(library_dir):
     )
 
 
+def prefill_cases(library_dir, rows):
+    """Execute every prefill query; check boundary rows with the CPU oracle."""
+    for counts in ([rows], [1, 127, 128, 129, 1, 127, 128, rows - 641]):
+        cu = [0]
+        for count in counts:
+            cu.append(cu[-1] + count)
+        assert cu[-1] == rows
+        samples = sorted({0, 1, 127, 128, rows // 2, rows - 2, rows - 1,
+                          *cu[:-1], *(v - 1 for v in cu[1:])})
+        for ratio in (1, 2):
+            original_lengths = [n + 257 for n in counts]
+            lengths = [n // ratio for n in original_lengths]
+            residual = [n % ratio for n in original_lengths]
+            for mode in ("off", "source", "consumer"):
+                plan, inputs, candidate = make_case(counts, lengths, ratio=ratio,
+                    residual=residual, mode=mode, library_dir=library_dir,
+                    reference_rows=samples)
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph):
+                    output, _ = plan.run(*inputs, candidates=candidate)
+                inputs[0].copy_(torch.randint(-127, 128, inputs[0].shape, dtype=torch.int8).npu())
+                original_lengths = [n - 1 for n in original_lengths]
+                plan.update(cu, [n // ratio for n in original_lengths],
+                            residual=[n % ratio for n in original_lengths])
+                graph.replay()
+                torch.npu.synchronize()
+                score, valid, expected = oracle(*(x.cpu() for x in inputs),
+                    plan._pages_cpu, cu, [n // ratio for n in original_lengths],
+                    [n % ratio for n in original_lengths], ratio, mode,
+                    candidate.cpu() if candidate is not None else None, row_indices=samples)
+                compare(output[samples], score, valid)
+                if mode == "source":
+                    for i, row in enumerate(samples):
+                        assert set(plan.candidate_out[row].cpu().tolist()) == set(expected[i].tolist())
+                print(f"PASS QLI B{len(counts)}T{rows} C{ratio} {mode}: eager + updated-input Graph", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--library-dir", type=Path, default=Path("deepseek_v4_1_kernels/build/native")
     )
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--prefill-rows", type=int, default=0)
+    parser.add_argument("--long-context", action="store_true", help="qualify six-row schedules at 32K/128K/1M boundaries")
     args = parser.parse_args()
     torch.set_num_threads(8)
     root = args.library_dir.resolve()
+    if args.prefill_rows:
+        if args.prefill_rows <= 641:
+            parser.error("--prefill-rows must exceed 641 for the eight-request fixture")
+        prefill_cases(root, args.prefill_rows)
+        return
+    if args.long_context:
+        for ratio in (1, 2):
+            for original in (32769, 131073, 1048575, 1048576):
+                plan, inputs, _ = make_case([6], [original // ratio], ratio=ratio,
+                    residual=[original % ratio], mode="source", library_dir=root,
+                    seed=original + ratio)
+                consumer = QLIPlan([0, 6], [original // ratio], plan._pages_cpu,
+                    ratio=ratio, residual=[original % ratio], page_size=128,
+                    candidate_mode="consumer", library_dir=root)
+                for _ in range(2):
+                    plan.run(*inputs)
+                    consumer.run(*inputs, candidates=plan.candidate_out)
+                torch.npu.synchronize()
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph):
+                    plan.run(*inputs)
+                    output, _ = consumer.run(*inputs, candidates=plan.candidate_out)
+                for original_length in (original - 1, original):
+                    for active in (plan, consumer):
+                        active.update([0, 6], [original_length // ratio], residual=[original_length % ratio])
+                    inputs[0].random_(-127, 128)
+                    torch.npu.synchronize()
+                    graph.replay()
+                    score, valid, _ = oracle(*(x.cpu() for x in inputs), plan._pages_cpu,
+                        [0, 6], [original_length // ratio], [original_length % ratio],
+                        ratio, "consumer", plan.candidate_out.cpu())
+                    compare(output, score, valid)
+                print(json.dumps({"long_original": original, "ratio": ratio,
+                    "graph": "source->consumer", "status": "pass"}), flush=True)
+        return
     cases = 0
     for ratio in (1, 2):
         for m in (1,) if args.smoke else range(1, 9):

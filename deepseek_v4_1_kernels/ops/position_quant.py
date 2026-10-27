@@ -14,7 +14,7 @@ import torch
 import torch_npu  # noqa: F401
 
 from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.native import NativeOperator, load_library, overlaps
+from deepseek_v4_1_kernels.runtime.native import NativeOperator, load_library, overlaps, record_inputs
 
 
 class RopeTables(NamedTuple):
@@ -47,11 +47,11 @@ class PositionQuant(NativeOperator):
         self._scatter.restype = None
         offsets = torch.cat(
             (
-                ((torch.arange(64, dtype=torch.int32) ^ 1) * 4),
-                ((torch.arange(64, dtype=torch.int32) // 2) * 4),
+                ((torch.arange(64, dtype=torch.int32, device="cpu") ^ 1) * 4),
+                ((torch.arange(64, dtype=torch.int32, device="cpu") // 2) * 4),
             )
         )
-        signs = torch.tensor([-1.0, 1.0] * 32, dtype=torch.float32)
+        signs = torch.tensor([-1.0, 1.0] * 32, dtype=torch.float32, device="cpu")
         self.tables = torch.cat((offsets, signs.view(torch.int32))).to(self.device)
         self._last = ()
 
@@ -72,11 +72,7 @@ class PositionQuant(NativeOperator):
 
     def _enqueue(self, args, fn):
         stream = torch.npu.current_stream(self.device)
-        self._last = tuple(x for x in args if isinstance(x, torch.Tensor)) + (
-            self.tables,
-        )
-        for tensor in self._last:
-            tensor.record_stream(stream)
+        record_inputs(self, (*args, self.tables), stream)
         converted = [x.data_ptr() if isinstance(x, torch.Tensor) else x for x in args]
         with torch.npu.device(self.device):
             fn(int(stream.npu_stream), self.cores, *converted)
