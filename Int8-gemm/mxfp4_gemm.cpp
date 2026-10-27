@@ -18,11 +18,13 @@ void check_k(int k) {
         throw std::invalid_argument("MXFP4 K must be positive and divisible by 32");
 }
 
-uint16_t half_e8m0_bf16(uint8_t e) {
-    if (e == 255) throw std::invalid_argument("MXFP4 NaN scale (E8M0 code 255)");
-    // Codes 0 and 1 produce BF16 subnormals; shifting an IEEE exponent alone
-    // would incorrectly turn code 1 into zero and code 0 into an invalid value.
-    return e < 2 ? uint16_t(0x20u << e) : uint16_t((unsigned(e) - 1) << 7);
+inline float32x4_t half_e8m0_fp32(uint32x4_t e) {
+    const auto one = vdupq_n_u32(1);
+    const auto normal = vshlq_n_u32(vsubq_u32(e, one), 23);
+    // E=0/1 encode 2^-128 / 2^-127 after the LUT's factor-of-two
+    // compensation. Construct their FP32 subnormal bits without arithmetic.
+    const auto subnormal = vshlq_n_u32(vaddq_u32(e, one), 21);
+    return vreinterpretq_f32_u32(vbslq_u32(vcleq_u32(e, one), subnormal, normal));
 }
 
 // NR=8 baseline mirrors the Q4_0 kernel's four K8 steps and per-block FP32
@@ -30,7 +32,7 @@ uint16_t half_e8m0_bf16(uint8_t e) {
 template<int R>
 __attribute__((noinline))
 void tile(int groups, const int8_t* a, const float* as,
-          const uint8_t* b, const uint16_t* bs, float* c, int ldc) {
+          const uint8_t* b, const uint8_t* bs, float* c, int ldc) {
     constexpr int S = R == 3 ? 4 : R;
     const auto lut = vld1q_s8(fp4_lut);
     const auto mask = vdupq_n_u8(15);
@@ -75,9 +77,11 @@ void tile(int groups, const int8_t* a, const float* as,
 #undef DOT
             }
         }
-        const auto scale = vld1q_u16(bs);
-        const auto w0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(scale), 16));
-        const auto w1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(scale), 16));
+        const auto encoded = vld1_u8(bs);
+        const auto e = vsub_u8(vorr_u8(vshl_n_u8(encoded, 1), vshr_n_u8(encoded, 7)), vdup_n_u8(22));
+        const auto scale = vmovl_u8(e);
+        const auto w0 = half_e8m0_fp32(vmovl_u16(vget_low_u16(scale)));
+        const auto w1 = half_e8m0_fp32(vmovl_u16(vget_high_u16(scale)));
         for (int r = 0; r < R; ++r) {
             // Apply the activation scale first: small weight scales must not
             // underflow the integer partial sum before a large A scale restores it.
@@ -182,8 +186,10 @@ bool pack_weight_panels(PackedWeights& out, const uint8_t* values, const uint8_t
                 const size_t row = p * 8 + j;
                 const size_t off = p * groups + g;
                 const uint8_t e = row < size_t(n) ? scales[row * scale_stride + g] : 127;
+                if (e == 255) throw std::invalid_argument("MXFP4 NaN scale (E8M0 code 255)");
                 biased_dot_safe &= e >= 2 && e <= 232;
-                out.scales[off * 8 + j] = row < size_t(n) ? half_e8m0_bf16(e) : 0;
+                const uint8_t exponent = uint8_t(e + 22);
+                out.scales[off * 8 + j] = uint8_t((exponent >> 1) | (exponent << 7));
                 for (int step = 0; step < 4; ++step)
                     for (int i = 0; i < 4; ++i) {
                         auto code = [&](int kk) {
@@ -204,6 +210,62 @@ PackedWeights pack_weights_strided(int n, int k, const uint8_t* values, const ui
     out.biased_dot_safe = pack_weight_panels(out, values, scales, value_stride, scale_stride,
                                            0, (size_t(n) + 7) / 8);
     return out;
+}
+
+void repack_npu_panels(const PackedWeights& source, uint8_t* values, uint8_t* scales,
+                       size_t panel_begin, size_t panel_end) {
+    const size_t panels = (size_t(source.n) + 7) / 8;
+    const int groups = source.k / 32;
+    if (source.n < 0 || source.k <= 0 || source.k % 32 || panel_begin > panel_end || panel_end > panels ||
+        source.values.size() != panels * groups * 128 || source.scales.size() != panels * groups * 8 ||
+        (panel_begin != panel_end && (!values || !scales)))
+        throw std::invalid_argument("invalid MXFP4 NPU repack range/buffers");
+    if (panel_begin == panel_end) return;
+    // Shuffle into worker-local ordinary memory, then stream whole compressed
+    // panels into the registered ring. Fine-grained stores into pinned memory
+    // reduce measured H2D bandwidth even when the device decoder is faster.
+    // H=5120 uses 21.25 KiB per worker; no expanded or second model weights.
+    thread_local std::vector<uint8_t> compressed_panel;
+    if (compressed_panel.size() < size_t(groups) * 136)
+        compressed_panel.resize(size_t(groups) * 136);
+    auto* staged_values = compressed_panel.data();
+    auto* staged_scales = compressed_panel.data() + size_t(groups) * 128;
+    const auto low_mask = vdupq_n_u8(15);
+    const auto high_mask = vdupq_n_u8(240);
+    for (size_t p = panel_begin; p < panel_end; ++p) {
+        for (int g = 0; g < groups; ++g) {
+            const auto* src = source.values.data() + (p * groups + g) * 128;
+            const int first = g / 32 * 32, width = std::min(32, groups-first);
+            auto* tile = staged_values + first*128;
+            // Four packed K8 words -> one contiguous 16-byte K32 group per
+            // output row. All intermediates remain compressed in registers.
+            for (int half = 0; half < 8; half += 4) {
+                uint32x4_t step[4];
+                for (int s = 0; s < 4; ++s) {
+                    const auto raw = vld1q_u8(src + s * 32 + half * 4);
+                    const auto even = vuzp1q_u8(raw, raw), odd = vuzp2q_u8(raw, raw);
+                    const auto lo = vorrq_u8(vandq_u8(even, low_mask), vshlq_n_u8(odd, 4));
+                    const auto hi = vorrq_u8(vshrq_n_u8(even, 4), vandq_u8(odd, high_mask));
+                    step[s] = vreinterpretq_u32_u16(vzip1q_u16(vreinterpretq_u16_u8(lo), vreinterpretq_u16_u8(hi)));
+                }
+                const auto a = vreinterpretq_u64_u32(vzip1q_u32(step[0], step[1]));
+                const auto b = vreinterpretq_u64_u32(vzip1q_u32(step[2], step[3]));
+                const auto c = vreinterpretq_u64_u32(vzip2q_u32(step[0], step[1]));
+                const auto d = vreinterpretq_u64_u32(vzip2q_u32(step[2], step[3]));
+                vst1q_u8(tile + ((half+0)*width+g-first)*16, vreinterpretq_u8_u64(vzip1q_u64(a,b)));
+                vst1q_u8(tile + ((half+1)*width+g-first)*16, vreinterpretq_u8_u64(vzip2q_u64(a,b)));
+                vst1q_u8(tile + ((half+2)*width+g-first)*16, vreinterpretq_u8_u64(vzip1q_u64(c,d)));
+                vst1q_u8(tile + ((half+3)*width+g-first)*16, vreinterpretq_u8_u64(vzip2q_u64(c,d)));
+            }
+            const auto encoded = vld1_u8(source.scales.data() + (p * groups + g) * 8);
+            const auto exponent = vsub_u8(vorr_u8(vshl_n_u8(encoded,1),vshr_n_u8(encoded,7)),vdup_n_u8(23));
+            uint8_t lane[8];
+            vst1_u8(lane,exponent);
+            for (int r = 0; r < 8; ++r) staged_scales[first*8+r*width+g-first] = lane[r];
+        }
+        std::memcpy(values + p * groups * 128, staged_values, size_t(groups) * 128);
+        std::memcpy(scales + p * groups * 8, staged_scales, size_t(groups) * 8);
+    }
 }
 
 PackedActivations quantize_activations(int m, int k, const float* a, int lda) {

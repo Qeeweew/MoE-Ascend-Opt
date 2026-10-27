@@ -18,9 +18,10 @@ logger = logging.getLogger(__name__)
 
 
 def stream_experts_enabled():
-    return os.environ.get("MOE_DSV41_910B") == "1" and os.environ.get(
-        "MOE_DSV41_STREAM_EXPERTS", "1"
-    ) == "1"
+    return (
+        os.environ.get("MOE_DSV41_910B") == "1"
+        and os.environ.get("MOE_DSV41_STREAM_EXPERTS", "1") == "1"
+    )
 
 
 class MXFP4CPUDispatcher(BaseDispatcher):
@@ -72,6 +73,12 @@ class MXFP4OffloadMethod(FusedMoEMethodBase):
         self.contexts = {}
         self.eager_contexts = {}
         self.runner = None
+        self.npu_prefill = None
+        self.npu_prefill_min_tokens = int(
+            os.environ.get("DSV41_NPU_PREFILL_MIN_TOKENS", "8192")
+        )
+        if self.npu_prefill_min_tokens < 1:
+            raise ValueError("NPU prefill minimum token count must be positive")
 
     def create_weights(
         self,
@@ -119,7 +126,10 @@ class MXFP4OffloadMethod(FusedMoEMethodBase):
             ("w2_weight_scale_inv", (self.e, self.h, self.i // 32)),
         ):
             param = torch.nn.Parameter(
-                torch.empty((0,) if self.streaming else shape, dtype=torch.uint8, device="cpu"), requires_grad=False
+                torch.empty(
+                    (0,) if self.streaming else shape, dtype=torch.uint8, device="cpu"
+                ),
+                requires_grad=False,
             )
             param.weight_loader = self.weight_loader
             param.format_ue8m0 = False
@@ -135,25 +145,37 @@ class MXFP4OffloadMethod(FusedMoEMethodBase):
         scale = "scale" in weight_name
         projection = {"w1": 0, "w3": 1, "w2": 2}[shard_id]
         if self.streaming:
-            expected = (self.i, self.h // (32 if scale else 2)) if projection < 2 else (
-                self.h, self.i // (32 if scale else 2)
+            expected = (
+                (self.i, self.h // (32 if scale else 2))
+                if projection < 2
+                else (self.h, self.i // (32 if scale else 2))
             )
             if tuple(raw.shape) != expected or not raw.is_contiguous():
-                raise ValueError(f"MXFP4 {shard_id} expects contiguous raw bytes {expected}")
+                raise ValueError(
+                    f"MXFP4 {shard_id} expects contiguous raw bytes {expected}"
+                )
             if self._pending_expert not in (None, expert_id):
-                raise ValueError("streaming MXFP4 requires expert-major checkpoint input; refusing unbounded staging")
+                raise ValueError(
+                    "streaming MXFP4 requires expert-major checkpoint input; refusing unbounded staging"
+                )
             slot = projection * 2 + int(scale)
             if self.loaded[expert_id][slot] or slot in self._pending:
-                raise ValueError(f"duplicate streaming MXFP4 expert {expert_id}/{shard_id}/{scale}")
+                raise ValueError(
+                    f"duplicate streaming MXFP4 expert {expert_id}/{shard_id}/{scale}"
+                )
             self._pending_expert = expert_id
             self._pending[slot] = raw
-            self.staging_peak_bytes = max(self.staging_peak_bytes, sum(x.numel() for x in self._pending.values()))
+            self.staging_peak_bytes = max(
+                self.staging_peak_bytes, sum(x.numel() for x in self._pending.values())
+            )
             if len(self._pending) == 6:
                 self._create_handle()
                 started = time.perf_counter()
                 # Native load_expert drains/joins all workers before returning
                 # or raising. Borrowed mmap inputs remain owned until then.
-                self.handle.load_expert(expert_id, *(self._pending[n] for n in range(6)))
+                self.handle.load_expert(
+                    expert_id, *(self._pending[n] for n in range(6))
+                )
                 self.repack_seconds += time.perf_counter() - started
                 self.loaded[expert_id] = [True] * 6
                 self._pending.clear()
@@ -237,6 +259,20 @@ class MXFP4OffloadMethod(FusedMoEMethodBase):
         ):
             getattr(layer, name).data = torch.empty(0, dtype=torch.uint8, device="cpu")
         layer.dispatcher = MXFP4CPUDispatcher()
+        if os.environ.get("MOE_DSV41_NPU_PREFILL", "0") == "1":
+            from deepseek_v4_1_kernels.runtime.mxfp4_prefill import StreamedMXFP4MoE
+
+            # Reserve ONE shared device/pinned workspace before KV planning,
+            # rather than allocating a weight ring independently for 40 layers.
+            self.npu_prefill = StreamedMXFP4MoE(
+                self.handle,
+                self.h,
+                self.i,
+                self.e,
+                device=f"npu:{torch.npu.current_device()}",
+                limit=self.limit,
+                tile_rows=int(os.environ.get("DSV41_NPU_PREFILL_TILE_ROWS", "1024")),
+            )
         logger.info(
             "CPU MXFP4 layer %s: repacked %d experts, NUMA TP=%d, workers/node=%d, %.2f s; streaming=%s, packed=%d bytes, input peak=%d bytes",
             getattr(layer, "layer_id", "?"),
@@ -296,7 +332,8 @@ class MXFP4OffloadMethod(FusedMoEMethodBase):
             _get_or_create_global_callback_manager(stream, x.device.index)
             code = {torch.float16: 0, torch.bfloat16: 1, torch.float32: 2}[x.dtype]
             context = torch.classes.nanovllm.MXFP4MoEContext(
-                self.handle, x.shape[0], ids.shape[1], code)
+                self.handle, x.shape[0], ids.shape[1], code
+            )
         if capturing:
             self.contexts[key] = context
             if previous is not None and previous[1] is context:
@@ -312,7 +349,7 @@ class MXFP4OffloadMethod(FusedMoEMethodBase):
                     event.record(torch.npu.current_stream(device))
                     break
 
-    def start(self, x, topk_output):
+    def start(self, x, topk_output, *, npu_prefill=False):
         """Submit packed CPU MoE, allowing following NPU kernels to overlap.
 
         Pair with finish on the same stream, after the independent BF16 shared
@@ -322,12 +359,21 @@ class MXFP4OffloadMethod(FusedMoEMethodBase):
             raise RuntimeError("MXFP4 CPU weights have not been processed")
         ids = topk_output.topk_ids.to(torch.int32).contiguous()
         weights = topk_output.topk_weights.float().contiguous()
+        if (
+            npu_prefill
+            and self.npu_prefill is not None
+            and x.shape[0] >= self.npu_prefill_min_tokens
+            and not torch.npu.is_current_stream_capturing()
+        ):
+            return self.npu_prefill.start(x.contiguous(), ids, weights)
         context = self._context(x, ids)
         out = torch.empty(x.shape, dtype=torch.float32, device=x.device)
         torch.ops.nanovllm.mxfp4_moe_npu_start(x.contiguous(), ids, weights, context)
         return context, out, x.dtype
 
     def finish(self, ticket):
+        if not isinstance(ticket, tuple):
+            return self.npu_prefill.finish(ticket)
         context, out, dtype = ticket
         torch.ops.nanovllm.mxfp4_moe_npu_wait_out(out, context)
         self._record_context_use(context, out.device)

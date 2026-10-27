@@ -9,6 +9,7 @@ profiler trace、调试转储和逐次实验日志放在本地实验目录，不
 | CED 实现与 encoder replay 后续设计 | [Prefill 设计](design/deepseek_v41_prefill_optimizations.md) |
 | SGLang 补丁包架构与参数 | [包架构](../moe_ascend_npu/docs/architecture.md) |
 | MXFP4 CPU 专家计算与 NUMA TP | [CPU MoE](mxfp4_cpu_moe.md) |
+| MXFP4 NPU 流式 prefill、内存和性能 | [NPU prefill](../deepseek_v4_1_kernels/docs/mxfp4_prefill.md) |
 | MXFP4 × INT8 GEMM 数值语义 | [CPU GEMM](mxfp4_cpu_gemm.md) |
 | Kunpeng NUMA 读取带宽 | [带宽测量](numa_read_bandwidth.md) |
 | Qwen3 动态专家缓存 | [缓存设计](design/dynamic_offload.md) |

@@ -39,6 +39,18 @@ native 默认库位于 `build/native/`，默认 AF 算子位于 `build/af/`。
 额外 shape fixture 位于 `build/tests/<功能>/`；测试的 `--build` 仅在显式传入时构建。
 性能脚本全部位于 `benchmarks/`，Graph event 区间与 msprof device task 分别记录。
 
+`operators:mxfp4_prefill` 需要显式使用新 CPU 扩展目录：
+
+```bash
+PYTHONPATH=Int8-gemm/build/mxfp4_prefill_submit/lib:. \
+  deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests \
+  --suite operators --case mxfp4_prefill --physical 5 -- \
+  --model /mnt/models/DeepSeek-V4.1-Flash-1017
+```
+
+仅读取3个真实专家，不启动server；省略`--model`只测合成权重。
+需要先离线构建 `mxfp4_prefill` 组件到 `build/mxfp4-prefill-repack/`。
+
 原 `repros/mhc_nested_raw.py` 已纳入 `probes/mhc_nested_raw.py` 和
 `compiler/test_nested_raw.py`。CPU 反例与同步回归属于 AscendFlow 自身的
 `tests/sync/test_nested_cell_channels.py`；不再保留一个无验收入口的悬置复现。

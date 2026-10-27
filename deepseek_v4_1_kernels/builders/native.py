@@ -35,6 +35,7 @@ COMPONENTS = {
     "ced": "ced.asc",
     "fp8_weight": "fp8_weight.asc",
     "dspark_schedule": "dspark_schedule.asc",
+    "mxfp4_prefill": "mxfp4_prefill.asc",
 }
 from deepseek_v4_1_kernels.builders.common import (
     MAX_BUILD_SECONDS,

@@ -169,7 +169,7 @@ def main():
         pass
     else:
         raise AssertionError("unloaded expert accepted")
-    assert op.packed_bytes() == 7 * 3 * 128 * 256 * 18 // 32
+    assert op.packed_bytes() == 7 * 3 * 128 * 256 * 17 // 32
     print(f"PASS {cases} MoE cases + clamps/padding/duplicate routes/errors, CPU TP=1/2/4/8, NUMA=1/3, CPU-only reduction")
 
 

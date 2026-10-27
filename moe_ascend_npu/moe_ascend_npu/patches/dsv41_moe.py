@@ -69,7 +69,11 @@ def _forward(
                 metadata_valid = metadata.accepted.sum(dtype=torch.int32)
             if metadata_valid is not None:
                 metadata_valid = metadata_valid.reshape(1)
-                valid = metadata_valid if valid is None else torch.minimum(valid.reshape(1), metadata_valid)
+                valid = (
+                    metadata_valid
+                    if valid is None
+                    else torch.minimum(valid.reshape(1), metadata_valid)
+                )
     if valid is not None:
         # SGLang stores the count as a scalar; the standalone kernel ABI uses
         # one element. This is a view and preserves the Graph input address.
@@ -83,7 +87,9 @@ def _forward(
     if alternate is not None and tokens is not None:
         if tokens.numel() != hidden_states.shape[0]:
             raise ValueError("V4.1 vision routing token IDs disagree with hidden rows")
-        image_mask = (tokens.reshape(-1) == self.config.image_token_id).int().contiguous()
+        image_mask = (
+            (tokens.reshape(-1) == self.config.image_token_id).int().contiguous()
+        )
     ids, weights = self._dsv41_router(
         logits,
         self.gate.e_score_correction_bias,
@@ -94,7 +100,16 @@ def _forward(
     )
     topk = StandardTopKOutput(weights, ids, logits)
     method = self.experts.quant_method
-    ticket = method.start(hidden_states, topk)
+    prefill = (
+        getattr(method, "npu_prefill", None) is not None
+        and forward_batch is not None
+        and forward_batch.forward_mode.is_extend_without_speculative()
+    )
+    ticket = (
+        method.start(hidden_states, topk, npu_prefill=True)
+        if prefill
+        else method.start(hidden_states, topk)
+    )
     shared = None
     if (
         not skip_shared_experts

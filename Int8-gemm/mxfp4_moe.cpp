@@ -311,7 +311,7 @@ MoeStats MoE::forward(int m, int topk, const float* x, const int32_t* ids, const
         for (const auto& node : impl_->nodes) {
             const auto& w = node.experts[e];
             for (const auto* p : {&w.gate, &w.up, &w.down})
-                stats.streamed_weight_bytes += p->values.size() + p->scales.size() * sizeof(uint16_t);
+                stats.streamed_weight_bytes += p->values.size() + p->scales.size();
         }
     }
     // Gather each expert's activations once, shared by all NUMA shards.
@@ -367,11 +367,97 @@ MoeStats MoE::forward(int m, int topk, const float* x, const int32_t* ids, const
     return stats;
 }
 
+std::vector<int64_t> MoE::packed_layout() const {
+    std::vector<int64_t> result;
+    int64_t offset = 0;
+    const int64_t h = config().hidden, inter = config().intermediate;
+    for (const auto& node : impl_->nodes) {
+        for (int projection = 0; projection < 3; ++projection) {
+            const int64_t n = projection < 2 ? node.width : h;
+            const int64_t k = projection < 2 ? h : node.width;
+            const int64_t values = ((n + 7) / 8) * (k / 32) * 128;
+            const int64_t scales = ((n + 7) / 8) * (k / 32) * 8;
+            const int64_t base = projection < 2 ? (projection * inter + node.offset) * h : node.offset;
+            result.insert(result.end(), {n, k, offset, offset + values, projection < 2 ? 0 : 1,
+                                          base, projection < 2 ? h : inter});
+            offset += values + scales;
+        }
+    }
+    return result;
+}
+
+void MoE::copy_expert_packed(int expert, uint8_t* output, size_t bytes) const {
+    export_expert(expert, output, bytes, false);
+}
+
+void MoE::copy_expert_packed_npu(int expert, uint8_t* output, size_t bytes) const {
+    export_expert(expert, output, bytes, true);
+}
+
+void MoE::export_expert(int expert, uint8_t* output, size_t bytes, bool npu_layout) const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (expert < 0 || expert >= config().experts || output == nullptr)
+        throw std::invalid_argument("invalid MXFP4 packed expert destination/id");
+    const auto layout = packed_layout();
+    const size_t last = layout.size() - 7;
+    const size_t required = size_t(layout[last + 3] + ((layout[last] + 7) / 8) * (layout[last + 1] / 32) * 8);
+    if (bytes != required) throw std::invalid_argument("MXFP4 packed destination size mismatch");
+    for (const auto& node : impl_->nodes)
+        if (!node.experts[expert].loaded) throw std::invalid_argument("MXFP4 expert not loaded");
+    std::vector<std::future<void>> futures;
+    futures.reserve(impl_->nodes.size());
+    std::exception_ptr error;
+    try {
+        for (size_t index = 0; index < impl_->nodes.size(); ++index) {
+            const auto* node = &impl_->nodes[index];
+            futures.push_back(node->executor->launcher->submit([&, node, index] {
+                const auto& weight = node->experts[expert];
+                const PackedWeights* projections[] = {&weight.gate, &weight.up, &weight.down};
+                node->executor->pool->execute_per_thread(node->threads, [&](int tid) {
+                    for (int p = 0; p < 3; ++p) {
+                        const auto& packed = *projections[p];
+                        if (npu_layout) {
+                            // Align panel ranges so scale writes never false-share
+                            // 64-byte lines, including down K=576 NUMA shards.
+                            const size_t alignment = 8 / std::gcd(packed.k / 32, 8);
+                            const size_t panels = (size_t(packed.n) + 7) / 8;
+                            const size_t chunks = (panels + alignment - 1) / alignment;
+                            const size_t begin = std::min(panels, chunks * tid / node->threads * alignment);
+                            const size_t end = std::min(panels, chunks * (tid + 1) / node->threads * alignment);
+                            repack_npu_panels(packed, output + layout[(index*3+p)*7+2],
+                                             output + layout[(index*3+p)*7+3], begin, end);
+                            continue;
+                        }
+                        auto copy = [&](const auto& source, int field) {
+                            const size_t lines = (source.size() + 63) / 64;
+                            const size_t begin = std::min(source.size(), lines * tid / node->threads * 64);
+                            const size_t end = std::min(source.size(), lines * (tid + 1) / node->threads * 64);
+                            if (end > begin) std::memcpy(output + layout[(index * 3 + p) * 7 + field] + begin,
+                                                       source.data() + begin, end - begin);
+                        };
+                        copy(packed.values, 2); copy(packed.scales, 3);
+                    }
+                });
+            }));
+        }
+    } catch (...) {
+        error = std::current_exception();
+    }
+    for (auto& future : futures) {
+        try {
+            future.get();
+        } catch (...) {
+            if (!error) error = std::current_exception();
+        }
+    }
+    if (error) std::rethrow_exception(error);
+}
+
 size_t MoE::packed_bytes() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     size_t result = 0;
     for (const auto& node : impl_->nodes) for (const auto& e : node.experts)
-        for (const auto* p : {&e.gate, &e.up, &e.down}) result += p->values.size() + p->scales.size() * 2;
+        for (const auto* p : {&e.gate, &e.up, &e.down}) result += p->values.size() + p->scales.size();
     return result;
 }
 }  // namespace mxfp4

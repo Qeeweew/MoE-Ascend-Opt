@@ -8,6 +8,12 @@
 2026-10-27 下一步专项见 [CED 与 bounded replay 实施方案](../docs/design/deepseek_v41_prefill_optimizations.md)。
 CED已接通NPU eager prefill，启动脚本默认开启；同进程零缓存命中的TTFT对照为1.81348倍。
 请求私有SWA与encoder replay尚未接入；后续按该顺序实施并分别验收。
+NPU流式MXFP4 prefill已实现并通过独立验证，激活留NPU、只传活跃专家，默认行数阈值8192；
+单字节scale和4bit权重保留CPU压缩格式，所有层共享有界workspace。
+pinned ring已绑定物理NPU对应NUMA并验证页归属；CPU worker将压缩panel在普通内存中重排后
+连续拷入ring，NPU直接INT4 Cast并广播scale，消除原设备布局Gather。
+每专家一次C++提交减少host开销；设备trace证实重叠改善，仍有传输空隙，未宣称充分重叠。
+新路径server与质量尚未验收，部署显式开启；见[接口与实测](docs/mxfp4_prefill.md)。
 部署和质量边界见[部署指南](../docs/deepseek_v41.md)。本文其他章节保留原算子阶段安排。
 
 ## 精度与资源合同
@@ -18,7 +24,7 @@ CED已接通NPU eager prefill，启动脚本默认开启；同进程零缓存命
 | Indexer Q/K | INT8；QLI head weight / Q scale / K scale ABI 为 FP16 |
 | Engram | 主机 E4M3FN + E8M0 压缩存储，命中行解码 BF16 |
 | shared experts | 独立 NPU BF16 |
-| routed experts | CPU packed MXFP4×INT8；激活每32元素一个 FP32 scale |
+| routed experts | 主机packed MXFP4；CPU激活group32 INT8/FP32 scale；可选大prefill走NPU BF16 |
 | 其余 FP8 计算 | BF16 替代；必要 FP32 统计、累加和状态保留 |
 
 40层、hidden5120、FFN2304、384 routed / top6、shared1、clamp10。
@@ -42,7 +48,8 @@ CPU TP 为内部 NUMA 分片和 FP32 规约，默认4 NUMA×20 worker，与 HCCL
 
 CED cut=21：层0..20全长 prefill，层21..39按请求取最后≤128行；decode/verify 仍跑40层。
 切点依据最后 KV source；保留全长 KV、tail 映射及 mHC pending，不能仅截 hidden。
-NPU Graph 保持开启；权重/cache/workspace 地址稳定；forward 不进行 JIT 或 host readback。
+NPU Graph 保持开启；权重/cache/workspace 地址稳定；forward 不进行 JIT。
+流式eager MoE只回读有界expert counts/有效性标记，不回读激活；decode/verify仍使用CPU Graph。
 
 ## 算子分工与验收
 
@@ -56,7 +63,7 @@ NPU Graph 保持开启；权重/cache/workspace 地址稳定；forward 不进行
   已使用 AscendFlow 改写，通用 `store_index` 与 GM→UB `valid_rows` 在独立 worktree 完成；动态行数相关173项回归及实机/Graph验证通过。
   保留 Ascend C 版本用于显式正确性/性能对照，不作隐式 fallback。
 
-三个 subagent 按物理卡分离实现与自测，主代理统一构建并在独立 NPU6 复验。
+早期算子由并行代理实现；当前按用户要求由主代理独立实现与自测，设备测试显式绑定物理卡。
 每项覆盖真实 shape/dtype/layout/scale/clamp、独立 CPU 参考、小 batch（含6）、较大 batch、
 边界/空输入/尾部、alias/canary、非默认 stream 以及更新输入的 Graph replay。
 新串联覆盖 compressor→RoPE/quant/QLI→attention、mHC→shared/router→post/head、

@@ -92,7 +92,7 @@ void bench(int n, int k, int sets, std::mt19937& rng) {
     }
     std::cout << "{\"kind\":\"weight_pack\",\"N\":" << n << ",\"K\":" << k
               << ",\"mean_ms\":" << pack_seconds / sets * 1e3
-              << ",\"packed_bytes\":" << weights[0].values.size() + weights[0].scales.size() * 2 << "}\n";
+              << ",\"packed_bytes\":" << weights[0].values.size() + weights[0].scales.size() << "}\n";
     for (int m : {1, 2, 4, 8, 16, 32}) {
         std::vector<float> input(size_t(m) * k), output(size_t(m) * n);
         for (auto& v : input) v = float(int(rng() % 2001) - 1000) / 997;

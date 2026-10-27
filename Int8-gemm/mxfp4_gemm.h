@@ -65,10 +65,10 @@ struct PackedWeights {
     // [ceil(N/8), K/32, 4 K8 steps, 8 columns, 4 bytes].
     // Byte j packs codes k=j (low nibble) and k=j+4 (high nibble).
     detail::PackedWeightVector<uint8_t> values;
-    // [ceil(N/8), K/32, 8]. Exact BF16 representation of 2^(E8M0-128),
-    // absorbing the doubled E2M1 lookup table's factor of 1/2 at pack time.
-    // This converts scales only; weights remain four bits per element.
-    detail::PackedWeightVector<uint16_t> scales;
+    // [ceil(N/8), K/32, 8]. One-byte lossless encoding ROR8(E8M0+22, 1).
+    // The biased SDOT kernel shuffles its bits directly into FP32 lanes;
+    // other kernels invert the byte encoding in registers. No expanded scales.
+    detail::PackedWeightVector<uint8_t> scales;
 };
 
 struct PackedActivations {
@@ -100,6 +100,13 @@ PackedWeights allocate_packed_weights(int n, int k);
 bool pack_weight_panels(PackedWeights& out, const uint8_t* values,
                         const uint8_t* scales, int value_stride, int scale_stride,
                         size_t panel_begin, size_t panel_end);
+
+// Same byte count, staging-only NPU layout: compact 8x1024 tiles (partial K
+// tiles are unpadded), row-major adjacent-nibble pairs and uint8 E8M0-1 scales.
+// Writes disjoint groups of eight rows;
+// never expands weights or changes the resident CPU SDOT representation.
+void repack_npu_panels(const PackedWeights& source, uint8_t* values, uint8_t* scales,
+                       size_t panel_begin, size_t panel_end);
 
 // Finite FP32 activations, lda >= K, no batch size limit. Zero blocks use scale 0.
 PackedActivations quantize_activations(int m, int k, const float* a, int lda);

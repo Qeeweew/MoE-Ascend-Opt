@@ -71,3 +71,59 @@ g++ -O3 -Wall -Wextra -std=c++17 -march=armv8.2-a+dotprod -pthread \
 原始计时、全部绑核 CPU ID 和页面抽样结果：
 本地实验记录（保存在`runs/`，不随文档提交）。
 MoE 基准：[mxfp4_cpu_moe.md](mxfp4_cpu_moe.md)。
+
+## Pinned H2D 的 NUMA 对照（2026-10-27）
+
+`npu-smi info -t topo` 给出本机物理卡的CPU亲和范围：
+NPU0/1→144–167（NUMA6），NPU2/3→96–119（NUMA4），
+NPU4/5→0–23（NUMA0），NPU6/7→48–71（NUMA2）。逻辑设备0不等于NUMA0。
+
+每个配置使用独立进程；runtime及提交线程先在固定CPU节点初始化，再以
+`mmap + MPOL_BIND` 分配并首次写入指定节点，随后用
+`aclrtHostRegisterV2(MAPPED|PINNED)` 注册，确认`tensor.is_pinned()`。
+每个buffer在注册前后各均匀抽样1024页，`numa_move_pages`全部命中指定节点。
+Torch默认`pin_memory=True`由驱动映射，页查询返回`EFAULT`；不能据此宣称它服从普通内存策略。
+
+3个host/device slot循环，预热4遍，每轮至少传1GiB，7轮中位数。
+数据大小18,800,640 bytes对应一个H5120/I2304压缩专家；另测64/256MiB。
+表中为NPU event区间内的有效GB/s，墙钟值一并记录；不含分配、注册、首次写入及验证回读。
+期间没有server、MoE/GEMM或其他本任务负载。
+
+物理NPU5，提交线程始终在NUMA0：
+
+| pinned页所在NUMA | 单专家18.8MB GB/s | 64MiB GB/s | 256MiB GB/s |
+|---:|---:|---:|---:|
+| 0，本地 | 25.09 | 24.14 | 24.39 |
+| 1，同socket另一节点 | 24.60 | 23.73 | 24.04 |
+| 2，远端 | 18.98 | 21.87 | 22.18 |
+| 3，远端 | 22.39 | 21.60 | 21.40 |
+| 4，远端 | 21.64 | 22.12 | 21.68 |
+| 5，远端 | 21.55 | 21.55 | 21.43 |
+| 6，远端 | 22.25 | 21.68 | 21.58 |
+| 7，远端 | 21.35 | 21.51 | 21.49 |
+
+物理NPU0，分别固定内存和提交线程以区分两者影响：
+
+| 提交CPU节点 | pinned页节点 | 单专家18.8MB GB/s | 256MiB GB/s |
+|---:|---:|---:|---:|
+| 6，本地 | 6，本地 | 23.80 | 24.10 |
+| 6，本地 | 7，同socket | 23.68 | 23.91 |
+| 6，本地 | 0，远端 | 22.53 | 21.56 |
+| 6，本地 | 1，远端 | 22.12 | 21.68 |
+| 0，远端 | 6，本地 | 23.96 | 24.39 |
+| 0，远端 | 0，远端 | 22.26 | 21.61 |
+
+NPU0的256MiB本地内存比远端约快12%；只移动提交线程，带宽差异约1%，处于本次波动范围。
+NPU5单专家尺寸的本地相对不同远端约快12–32%；同socket另一节点仅差约2%。
+这证明pinned物理页归属影响纯H2D，不证明现有Torch驱动分配实际落在何处，
+也不能把纯传输差距直接外推到含4×20 NUMA worker写入、AIV和Cube的完整流水线。
+
+```bash
+python -m deepseek_v4_1_kernels.benchmarks.pinned_h2d \
+  --physical 5 --cpu-node 0 --memory-nodes 0 1 2 3 4 5 6 7 \
+  --output deepseek_v4_1_kernels/runs/mxfp4_prefill/pinned_h2d_numa.json
+python -m deepseek_v4_1_kernels.benchmarks.pinned_h2d \
+  --physical 0 --cpu-node 6 --memory-nodes 6 7 0 1 --bytes 18800640 268435456
+```
+
+CPU绑定与内存策略仅作用于测试子进程，不更改系统配置。原始记录保留在忽略的`runs/`。

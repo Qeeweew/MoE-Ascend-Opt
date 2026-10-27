@@ -44,7 +44,13 @@ public:
     MoeStats forward(int m, int topk, const float* x, const int32_t* ids,
                      const float* routing_weights, float* output) const;
     size_t packed_bytes() const;
+    // Per-shard projections: N,K,value offset,scale offset,destination,
+    // destination element offset,destination row stride. One expert, no expansion.
+    std::vector<int64_t> packed_layout() const;
+    void copy_expert_packed(int expert, uint8_t* output, size_t bytes) const;
+    void copy_expert_packed_npu(int expert, uint8_t* output, size_t bytes) const;
 private:
+    void export_expert(int expert, uint8_t* output, size_t bytes, bool npu_layout) const;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

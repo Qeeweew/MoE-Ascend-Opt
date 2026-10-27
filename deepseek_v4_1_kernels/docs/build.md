@@ -75,7 +75,7 @@ build/af/c2/sparse_mla.so
   分页与选行为 `attention_gather.py`；普通与 draft SWA 在同一个 `swa.py` 中，
   共用 softmax/归一化 helper。构建依赖本地算子源码和 AscendFlow 编译器，
   不导入 `AscendFlow/examples`。来源见 `ascendflow_ops/SPARSE_ATTENTION_SOURCE.json`。
-- 原生当前12个独立组件：engram、qli、schedule、engram_ops、position_quant、compressor、mhc、draft_window、router、ced、fp8_weight、dspark_schedule。QLI只编所需arch22实例，不拉起vLLM/Torch extension；native draft_window仅显式对照，主接口使用AscendFlow。
+- 原生当前13个独立组件：engram、qli、schedule、engram_ops、position_quant、compressor、mhc、draft_window、router、ced、fp8_weight、dspark_schedule、mxfp4_prefill。QLI只编所需arch22实例，不拉起vLLM/Torch extension；native draft_window仅显式对照，主接口使用AscendFlow。
 - C0/C1/C2虽共用helper，但语义不同，分别生成artifact；RMS/SwiGLU的M是runtime维度，
   不为M1..8/128/2048分别编一遍。
 - 默认并发2，控制CANN编译进程和solver的CPU/内存竞争；不要同时启动多个各自jobs=2的
@@ -130,7 +130,7 @@ ASCEND_RT_VISIBLE_DEVICES=6 ASCEND_DEVICE_ID=0 \
 
 ## 扩展算子库
 
-native12组件和AscendFlow12个默认入口使用相同的内容缓存与稳定产物发布策略。
+native13组件和AscendFlow12个默认入口使用相同的内容缓存与稳定产物发布策略。
 额外shape仅构建需要的入口；mHC/dense/wo_a/elementwise的M均是runtime维，不对M1..8单独编译。
 BF16 dense支持显式FP32输出用于C2 projection或router logits；wo_a默认8组4096→1024。
 draft_window只特化B/S/物理pages/table列数，cu/length/table值是设备输入；超出容量明确返回负状态。

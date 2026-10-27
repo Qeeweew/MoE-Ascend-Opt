@@ -11,6 +11,9 @@ namespace {
 
 alignas(16) constexpr int8_t fp4_lut[16] = {
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+alignas(16) constexpr uint8_t scale_shuffle[32] = {
+    255, 255, 0, 0, 255, 255, 1, 1, 255, 255, 2, 2, 255, 255, 3, 3,
+    255, 255, 4, 4, 255, 255, 5, 5, 255, 255, 6, 6, 255, 255, 7, 7};
 
 #define MX_ZERO_OUT \
     "movi v0.4s, #0\n" "movi v1.4s, #0\n" "movi v2.4s, #0\n" "movi v3.4s, #0\n" \
@@ -21,7 +24,19 @@ alignas(16) constexpr int8_t fp4_lut[16] = {
 #define MX_CLOBBERS \
     "cc", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", \
     "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", \
-    "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28"
+    "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31"
+// Invert ROR8(E+22,1), modulo 256, for the general finite-exponent path.
+#define MX_RAW_E8M0 \
+    "shl v18.8b, v26.8b, #1\n" "ushr v26.8b, v26.8b, #7\n" \
+    "orr v26.8b, v26.8b, v18.8b\n" "sub v26.8b, v26.8b, v31.8b\n"
+// Input lanes hold raw E8M0 << 23. E>=2 becomes (E-1)<<23; E=0/1
+// becomes the exact FP32 subnormal (E+1)<<21. All conversion stays in registers.
+#define MX_HALF_SCALE(REG) \
+    "cmhs v18.4s, v29.4s, v" #REG ".4s\n" \
+    "ushr v19.4s, v" #REG ".4s, #2\n" \
+    "sub v" #REG ".4s, v" #REG ".4s, v29.4s\n" \
+    "add v19.4s, v19.4s, v30.4s\n" \
+    "bit v" #REG ".16b, v19.16b, v18.16b\n"
 #define MX_DECODE8 \
     "and v20.16b, v18.16b, v17.16b\n" "ushr v22.16b, v18.16b, #4\n" \
     "and v21.16b, v19.16b, v17.16b\n" "ushr v23.16b, v19.16b, #4\n" \
@@ -44,11 +59,13 @@ alignas(16) constexpr int8_t fp4_lut[16] = {
 template<int R>
 __attribute__((noinline))
 void tile_rx8_sdot(int groups, const int8_t* a, const float* as,
-                   const uint8_t* b, const uint16_t* bs, float* c, int ldc) {
+                   const uint8_t* b, const uint8_t* bs, float* c, int ldc) {
     static_assert(R >= 1 && R <= 4, "invalid MXFP4 microkernel row count");
     const intptr_t stride = intptr_t(ldc) * sizeof(float);
     asm volatile(
         "ldr q16, [%[lut]]\n" "movi v17.16b, #15\n"
+        "movi v29.4s, #0x80, lsl #16\n" "movi v30.4s, #0x20, lsl #16\n"
+        "movi v31.8b, #22\n"
         MX_ZERO_OUT
         "1:\n"
         "prfm pldl1keep, [%[b], #1024]\n" "prfm pldl1keep, [%[b], #1088]\n"
@@ -82,8 +99,10 @@ void tile_rx8_sdot(int groups, const int8_t* a, const float* as,
         "ldr s28, [%[as]], #4\n"
         ".elseif %c[rows] == 2\n" "ldr d28, [%[as]], #8\n"
         ".else\n" "ldr q28, [%[as]], #16\n" ".endif\n"
-        "ldr q26, [%[bs]], #16\n"
+        "ldr d26, [%[bs]], #8\n" MX_RAW_E8M0
+        "ushll v26.8h, v26.8b, #7\n"
         "shll2 v27.4s, v26.8h, #16\n" "shll v26.4s, v26.4h, #16\n"
+        MX_HALF_SCALE(26) MX_HALF_SCALE(27)
         MX_SCALE4(0, 1, 8, 9, 0)
         ".if %c[rows] > 1\n" MX_SCALE4(2, 3, 10, 11, 1) ".endif\n"
         ".if %c[rows] > 2\n" MX_SCALE4(4, 5, 12, 13, 2) ".endif\n"
@@ -100,25 +119,29 @@ void tile_rx8_sdot(int groups, const int8_t* a, const float* as,
 #define MX_BIAS_SCALE4(OUT0, OUT1, DOT0, DOT1, LANE) \
     "fsub v" #DOT0 ".4s, v" #DOT0 ".4s, v26.4s\n" \
     "fsub v" #DOT1 ".4s, v" #DOT1 ".4s, v27.4s\n" \
-    "fmla v" #OUT0 ".4s, v" #DOT0 ".4s, v28.s[" #LANE "]\n" \
-    "fmla v" #OUT1 ".4s, v" #DOT1 ".4s, v28.s[" #LANE "]\n"
+    "fmla v" #OUT0 ".4s, v" #DOT0 ".4s, v24.s[" #LANE "]\n" \
+    "fmla v" #OUT1 ".4s, v" #DOT1 ".4s, v24.s[" #LANE "]\n"
 
 template<int R>
 __attribute__((noinline))
 void tile_rx8_bias_sdot(int groups, const int8_t* a, const float* as,
-                   const uint8_t* b, const uint16_t* bs, float* c, int ldc) {
+                   const uint8_t* b, const uint8_t* bs, float* c, int ldc) {
     static_assert(R >= 1 && R <= 4, "invalid MXFP4 microkernel row count");
     const intptr_t stride = intptr_t(ldc) * sizeof(float);
     asm volatile(
         "ldr q16, [%[lut]]\n" "movi v17.16b, #15\n"
-        "movi v31.4s, #0xbc, lsl #16\n" "shl v31.4s, v31.4s, #4\n"
+        // Encoded bytes contain the exponent of T=1.5*2^(E-105), rotated
+        // so TBL and BIF can place it directly into FP32 without widening.
+        "ldp q29, q28, [%[scale_indices]]\n"
+        "movi v30.4s, #0x80, lsl #16\n" "orr v30.4s, #0x7f, lsl #24\n"
+        "movi v31.4s, #0x40, lsl #16\n"
         MX_ZERO_OUT
         "1:\n"
         "prfm pldl1keep, [%[b], #1024]\n" "prfm pldl1keep, [%[b], #1088]\n"
-        "prfm pldl1keep, [%[bs], #128]\n"
-        "ldr q26, [%[bs]], #16\n"
-        "shll2 v27.4s, v26.8h, #16\n" "shll v26.4s, v26.4h, #16\n"
-        "add v26.4s, v26.4s, v31.4s\n" "add v27.4s, v27.4s, v31.4s\n"
+        "prfm pldl1keep, [%[bs], #64]\n"
+        "ldr d26, [%[bs]], #8\n"
+        "tbl v27.16b, {v26.16b}, v28.16b\n" "tbl v26.16b, {v26.16b}, v29.16b\n"
+        "bif v26.16b, v31.16b, v30.16b\n" "bif v27.16b, v31.16b, v30.16b\n"
         "mov v8.16b, v26.16b\n" "mov v9.16b, v27.16b\n"
         ".if %c[rows] == 1\n" "movi v10.4s, #0\n" "movi v11.4s, #0\n"
         ".else\n" "mov v10.16b, v26.16b\n" "mov v11.16b, v27.16b\n" ".endif\n"
@@ -146,9 +169,9 @@ void tile_rx8_bias_sdot(int groups, const int8_t* a, const float* as,
         ".endr\n"
         ".if %c[rows] == 1\n"
         "add v8.4s, v8.4s, v10.4s\n" "add v9.4s, v9.4s, v11.4s\n"
-        "ldr s28, [%[as]], #4\n"
-        ".elseif %c[rows] == 2\n" "ldr d28, [%[as]], #8\n"
-        ".else\n" "ldr q28, [%[as]], #16\n" ".endif\n"
+        "ldr s24, [%[as]], #4\n"
+        ".elseif %c[rows] == 2\n" "ldr d24, [%[as]], #8\n"
+        ".else\n" "ldr q24, [%[as]], #16\n" ".endif\n"
         MX_BIAS_SCALE4(0, 1, 8, 9, 0)
         ".if %c[rows] > 1\n" MX_BIAS_SCALE4(2, 3, 10, 11, 1) ".endif\n"
         ".if %c[rows] > 2\n" MX_BIAS_SCALE4(4, 5, 12, 13, 2) ".endif\n"
@@ -159,7 +182,7 @@ void tile_rx8_bias_sdot(int groups, const int8_t* a, const float* as,
         ".if %c[rows] > 2\n" "add %[c], %[c], %[stride]\n" "stp q4, q5, [%[c]]\n" ".endif\n"
         ".if %c[rows] > 3\n" "add %[c], %[c], %[stride]\n" "stp q6, q7, [%[c]]\n" ".endif\n"
         : [a] "+&r"(a), [as] "+&r"(as), [b] "+&r"(b), [bs] "+&r"(bs), [g] "+&r"(groups), [c] "+&r"(c)
-        : [lut] "r"(fp4_lut), [stride] "r"(stride), [rows] "i"(R) : MX_CLOBBERS, "v31");
+        : [lut] "r"(fp4_lut), [scale_indices] "r"(scale_shuffle), [stride] "r"(stride), [rows] "i"(R) : MX_CLOBBERS);
 }
 
 #undef MX_BIAS_SCALE4
@@ -178,7 +201,7 @@ void tile_rx8_bias_sdot(int groups, const int8_t* a, const float* as,
 template<int R, bool Biased>
 __attribute__((noinline))
 void tile_rx4_sdot(int groups, const int8_t* a, const float* as,
-                  const uint8_t* b, const uint16_t* bs, float* c, int ldc) {
+                  const uint8_t* b, const uint8_t* bs, float* c, int ldc) {
     static_assert(R >= 5 && R <= 8, "invalid MXFP4 microkernel row count");
     const auto* a4 = a + size_t(groups) * 128;
     const auto* as4 = as + size_t(groups) * 4;
@@ -186,14 +209,19 @@ void tile_rx4_sdot(int groups, const int8_t* a, const float* as,
     asm volatile(
         "ldr q16, [%[lut]]\n" "movi v17.16b, #15\n"
         ".if %c[bias]\n"
-        "movi v31.4s, #0xbc, lsl #16\n" "shl v31.4s, v31.4s, #4\n"
+        "ldr q29, [%[scale_indices]]\n"
+        "movi v30.4s, #0x80, lsl #16\n" "orr v30.4s, #0x7f, lsl #24\n"
+        "movi v31.4s, #0x40, lsl #16\n"
+        ".else\n"
+        "movi v29.4s, #0x80, lsl #16\n" "movi v30.4s, #0x20, lsl #16\n"
+        "movi v31.8b, #22\n"
         ".endif\n"
         MX_ZERO_OUT
         "1:\n"
-        "prfm pldl1keep, [%[b], #1024]\n" "prfm pldl1keep, [%[bs], #128]\n"
+        "prfm pldl1keep, [%[b], #1024]\n" "prfm pldl1keep, [%[bs], #64]\n"
         ".if %c[bias]\n"
-        "ldr d26, [%[bs]], #16\n" "shll v26.4s, v26.4h, #16\n"
-        "add v26.4s, v26.4s, v31.4s\n"
+        "ldr s26, [%[bs]], #8\n"
+        "tbl v26.16b, {v26.16b}, v29.16b\n" "bif v26.16b, v31.16b, v30.16b\n"
         "mov v8.16b, v26.16b\n" "mov v9.16b, v26.16b\n"
         "mov v10.16b, v26.16b\n" "mov v11.16b, v26.16b\n"
         "mov v12.16b, v26.16b\n"
@@ -229,7 +257,10 @@ void tile_rx4_sdot(int groups, const int8_t* a, const float* as,
         ".endif\n"
         ".endr\n"
         ".if !%c[bias]\n"
-        "ldr d26, [%[bs]], #16\n" "shll v26.4s, v26.4h, #16\n"
+        "ldr s26, [%[bs]], #8\n" MX_RAW_E8M0
+        "ushll v26.8h, v26.8b, #7\n"
+        "shll v26.4s, v26.4h, #16\n"
+        MX_HALF_SCALE(26)
         ".endif\n"
         "ldr q27, [%[as]], #16\n"
         ".if %c[rows] == 5\n" "ldr s28, [%[as4]], #4\n"
@@ -257,8 +288,8 @@ void tile_rx4_sdot(int groups, const int8_t* a, const float* as,
 #undef MX_STORE_ROW
         : [a] "+&r"(a), [a4] "+&r"(a4), [as] "+&r"(as), [as4] "+&r"(as4), [b] "+&r"(b),
           [bs] "+&r"(bs), [g] "+&r"(groups), [c] "+&r"(c)
-        : [lut] "r"(fp4_lut), [stride] "r"(stride), [rows] "i"(R), [bias] "i"(Biased ? 1 : 0)
-        : MX_CLOBBERS, "v31");
+        : [lut] "r"(fp4_lut), [scale_indices] "r"(scale_shuffle), [stride] "r"(stride), [rows] "i"(R), [bias] "i"(Biased ? 1 : 0)
+        : MX_CLOBBERS);
 }
 
 #undef MX_ZERO_OUT
@@ -270,5 +301,7 @@ void tile_rx4_sdot(int groups, const int8_t* a, const float* as,
 #undef MX_SCALE4
 #undef MX_DOT8
 #undef MX_SCALE8
+#undef MX_HALF_SCALE
+#undef MX_RAW_E8M0
 }  // namespace
 }  // namespace mxfp4

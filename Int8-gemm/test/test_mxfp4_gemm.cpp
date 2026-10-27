@@ -125,13 +125,24 @@ int main(int argc, char** argv) try {
                 ++cases;
             }
         }
-    // Every E2M1 code, both signs of zero, exponent endpoints including BF16
-    // subnormals, alternating signs and all-zero activation blocks.
-    for (uint8_t e : {0, 1, 2, 127, 128, 232, 233, 253, 254}) {
+    // Every E2M1 code and finite E8M0 exponent, including exact FP32
+    // subnormals, both signs of zero and the biased-kernel dispatch boundary.
+    for (int e = 0; e < 255; ++e) {
         std::vector<uint8_t> w(16 * 32 / 2), s(16, e);
         for (size_t i = 0; i < w.size(); ++i) w[i] = uint8_t((i % 16) * 17);
         for (int m = 1; m <= 16; ++m) {
             check(m, 16, 32, w, s, rng, true);
+            ++cases;
+        }
+    }
+    // Normal and subnormal scales in the same vector must select independently.
+    {
+        std::vector<uint8_t> w(32 * 32 / 2), s(32);
+        constexpr uint8_t exponents[] = {0, 1, 2, 111, 127, 232, 233, 254};
+        for (size_t j = 0; j < s.size(); ++j) s[j] = exponents[j % 8];
+        for (size_t j = 0; j < w.size(); ++j) w[j] = uint8_t((j % 16) * 17);
+        for (int m = 1; m <= 16; ++m) {
+            check(m, 32, 32, w, s, rng, true);
             ++cases;
         }
     }

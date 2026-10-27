@@ -53,4 +53,18 @@ struct MXFP4MoEHandle : torch::CustomClassHolder {
         return out;
     }
     int64_t packed_bytes() const { return int64_t(engine->packed_bytes()); }
+    std::vector<int64_t> packed_layout() const { return engine->packed_layout(); }
+    int64_t packed_npu_abi() const { return 3; }
+    void copy_expert_packed(int64_t expert, const at::Tensor& output) const {
+        TORCH_CHECK(expert >= 0 && expert < engine->config().experts, "invalid MXFP4 expert id");
+        TORCH_CHECK(output.device().is_cpu() && output.scalar_type() == at::kByte &&
+                    output.dim() == 1 && output.is_contiguous(), "packed output must be contiguous CPU uint8");
+        engine->copy_expert_packed(int(expert), output.mutable_data_ptr<uint8_t>(), output.numel());
+    }
+    void copy_expert_packed_npu(int64_t expert, const at::Tensor& output) const {
+        TORCH_CHECK(expert >= 0 && expert < engine->config().experts, "invalid MXFP4 expert id");
+        TORCH_CHECK(output.device().is_cpu() && output.scalar_type() == at::kByte &&
+                    output.dim() == 1 && output.is_contiguous(), "packed output must be contiguous CPU uint8");
+        engine->copy_expert_packed_npu(int(expert), output.mutable_data_ptr<uint8_t>(), output.numel());
+    }
 };

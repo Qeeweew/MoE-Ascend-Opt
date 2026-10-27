@@ -8,7 +8,7 @@
 
 - 主 attention、SWA、C1/C2 KV 为 BF16；Indexer K cache 保留 INT8。
 - Engram 主机表保持 FP8/E8M0 压缩，命中行解码为 BF16。
-- routed experts 保持 CPU 压缩 MXFP4 × group-32 INT8；shared expert 独立在 NPU 使用 BF16。
+- routed experts 在主机保持压缩 MXFP4，默认 CPU × group-32 INT8；可选 NPU 流式 BF16 prefill。shared expert 独立在 NPU 使用 BF16。
 - 默认 prefill chunk=8192，Radix 开启；DSpark target/draft NPU Graph 捕获 batch 1..8。
 - CED 默认在启动脚本中开启；encoder replay 尚未实现，显式请求会在加载前拒绝。
 
@@ -24,7 +24,7 @@ python -m moe_ascend_npu._install_pth install
 # 在服务停止后构建 CPU 扩展；运行中的库不要覆盖。
 cd Int8-gemm
 MAX_JOBS=2 ../deepseek_v4_1_kernels/.venv/bin/python setup.py build \
-  --build-base build/stream_first_touch --build-lib build/stream_first_touch/lib
+  --build-base build/mxfp4_prefill_submit --build-lib build/mxfp4_prefill_submit/lib
 cd ..
 
 # 独立算子组件先按构建指南准备，再生成部署桶。
@@ -60,12 +60,37 @@ DSV41_ENABLE_CED=0 ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/serve_dsv41.sh
 | `DSV41_ENABLE_CED` | `1`；设`0`关闭脚本默认CED |
 | `DSV41_PREFILL_CHUNK_SIZE` | `8192`；也可传`--chunked-prefill-size`，启动预检使用实际覆盖值 |
 | `NANOVLLM_TP_SIZE` / `NANOVLLM_TP_THREADS_PER_NODE` | `4` / `20`，CPU内部资源预算 |
-| `NANOVLLM_LIBRARY_DIR` | `Int8-gemm/build/stream_first_touch/lib`，拒绝误加载其他旧库 |
+| `NANOVLLM_LIBRARY_DIR` | `Int8-gemm/build/mxfp4_prefill_submit/lib`，预检单字节scale及packed export接口，拒绝误加载旧库 |
+| `MOE_DSV41_NPU_PREFILL` | `0`；设`1`使用NPU流式prefill，小行数和decode/verify继续CPU |
+| `DSV41_NPU_PREFILL_MIN_TOKENS` / `DSV41_NPU_PREFILL_TILE_ROWS` | `8192` / `1024`；按实际进入MoE的行数切换 |
+| `DSV41_NPU_PREFILL_NUMA_NODE` | `auto`；按物理卡拓扑放置pinned页，可显式指定NUMA节点；不改变CPU计算worker预算 |
+| `DSV41_PREFILL_DIR` | `deepseek_v4_1_kernels/build/mxfp4-prefill-repack`，只加载离线产物并核对ABI |
 | `DSV41_PYTHON` | `deepseek_v4_1_kernels/.venv/bin/python` |
 | `DSV41_MODEL_PATH` | 默认目标checkpoint目录 |
 | `DSV41_ATTENTION_DIR` / `DSV41_DRAFT_DIR` | 已离线构建的target/draft产物目录 |
 
 改变部署容量或chunk前先离线补齐对应桶。启动脚本在加载权重前检查产物和CPU库。
+
+NPU 流式 prefill 的独立数值、真实专家和原语 Graph 已验证；新路径未运行 server 验收，
+因此默认关闭。长请求可准备32K桶后显式开启，CED晚层尾部仍走CPU：
+
+```bash
+python -m deepseek_v4_1_kernels.build --components mxfp4_prefill \
+  --output deepseek_v4_1_kernels/build/mxfp4-prefill-repack --jobs 1
+deepseek_v4_1_kernels/.venv/bin/python scripts/prepare_dsv41.py \
+  --output deepseek_v4_1_kernels/build/sglang_dynamic_attention \
+  --batch 8 --chunked-prefill-size 32768 --enable-decoder-swa-bounded-replay --jobs 2
+MOE_DSV41_NPU_PREFILL=1 DSV41_PREFILL_CHUNK_SIZE=32768 \
+  ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/serve_dsv41.sh
+```
+
+独立 routed MoE 的8K/32K实测加速约2.55×/9.17×，不代表全模型TTFT收益。
+内存、数值和计时合同见[NPU prefill](../deepseek_v4_1_kernels/docs/mxfp4_prefill.md)。
+本机物理NPU0的近端NUMA为6，NPU5为0，不能把逻辑`npu:0`当成NUMA0。
+流式ring使用显式NUMA分配后注册，并抽样验证页归属；CPU预取用等大小NEON重排减少NPU转换。
+重排在worker普通内存按panel完成，再连续memcpy到pinned ring，避免分散的小写入。
+所有进入NPU的prefill采用同一重排布局；没有按token数量切换权重布局的策略。
+独立对照见[NUMA/H2D](numa_read_bandwidth.md)。
 
 Chat API按模型类型使用上游V4.1编码，启动参数包含`deepseekv41`工具解析器和
 `deepseek-v41`推理解析器。调用工具时客户端仍需传入`tools`，执行返回的工具调用并回传结果。

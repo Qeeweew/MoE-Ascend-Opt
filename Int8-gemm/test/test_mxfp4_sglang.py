@@ -210,9 +210,56 @@ def actual_layer(library, weights, x, ids, routing):
     print("PASS upstream FusedMoE constructor/CLI/dispatch/combine, CPU TP=1/2/4/8, single-NPU eager + Graph")
 
 
+def npu_prefill_method():
+    from deepseek_v4_1_kernels.runtime.mxfp4_prefill import PrefillTicket
+    from deepseek_v4_1_kernels.tests.references.mxfp4_prefill import reference as bf16_reference
+
+    with patch.dict(os.environ, {"MOE_DSV41_NPU_PREFILL": "1", "MOE_DSV41_910B": "1",
+            "MOE_DSV41_STREAM_EXPERTS": "1", "DSV41_NPU_PREFILL_MIN_TOKENS": "8",
+            "DSV41_NPU_PREFILL_TILE_ROWS": "64"}):
+        method=MXFP4OffloadMethod(cpu_tp_size=4)
+        method.threads_per_node=2
+        layer=torch.nn.Module()
+        method.create_weights(layer,3,256,384,torch.bfloat16)
+        method.create_moe_runner(layer,SimpleNamespace(activation="silu",is_gated=True,
+            apply_router_weight_on_input=False,swiglu_limit=10.))
+        weights=make_weights(e=3,h=256,i=384)
+        load_weights(method,layer,weights)
+        assert method.npu_prefill is not None
+        with patch.object(method.npu_prefill,"start",wraps=method.npu_prefill.start) as submit:
+            for rows,enabled in ((6,True),(33,False),(33,True)):
+                x=torch.randn(rows,256).bfloat16()
+                ids=torch.randint(0,3,(rows,6),dtype=torch.int32)
+                route=torch.rand(rows,6)/6
+                topk=SimpleNamespace(topk_ids=ids.npu(),topk_weights=route.npu())
+                ticket=method.start(x.npu(),topk,npu_prefill=enabled)
+                streamed=enabled and rows>=8
+                assert isinstance(ticket,PrefillTicket)==streamed
+                expected=(bf16_reference(x,ids,route,weights) if streamed
+                          else reference(x.float(),ids,route,weights))
+                compare(method.finish(ticket).cpu(),expected,f"prefill selector M={rows} flag={enabled}")
+            assert submit.call_count==1
+            x=torch.randn(8,256).bfloat16();ids=torch.randint(0,3,(8,6),dtype=torch.int32);route=torch.rand(8,6)/6
+            dx=x.npu();topk=SimpleNamespace(topk_ids=ids.npu(),topk_weights=route.npu())
+            method.finish(method.start(dx,topk))  # Prepare the CPU callback context.
+            torch.npu.synchronize()
+            graph=torch.npu.NPUGraph()
+            with torch.npu.graph(graph):
+                ticket=method.start(dx,topk,npu_prefill=True)
+                assert isinstance(ticket,tuple)
+                output=method.finish(ticket)
+            for _ in range(2):
+                x=torch.randn_like(x);dx.copy_(x)
+                graph.replay()
+                compare(output.cpu(),reference(x.float(),ids,route,weights),"prefill flag preserves CPU Graph replay")
+            assert submit.call_count==1
+    print("PASS streamed prefill loader/selector, small/CED/decode CPU fallback, capture and replay",flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path)
+    parser.add_argument("--npu-prefill", action="store_true", help="also qualify the streamed prefill method and CPU Graph fallback")
     args = parser.parse_args()
     torch.set_num_threads(1)
     load_library(args.library)
@@ -238,6 +285,8 @@ def main():
     print("PASS SGLang checkpoint loader: raw E8M0 bytes, gate/up order, CPU TP=1/2/4/8, full CPU reduction, released raw copies")
     if args.library and "nanovllm_ext" in args.library.name:
         actual_layer(args.library, weights, x, ids, routing)
+    if args.npu_prefill:
+        npu_prefill_method()
 
 
 if __name__ == "__main__":

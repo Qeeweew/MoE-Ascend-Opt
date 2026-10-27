@@ -22,7 +22,8 @@ AscendFlow 缺失能力暂用 Ascend C；小型通用编译器特性单独验证
 | draft window gather | AscendFlow；BF16分页搬运、整数有效长度发布；native仅显式对照 | 动态行数新版本：主代理173项编译器回归、15项通用DMA、52项gather与22项attention串联通过 |
 | draft noncausal attention | AscendFlow；128context+完整draft block、sink一次 | 主代理22项含single-request257/S512与变更输入Graph通过；future可见性辨别用例通过 |
 | DSpark verify预算 | Ascend C；严格FP32 survival、向量排名、position/request稳定平局、32B安全输出 | 主代理5469+30项通过；[接口](docs/dspark_schedule.md) |
-| CPU MXFP4 MoE | 既有packed4bit、group32激活、内部NUMA TP、4×20 worker | 本轮未修改；见外层CPU MoE文档 |
+| CPU MXFP4 MoE | packed4bit、单字节重编码scale、group32激活、内部NUMA TP、4×20 worker | GEMM/MoE/真实checkpoint验证见外层CPU MoE文档；新增有界packed export |
+| NPU 流式 MXFP4 MoE | NUMA注册pinned ring、CPU压缩panel分块重排写入、INT4直接Cast+幅值公式、scale广播、活跃专家BF16 GEMM | 全nibble/E0..254、真实3专家M1/6/33、ring/跨engine、原语及C++提交桥接Graph通过；8K/32K单MoE约2.55×/9.17×，server未验收；[合同](docs/mxfp4_prefill.md) |
 
 串联资格：
 

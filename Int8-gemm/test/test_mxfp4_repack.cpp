@@ -15,13 +15,14 @@ static mxfp4::PackedWeights reference(int n, int k, const uint8_t* w,
                                      const uint8_t* s, int ws, int ss) {
     auto out = mxfp4::allocate_packed_weights(n, k);
     std::fill(out.values.begin(), out.values.end(), 0);
-    std::fill(out.scales.begin(), out.scales.end(), 0);
+    std::fill(out.scales.begin(), out.scales.end(), 202);  // ROR8(127+22, 1).
     for (int row = 0; row < n; ++row)
         for (int g = 0; g < k / 32; ++g) {
             const uint8_t e = s[size_t(row) * ss + g];
             out.biased_dot_safe &= e >= 2 && e <= 232;
             const size_t group = size_t(row / 8) * (k / 32) + g;
-            out.scales[group * 8 + row % 8] = e < 2 ? uint16_t(0x20u << e) : uint16_t((e - 1u) << 7);
+            const uint8_t exponent = uint8_t(e + 22);
+            out.scales[group * 8 + row % 8] = uint8_t((exponent >> 1) | (exponent << 7));
             for (int kk = 0; kk < 32; ++kk) {
                 const uint8_t code = (w[size_t(row) * ws + g * 16 + kk / 2] >> (kk % 2 * 4)) & 15;
                 const size_t offset = group * 128 + (kk / 8) * 32 + (row % 8) * 4 + kk % 4;
@@ -76,7 +77,7 @@ static void byte_tests() {
                 // The production allocator leaves buffers uninitialized. Poison
                 // explicitly so missing stores (especially tails) are visible.
                 std::fill(parallel.values.begin(), parallel.values.end(), 0xa5);
-                std::fill(parallel.scales.begin(), parallel.scales.end(), 0x5a5a);
+                std::fill(parallel.scales.begin(), parallel.scales.end(), 0x5a);
                 uint8_t safe[4] = {};
                 pool.execute_per_thread(4, [&](int tid) {
                     const size_t panels = (size_t(n) + 7) / 8;
@@ -90,9 +91,26 @@ static void byte_tests() {
                     assert(actual->scales == expected.scales);
                     assert(actual->biased_dot_safe == expected.biased_dot_safe);
                 }
+                std::vector<uint8_t> nv(serial.values.size(), 0xa5), ns(serial.scales.size(), 0xa5);
+                pool.execute_per_thread(4, [&](int tid) {
+                    const size_t panels = (size_t(n) + 7) / 8;
+                    mxfp4::repack_npu_panels(serial, nv.data(), ns.data(), panels*tid/4, panels*(tid+1)/4);
+                });
+                for (size_t row = 0; row < (size_t(n)+7)/8*8; ++row) {
+                    for (int j = 0; j < k/2; ++j) {
+                        const int g=j/16, first=g/32*32, width=std::min(32,k/32-first);
+                        const size_t at=(row/8*(k/32)+first)*128+(row%8*width+g-first)*16+j%16;
+                        assert(nv[at] == (row < size_t(n) ? w[row*ws+j] : 0));
+                    }
+                    for (int j = 0; j < k/32; ++j) {
+                        const int first=j/32*32, width=std::min(32,k/32-first);
+                        const size_t at=(row/8*(k/32)+first)*8+row%8*width+j-first;
+                        assert(ns[at] == (row < size_t(n) ? uint8_t(s[row*ss+j]-1) : 126));
+                    }
+                }
                 ++cases;
             }
-    std::cout << "PASS " << cases << " serial/parallel byte-exact repack cases (tails, strides, extreme scales)\n";
+    std::cout << "PASS " << cases << " CPU/NPU byte-exact parallel repack cases (tails, strides, extreme scales)\n";
 }
 
 static void checkpoint_tests(const char* path) {
@@ -111,7 +129,7 @@ static void checkpoint_tests(const char* path) {
         const auto expected = reference(n, k, w, s, ws, ss);
         auto actual = mxfp4::allocate_packed_weights(n, k);
         std::fill(actual.values.begin(), actual.values.end(), 0xa5);
-        std::fill(actual.scales.begin(), actual.scales.end(), 0x5a5a);
+        std::fill(actual.scales.begin(), actual.scales.end(), 0x5a);
         uint8_t safe[4];
         pool.execute_per_thread(4, [&](int tid) {
             const size_t panels = (size_t(n) + 7) / 8;

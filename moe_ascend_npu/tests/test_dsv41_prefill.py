@@ -634,7 +634,7 @@ class CEDNPU(unittest.TestCase):
                     self.backend.exit_late_layer_tail(saved, fb)
 
 
-def server_cases(url, report_path, policy="ced"):
+def server_cases(url, report_path, policy="ced", chunk_size=8192):
     import importlib.util
     import time
     import math
@@ -693,7 +693,7 @@ def server_cases(url, report_path, policy="ced"):
         "speculative_algorithm", "cuda_graph_config", "disable_radix_cache", "internal_states")}
     assert info["enable_decoder_swa_bounded_replay"] == ced, f"server policy must be {policy}"
     assert not info["enable_encoder_swa_bounded_replay"], "encoder replay is not qualified here"
-    assert info["chunked_prefill_size"] == 8192
+    assert info["chunked_prefill_size"] == chunk_size
     assert info["speculative_algorithm"] == "DSPARK"
     assert not info["disable_radix_cache"]
 
@@ -769,10 +769,10 @@ def server_cases(url, report_path, policy="ced"):
             assert all(case["quality_smoke_matches"] for case in batch), batch
 
         http("/flush_cache")
-        long = prompt("Read the notes and answer with OK.", 8193)
-        cold = generate("cross_chunk_8193_cold", long, 4)
-        hot = generate("cross_chunk_8193_hot", long, 4)
-        assert hot["response"]["meta_info"]["cached_tokens"] == 8192, hot
+        long = prompt("Read the notes and answer with OK.", chunk_size + 1)
+        cold = generate(f"cross_chunk_{chunk_size + 1}_cold", long, 4)
+        hot = generate(f"cross_chunk_{chunk_size + 1}_hot", long, 4)
+        assert hot["response"]["meta_info"]["cached_tokens"] == chunk_size, hot
         report["cases"].extend((cold, hot))
         report["same_chunk_policy_long_output_ids_equal"] = cold["response"]["output_ids"] == hot["response"]["output_ids"]
         assert report["same_chunk_policy_long_output_ids_equal"], (cold, hot)
@@ -823,8 +823,9 @@ if __name__ == "__main__":
     parser.add_argument("--server-url")
     parser.add_argument("--report", type=Path)
     parser.add_argument("--server-policy", choices=("ced", "baseline"), default="ced")
+    parser.add_argument("--chunked-prefill-size", type=int, default=8192)
     options, remaining = parser.parse_known_args()
     if options.server_url:
-        server_cases(options.server_url, options.report, options.server_policy)
+        server_cases(options.server_url, options.report, options.server_policy, options.chunked_prefill_size)
     else:
         unittest.main(argv=[sys.argv[0], *remaining], verbosity=2)

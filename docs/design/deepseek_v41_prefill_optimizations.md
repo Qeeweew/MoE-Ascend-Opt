@@ -4,17 +4,20 @@ CED已接通NPU eager prefill，并完成局部回归和server对照。启动脚
 encoder SWA bounded replay尚未接入。部署、关闭方式、实测结果见
 [部署指南](../deepseek_v41.md)。本文件保留当前合同和后续实施边界。
 
-## 两种优化
+## Prefill 优化项
 
 | 机制 | 当前状态 | 目的 |
 |---|---|---|
 | CED，`--enable-decoder-swa-bounded-replay` | 已实现 | 最后KV source之后只计算每请求当前extend的尾部≤128行 |
 | Encoder SWA bounded replay | 未实现；当前明确拒绝开关 | 保留主KV/Indexer，通过有限重算恢复请求私有SWA窗口 |
+| NPU 流式 MXFP4 MoE | 已实现、独立验证；部署显式开启 | 激活留NPU，只传活跃专家的压缩权重并重叠H2D/解码/GEMM |
 
 CED本身不重放输入token；两者都与NPU Graph replay和workspace复用独立。
 当前固定单NPU910B、模型TP/EP=1、CPU NUMA TP4×20。主KV/SWA/C1/C2为BF16，
 Indexer K为INT8，Engram host表保留FP8/E8M0，shared experts使用NPU BF16。
 不修改官方SGLang/sgl-kernel-npu源码，decode/verify Graph保持开启。
+NPU MoE 的数值、缓冲复用和CPU/NPU临界点见
+[流式prefill合同](../../deepseek_v4_1_kernels/docs/mxfp4_prefill.md)。
 
 ## CED切点与行映射
 
