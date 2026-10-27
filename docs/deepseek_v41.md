@@ -59,6 +59,7 @@ DSV41_ENABLE_CED=0 ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/serve_dsv41.sh
 |---|---|
 | `DSV41_ENABLE_CED` | `1`；设`0`关闭脚本默认CED |
 | `DSV41_PREFILL_CHUNK_SIZE` | `8192`；也可传`--chunked-prefill-size`，启动预检使用实际覆盖值 |
+| `DSV41_MEM_FRACTION_STATIC` | `0.65`；为32K eager attention及Graph预留临时显存；原0.8在wo_a发生OOM |
 | `NANOVLLM_TP_SIZE` / `NANOVLLM_TP_THREADS_PER_NODE` | `4` / `20`，CPU内部资源预算 |
 | `NANOVLLM_LIBRARY_DIR` | `Int8-gemm/build/mxfp4_prefill_submit/lib`，预检单字节scale及packed export接口，拒绝误加载旧库 |
 | `MOE_DSV41_NPU_PREFILL` | `0`；设`1`使用NPU流式prefill，小行数和decode/verify继续CPU |

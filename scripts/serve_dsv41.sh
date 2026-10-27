@@ -16,6 +16,9 @@ export DSV41_DRAFT_DIR="${DSV41_DRAFT_DIR:-${DSV41_REPO_ROOT}/deepseek_v4_1_kern
 export DSV41_DRAFT_BATCH_CAPACITY="${DSV41_DRAFT_BATCH_CAPACITY:-8}"
 export DSV41_DRAFT_WINDOW_CAPACITY="${DSV41_DRAFT_WINDOW_CAPACITY:-256}"
 DSV41_PREFILL_CHUNK_SIZE="${DSV41_PREFILL_CHUNK_SIZE:-8192}"
+# 32K eager attention retains full Q/output and einsum layout copies. Reserve
+# ~21 GiB before Graph capture on 910B3; the 8K-era 0.8 setting OOMs at wo_a.
+DSV41_MEM_FRACTION_STATIC="${DSV41_MEM_FRACTION_STATIC:-0.65}"
 DSV41_ENABLE_CED="${DSV41_ENABLE_CED:-1}"
 case "${DSV41_ENABLE_CED}" in
     0|1) ;;
@@ -139,7 +142,7 @@ DSV41_LAUNCH_ARGS=( \
     --attention-backend dsv4 --cuda-graph-bs-decode 1 2 3 4 5 6 7 8 \
     --speculative-algorithm DSPARK --speculative-dspark-block-size 5 \
     --max-running-requests 8 \
-    --chunked-prefill-size "${DSV41_PREFILL_CHUNK_SIZE}" --mem-fraction-static 0.8 \
+    --chunked-prefill-size "${DSV41_PREFILL_CHUNK_SIZE}" --mem-fraction-static "${DSV41_MEM_FRACTION_STATIC}" \
     "${DSV41_PREFILL_FEATURE_ARGS[@]}" \
     --host 127.0.0.1 --port 31086 "${DSV41_FORWARD_ARGS[@]}" )
 
