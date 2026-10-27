@@ -95,6 +95,31 @@ NPU计时包括路由准备、CPU压缩panel重排及连续写入、H2D、解码
 CPU包括输入转换/量化、路由、计算和NUMA规约，未计CPU桥接的激活D2H/结果H2D。
 两者均不含加载checkpoint时的首次CPU格式repack。路由为合成均匀分布，不能外推真实请求分布。
 
+## 32K与活跃专家数
+
+仅重排和传输当前层、当前chunk的路由并集中count>0的专家。每个活跃专家的完整
+gate/up/down压缩权重和scale只传一次，1024路由行的计算分块复用已解码权重；
+下一个chunk重新统计并传输，当前没有跨chunk的常驻专家缓存。激活始终留在NPU。
+
+32K、top6并不表示整个chunk只需6个专家；不同token的路由并集可能覆盖几乎全部专家。
+前述server技术文本每层命中354–380 / 384，平均370.86，即全专家权重payload的96.58%；
+重复note文本仅命中41–150 / 384。未命中的专家不进行重排、H2D或GEMM。
+
+2026-10-27独立MoE对照：始终保留384个CPU专家，只改变路由并集为64或384；
+M32768/H5120/I2304/top6，共196608条路由，每种情况计算量相同。
+物理NPU0、pinned NUMA6、CPU TP4×20共80 worker、tile1024、expandable segments开启，
+预热后各3次中位数，无profiler：
+
+| 活跃 / 专家池 | 每层压缩权重H2D payload | NPU ms | 整个MoE有效TFLOPS |
+|---:|---:|---:|---:|
+| 64 / 384 | 1.121 GiB | 117.94 | 117.99 |
+| 384 / 384 | 6.724 GiB | 423.27 | 32.88 |
+
+TFLOPS按6×M×topk×H×I、FMA=2计算；耗时包含路由、CPU重排、H2D、解码、GEMM、
+SiLU和规约。这是合成round-robin路由的单层MoE测量，整模型结果见部署指南。
+可用`benchmarks/mxfp4_prefill.py --tokens 32768 --experts 384 --active-experts 64 384 --repeats 3`
+复测，CPU专家池大小保持不变；原始报告放忽略的`runs/`。
+
 ### 流水线的实测边界
 
 CPU先在普通内存完成压缩panel，再连续写入pinned ring，避免细碎写入降低H2D带宽。
