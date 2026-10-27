@@ -634,7 +634,7 @@ class CEDNPU(unittest.TestCase):
                     self.backend.exit_late_layer_tail(saved, fb)
 
 
-def server_cases(url, report_path, policy="ced", chunk_size=8192):
+def server_cases(url, report_path, policy="ced", chunk_size=32768):
     import importlib.util
     import time
     import math
@@ -688,7 +688,7 @@ def server_cases(url, report_path, policy="ced", chunk_size=8192):
 
     info = http("/server_info")
     report["server_config"] = {k: info.get(k) for k in (
-        "model_path", "device", "chunked_prefill_size", "max_running_requests",
+        "model_path", "device", "chunked_prefill_size", "mem_fraction_static", "max_running_requests",
         "enable_decoder_swa_bounded_replay", "enable_encoder_swa_bounded_replay",
         "speculative_algorithm", "cuda_graph_config", "disable_radix_cache", "internal_states")}
     assert info["enable_decoder_swa_bounded_replay"] == ced, f"server policy must be {policy}"
@@ -823,7 +823,7 @@ if __name__ == "__main__":
     parser.add_argument("--server-url")
     parser.add_argument("--report", type=Path)
     parser.add_argument("--server-policy", choices=("ced", "baseline"), default="ced")
-    parser.add_argument("--chunked-prefill-size", type=int, default=8192)
+    parser.add_argument("--chunked-prefill-size", type=int, default=32768)
     options, remaining = parser.parse_known_args()
     if options.server_url:
         server_cases(options.server_url, options.report, options.server_policy, options.chunked_prefill_size)

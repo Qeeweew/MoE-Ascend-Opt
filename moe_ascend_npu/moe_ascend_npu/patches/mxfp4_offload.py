@@ -350,10 +350,10 @@ class MXFP4OffloadMethod(FusedMoEMethodBase):
                     break
 
     def start(self, x, topk_output, *, npu_prefill=False):
-        """Submit packed CPU MoE, allowing following NPU kernels to overlap.
+        """Submit routed MoE before the independent BF16 shared expert.
 
-        Pair with finish on the same stream, after the independent BF16 shared
-        expert. Contexts and pinned buffers are retained for Graph replay.
+        Pair with finish on the same stream. Large eager prefill can stream
+        experts to NPU; CPU contexts retain stable buffers for Graph replay.
         """
         if self.handle is None:
             raise RuntimeError("MXFP4 CPU weights have not been processed")
