@@ -29,7 +29,7 @@ overflow 按 FP32 乘法后 BF16 RNE 输出。全部 256×256 编码组合与独
 ```python
 from deepseek_v4_1_kernels.ops.fp8_weight import FP8Weight
 
-op = FP8Weight(".../libdsv41_fp8_weight.so")
+op = FP8Weight(".../libdsv41_kernels.so")
 
 # 已有压缩 NPU raw-byte tensor：当前 stream 异步转换，可 capture/replay。
 op.convert(codes_u8_npu, scales_u8_npu, out=bf16_parameter)
@@ -43,7 +43,8 @@ parameter = op.load_cpu(codes_cpu, scales_cpu, staging_bytes=64 << 20)
 parameter = op.load_safetensors(
     "/mnt/models/DeepSeek-V4.1-Flash-1017",
     "layers.0.ffn.shared_experts.w1.weight",
-    chunk_rows=256, staging_bytes=2 << 20,
+    chunk_rows=256,
+    staging_bytes=2 << 20,
 )
 ```
 
@@ -83,7 +84,7 @@ E4M3/E8M0 用 512 项 FP32 LUT，字节经显式 Cast/ShiftLeft 后 Gather；4 �
 依据本地 asc-devkit 9.1 的 Cast/Gather/DataCopyPad、repeat geometry 和 TPipe events，
 未加入编译器扩展。跨 tile 维护真实 MTE2→V、V→MTE2、V→MTE3、MTE3→V 生命周期。
 
-原生组件名 `fp8_weight`，输出 `libdsv41_fp8_weight.so`，entry
+原生组件名 `fp8_weight`，输出 `libdsv41_kernels.so`，entry
 `dsv41_fp8_weight_launch`；交给统一 builder 做内容缓存和不覆盖的产物发布。
 
 ## 验证与性能基线
@@ -99,7 +100,7 @@ CPU FP8 typed views；weight/scale 分 shard；非默认 stream；Graph replay �
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=2 deepseek_v4_1_kernels/.venv/bin/python \
   -m deepseek_v4_1_kernels.tests.operators.test_fp8_weight \
-  --library deepseek_v4_1_kernels/build/fp8-weight-agent/libdsv41_fp8_weight.so \
+  --library deepseek_v4_1_kernels/build/fp8-weight-agent/libdsv41_kernels.so \
   --checkpoint /mnt/models/DeepSeek-V4.1-Flash-1017
 ```
 

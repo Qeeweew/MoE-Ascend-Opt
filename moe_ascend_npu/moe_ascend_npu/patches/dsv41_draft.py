@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import torch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 
+from deepseek_v4_1_kernels.paths import ROOT
 from moe_ascend_npu.patches.dsv41_weights import enabled, prepare_weights
 
 logger = logging.getLogger(__name__)
@@ -28,17 +29,15 @@ class DSV41DraftBackend(AttentionBackend):
     kv_index_translator = None
 
     def __init__(self, runner):
-        from ascendflow.runtime.torch import TorchRuntime
-
         from deepseek_v4_1_kernels.ops import PositionQuant
+        from deepseek_v4_1_kernels.runtime.ascendflow import default_runtime
 
         self.runner = runner
         self.pool = runner.token_to_kv_pool
         self.req_pool = runner.req_to_token_pool
         self.token_to_kv_pool, self.req_to_token_pool = self.pool, self.req_pool
         self.device = torch.device("npu:0")
-        self.runtime = TorchRuntime()
-        self.runtime.__enter__()
+        self.runtime = default_runtime()
         self.position = PositionQuant(device=self.device)
         self.capacity = int(os.environ.get("DSV41_DRAFT_BATCH_CAPACITY", "8"))
         self.window_capacity = int(os.environ.get("DSV41_DRAFT_WINDOW_CAPACITY", "256"))
@@ -53,8 +52,7 @@ class DSV41DraftBackend(AttentionBackend):
         self.root = Path(
             os.environ.get(
                 "DSV41_DRAFT_DIR",
-                Path(__file__).resolve().parents[3]
-                / "deepseek_v4_1_kernels/build/sglang_draft",
+                ROOT / "build/sglang_draft",
             )
         )
         self.max_seq = ((runner.model_config.context_len + 127) // 128) * 128
@@ -86,9 +84,10 @@ class DSV41DraftBackend(AttentionBackend):
                 raise RuntimeError(
                     f"prebuild DSpark draft_swa B{self.capacity},T{rows},S{self.window_capacity} under {self.root}"
                 )
-            empty = lambda shape, dtype: torch.zeros(
-                shape, dtype=dtype, device=self.device
-            )
+
+            def empty(shape, dtype):
+                return torch.zeros(shape, dtype=dtype, device=self.device)
+
             self.buckets[rows] = SimpleNamespace(
                 cu=empty((self.capacity + 1,), torch.int32),
                 lengths=empty((self.capacity,), torch.int32),
@@ -380,8 +379,13 @@ def apply():
                 positions=positions,
                 pool=pool,
             )
-        if main_hidden.shape[0] != swa_loc.numel() or positions.numel() != swa_loc.numel():
-            raise ValueError("V4.1 draft injection requires aligned hidden, positions and SWA locations")
+        if (
+            main_hidden.shape[0] != swa_loc.numel()
+            or positions.numel() != swa_loc.numel()
+        ):
+            raise ValueError(
+                "V4.1 draft injection requires aligned hidden, positions and SWA locations"
+            )
         main = model.project_target_hidden(main_hidden)
         op = position_operator()
         for stage in model.stages:

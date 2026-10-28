@@ -15,7 +15,8 @@
 ## 安装与离线准备
 
 Python 环境需要已有 Torch-NPU、SGLang、CANN 9.1，以及本地 AscendFlow worktree。
-AscendFlow runtime 必须包含`a57ff1f`的Torch producer → raw kernel host task queue提交顺序修复。
+生产调用统一通过CMake构建的Torch-NPU扩展；它在native/AF启动前提交Torch host queue。
+AscendFlow worktree与独立编译环境仅用于离线生成DSL产物。
 
 ```bash
 pip install -e moe_ascend_npu/
@@ -24,12 +25,11 @@ python -m moe_ascend_npu._install_pth install
 # 在服务停止后构建 CPU 扩展；运行中的库不要覆盖。
 cd Int8-gemm
 MAX_JOBS=2 ../deepseek_v4_1_kernels/.venv/bin/python setup.py build \
-  --build-base build/mxfp4_prefill_submit --build-lib build/mxfp4_prefill_submit/lib
+  --build-base build/extension --build-lib build/lib
 cd ..
 
 # 独立算子组件先按构建指南准备，再生成部署桶。
-python -m deepseek_v4_1_kernels.build --components mxfp4_prefill \
-  --output deepseek_v4_1_kernels/build/mxfp4-prefill-repack --jobs 1
+python -m deepseek_v4_1_kernels.build --jobs 2
 deepseek_v4_1_kernels/.venv/bin/python scripts/prepare_dsv41.py \
   --output deepseek_v4_1_kernels/build/sglang_dynamic_attention \
   --batch 8 --chunked-prefill-size 32768 --enable-decoder-swa-bounded-replay
@@ -39,6 +39,8 @@ deepseek_v4_1_kernels/.venv/bin/python scripts/prepare_dsv41.py \
 模型 forward 不在线编译；产物通过不可覆盖路径和原子 symlink 发布。
 
 ## 启动
+
+`bash scripts/serve_dsv41.sh --check-only` 可先检查库、ABI、离线桶与pinned memory，不加载模型。
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/serve_dsv41.sh
@@ -62,17 +64,19 @@ MOE_DSV41_NPU_PREFILL=0 DSV41_PREFILL_CHUNK_SIZE=8192 DSV41_ENABLE_CED=0 \
 |---|---|
 | `DSV41_ENABLE_CED` | `1`；设`0`关闭脚本默认CED |
 | `DSV41_PREFILL_CHUNK_SIZE` | `32768`；也可传`--chunked-prefill-size`，启动预检使用实际覆盖值 |
-| `PYTORCH_NPU_ALLOC_CONF` | `expandable_segments:True`；减少32K投影2 GiB临时块的分配碎片；保留显式覆盖 |
-| `DSV41_MEM_FRACTION_STATIC` | `0.65`；为32K eager attention及Graph预留临时显存；原0.8在wo_a发生OOM |
+| `PYTORCH_NPU_ALLOC_CONF` | `expandable_segments:True`；保留缓存分配器及显式覆盖；wo_a已消除2 GiB布局副本 |
+| `DSV41_MEM_FRACTION_STATIC` | `0.60`；32K连续/跨块实测无分配重试；0.65仍有回收停顿；实际KV总容量约428万token |
 | `NANOVLLM_TP_SIZE` / `NANOVLLM_TP_THREADS_PER_NODE` | `4` / `20`，CPU内部资源预算 |
-| `NANOVLLM_LIBRARY_DIR` | `Int8-gemm/build/mxfp4_prefill_submit/lib`，预检单字节scale及packed export接口，拒绝误加载旧库 |
+| `NANOVLLM_LIBRARY_DIR` | `Int8-gemm/build/lib`，预检单字节scale及packed export接口，拒绝误加载旧库 |
 | `MOE_DSV41_NPU_PREFILL` | `1`；使用NPU流式prefill，小行数和decode/verify继续CPU；设`0`回到CPU |
 | `DSV41_NPU_PREFILL_MIN_TOKENS` / `DSV41_NPU_PREFILL_TILE_ROWS` | `8192` / `1024`；按实际进入MoE的行数切换 |
+| `DSV41_NPU_PREFILL_TRANSFER_SLOTS` | `8`；全模型共享的压缩host/device传输槽位，最少2；两组BF16展开权重保持不变 |
 | `DSV41_NPU_PREFILL_NUMA_NODE` | `auto`；按物理卡拓扑放置pinned页，可显式指定NUMA节点；不改变CPU计算worker预算 |
-| `DSV41_PREFILL_DIR` | `deepseek_v4_1_kernels/build/mxfp4-prefill-repack`，只加载离线产物并核对ABI |
+| `DSV41_NATIVE_DIR` | `deepseek_v4_1_kernels/build/native`，所有Ascend C算子统一加载其中的 `libdsv41_kernels.so` |
 | `DSV41_PYTHON` | `deepseek_v4_1_kernels/.venv/bin/python` |
 | `DSV41_MODEL_PATH` | 默认目标checkpoint目录 |
 | `DSV41_ATTENTION_DIR` / `DSV41_DRAFT_DIR` | 已离线构建的target/draft产物目录 |
+| `DSV41_WO_A_DIR` | `deepseek_v4_1_kernels/build/af/wo_a_projection`；checkpoint布局ABI，启动前校验 |
 
 改变部署容量或chunk前先离线补齐对应桶。启动脚本在加载权重前检查产物和CPU库。
 
@@ -119,8 +123,17 @@ CED晚层仍计算≤128行。所有性能请求均正确回答固定算术问�
 计时包含调度、attention、CPU逐专家压缩重排、H2D、FP4解码、GEMM、规约及首token生成，
 不含启动时模型加载/首次权重repack。CPU激活INT8与NPU BF16路径不要求逐位等价。
 
-32K eager attention需额外临时显存，启动脚本使用静态比例0.65和expandable segments，
-保留target/draft Graph。临时同进程A/B hook与原始报告仅存于忽略的`runs/`，不进入正式forward。
+2026-10-28，新统一Cube/AIV mHC及裁剪后的CED metadata接入后，同进程仅切换wo_a做A/B，
+32K TTFT中位数17.731→16.174 s，吞吐提升9.6%，allocated峰值减少2 GiB。
+0.65配置的纯优化路径连续请求仍各有1次allocator重试，TTFT中位数16.020 s。
+随后另启动一次0.60配置复测：连续三次TTFT为14.182/14.270/14.359 s，
+中位数约2296 token/s；相对0.65稳态吞吐提升12.3%，该比较来自两个进程。
+warmup、连续请求、32769-token跨块及跨块后32K共6次均无allocator重试或OOM，输出token一致。
+
+启动脚本因此默认使用静态比例0.60和expandable segments，保留target/draft Graph。
+本机实际KV总容量从5378816降到4279808（约20.4%），chunk32768和context上限1048576保持不变。
+测试条件、数值边界和原始记录见[NPU prefill](../deepseek_v4_1_kernels/docs/mxfp4_prefill.md)。
+临时同进程A/B hook与原始报告仅存于忽略的`runs/`，不进入正式forward。
 
 ## 验证入口
 

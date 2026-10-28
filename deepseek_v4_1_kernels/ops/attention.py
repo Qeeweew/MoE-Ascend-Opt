@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 import torch_npu  # noqa: F401
 
-from deepseek_v4_1_kernels.runtime.ascendflow import Operator
+from deepseek_v4_1_kernels.runtime.ascendflow import load_kernel
 from deepseek_v4_1_kernels.runtime.native import (
     check_tensor as _tensor,
 )
@@ -14,11 +14,26 @@ from deepseek_v4_1_kernels.runtime.native import (
 )
 
 
-class WindowAttention(Operator):
+def _empty_attention(kernel, q, out):
+    spec = next(t for t in kernel.metadata["tensors"] if t["name"] == "q")
+    if (
+        q.ndim != 3
+        or tuple(q.shape[1:]) != tuple(spec["shape"][1:])
+        or q.dtype != torch.bfloat16
+        or not q.is_contiguous()
+        or q.device.type != "npu"
+        or q.device.index != 0
+    ):
+        raise ValueError("empty Q must match the artifact's BF16 [0,H,D] NPU-0 layout")
+    _tensor(out, q.dtype, q.shape, q.device, "output")
+    return out
+
+
+class WindowAttention:
     """BF16 causal C0/SWA128, FP32 sink/statistics, shared KV, TND queries."""
 
     def __init__(self, runtime, library):
-        super().__init__(runtime, library, "swa_mla")
+        self.kernel = load_kernel(runtime, library, "swa_mla")
 
     def __call__(
         self,
@@ -35,9 +50,11 @@ class WindowAttention(Operator):
         if out is None:
             out = q.new_empty(q.shape)
         if q.shape[0] == 0:
-            return self._empty_attention(q, out)
+            return _empty_attention(self.kernel, q, out)
         if block_table.ndim != 2 or block_table.shape[1] < 1:
-            raise ValueError("nonempty attention requires a positive page-table capacity")
+            raise ValueError(
+                "nonempty attention requires a positive page-table capacity"
+            )
         self.kernel(
             q=q,
             kv=kv,
@@ -51,7 +68,7 @@ class WindowAttention(Operator):
         return out
 
 
-class SparseAttention(Operator):
+class SparseAttention:
     """BF16 C1/C2 + SWA128, joint softmax with one FP32 sink per head.
 
     The compiled ratio is fixed. This API never substitutes C0 for missing
@@ -59,7 +76,7 @@ class SparseAttention(Operator):
     """
 
     def __init__(self, runtime, library):
-        super().__init__(runtime, library, "sparse_mla")
+        self.kernel = load_kernel(runtime, library, "sparse_mla")
 
     def __call__(
         self,
@@ -81,9 +98,14 @@ class SparseAttention(Operator):
         if out is None:
             out = q.new_empty(q.shape)
         if q.shape[0] == 0:
-            return self._empty_attention(q, out)
-        if any(table.ndim != 2 or table.shape[1] < 1 for table in (block_table, compressed_table)):
-            raise ValueError("nonempty attention requires positive original/compressed page-table capacities")
+            return _empty_attention(self.kernel, q, out)
+        if any(
+            table.ndim != 2 or table.shape[1] < 1
+            for table in (block_table, compressed_table)
+        ):
+            raise ValueError(
+                "nonempty attention requires positive original/compressed page-table capacities"
+            )
         self.kernel(
             q=q,
             ori_kv=kv,
@@ -102,17 +124,17 @@ class SparseAttention(Operator):
         return out
 
 
-class DraftAttention(Operator):
+class DraftAttention:
     """BF16 noncausal DSpark window; sink counts once, zero output for padding."""
 
     def __init__(self, runtime, library):
-        super().__init__(runtime, library, "draft_swa")
+        self.kernel = load_kernel(runtime, library, "draft_swa")
 
     def __call__(self, q, window, cu, visible_counts, sinks, *, out=None):
         if out is None:
             out = torch.empty_like(q)
         if q.shape[0] == 0:
-            return self._empty_attention(q, out)
+            return _empty_attention(self.kernel, q, out)
         self.kernel(
             q=q,
             window=window,
@@ -124,7 +146,7 @@ class DraftAttention(Operator):
         return out
 
 
-class DraftWindow(Operator):
+class DraftWindow:
     """Drop-in gather contract with explicit precompiled AF library.
 
     Empty batch returns persistent empty tensors without loading or launching a
@@ -147,7 +169,7 @@ class DraftWindow(Operator):
         if batch:
             if library is None:
                 raise ValueError("explicit precompiled AF gather library required")
-            super().__init__(runtime, library, "draft_window")
+            self.kernel = load_kernel(runtime, library, "draft_window")
 
     def gather(self, kv, table, cu, lengths):
         if kv.ndim != 4 or tuple(kv.shape[1:]) != (128, 1, 512):

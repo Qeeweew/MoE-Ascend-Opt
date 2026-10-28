@@ -1,6 +1,6 @@
 # DeepSeek V4.1 / 910B 实施方案
 
-更新：2026-10-27。模型 `/mnt/models/DeepSeek-V4.1-Flash-1017`。
+更新：2026-10-28。模型 `/mnt/models/DeepSeek-V4.1-Flash-1017`。
 按用户要求先完成独立算子、设备自测、主代理复验与串联，再处理全链路替换。
 优先使用 AscendFlow；缺失能力暂用 Ascend C，不以大规模编译器修改阻塞交付。
 小 bug / 通用小特性可以在独立 compiler worktree 修复，并单独验证。
@@ -99,8 +99,11 @@ AscendFlow 追踪实际 DSL helper 依赖，并纳入整个 compiler src。
 
 现有 Engram 2.06 GiB注册与跨2GiB地址证明机制可用，不能证明完整表容量。
 QLI supportFd=false 保留上游小 T 调度；candidate consumer 仍 full QK 后 mask，尚无候选内稀疏 QK。
-mHC FP32 vector projection、大 M dense/wo_a 当前尚未完成峰值性能调优。
+mHC所有token数统一为AscendFlow IEEE FP32 Cube/AIV流水线，仍需优化FP32搬运与Sinkhorn/post；
+wo_a已改为直接读取checkpoint布局，32K去掉2 GiB副本；BM128/BN256独立验证通过。
+大M dense仍需调优；新mHC/wo_a已通过32K server、跨块及target/draft Graph1..8回归，
+同进程仅切换wo_a的A/B吞吐提升9.6%，不将该收益归为单独mHC效果；显存预算复测见[记录](docs/mxfp4_prefill.md)。
 性能区分 device task、event stream span、host metadata/传输和端到端，不将单算子结果外推为 MFU/TTFT/TPOT。
 
 原全链路讨论见[历史设计](docs/FULL_CHAIN_DESIGN.md)；早期 AF-01..08 大规模扩展已暂缓。
-参考身份与48个 safetensors 头见[审计快照](source_audit_20261026.json)。
+参考身份与48个 safetensors 头见固定 checkpoint 的 safetensors header 审计（原始快照在本地 `runs/`）。

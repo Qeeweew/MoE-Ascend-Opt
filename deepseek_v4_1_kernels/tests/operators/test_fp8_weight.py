@@ -10,7 +10,6 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-
 from deepseek_v4_1_kernels.ops.fp8_weight import FP8Weight, _header, _index
 from deepseek_v4_1_kernels.tests.references.fp8_weight import reference
 

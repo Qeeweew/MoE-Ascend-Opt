@@ -19,13 +19,12 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import torch_npu  # noqa: F401
+from deepseek_v4_1_kernels.paths import ROOT
+from deepseek_v4_1_kernels.tests.references.dspark_weights import M, R, V, weights
 from sglang.kernels.ops.speculative.dspark.markov_sample import (
     MarkovSampleStep,
     _philox,
 )
-
-from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.tests.references.dspark_weights import M, R, V, weights
 
 DOMAIN = 0x2D2A9C317E44B1F3  # dspark_draft.py::draft_noise_key
 MASK32 = np.uint64(0xFFFFFFFF)

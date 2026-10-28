@@ -6,7 +6,6 @@ import os
 
 import torch
 import torch_npu  # noqa: F401
-
 from deepseek_v4_1_kernels.runtime.numa_pinned import (
     NumaPinnedBuffer,
     prefill_numa_node,

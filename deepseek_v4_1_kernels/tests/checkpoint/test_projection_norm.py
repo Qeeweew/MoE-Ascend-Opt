@@ -14,11 +14,10 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from ascendflow.runtime.torch import TorchRuntime
-
 from deepseek_v4_1_kernels.ops.elementwise import RMSNorm
 from deepseek_v4_1_kernels.ops.projection import DenseProjection, repack_linear
 from deepseek_v4_1_kernels.paths import ROOT
+from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.references.fp8_weight import (
     reference as decode_reference,
 )
@@ -235,7 +234,9 @@ def main():
         "--checkpoint", type=Path, default=Path("/mnt/models/DeepSeek-V4.1-Flash-1017")
     )
     parser.add_argument(
-        "--report", type=Path, default=ROOT / "runs/checkpoint/real_projection_norm_910b3.json"
+        "--report",
+        type=Path,
+        default=ROOT / "runs/checkpoint/real_projection_norm_910b3.json",
     )
     args = parser.parse_args()
     if args.build:

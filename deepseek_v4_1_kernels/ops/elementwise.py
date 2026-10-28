@@ -1,11 +1,11 @@
 """BF16 RMSNorm and clipped SwiGLU."""
 
-from deepseek_v4_1_kernels.runtime.ascendflow import Operator
+from deepseek_v4_1_kernels.runtime.ascendflow import load_kernel
 
 
-class RMSNorm(Operator):
+class RMSNorm:
     def __init__(self, runtime, library):
-        super().__init__(runtime, library, "rms_norm")
+        self.kernel = load_kernel(runtime, library, "rms_norm")
 
     def __call__(self, x, weight, *, out=None):
         if out is None:
@@ -14,9 +14,9 @@ class RMSNorm(Operator):
         return out
 
 
-class ClippedSwiGLU(Operator):
+class ClippedSwiGLU:
     def __init__(self, runtime, library):
-        super().__init__(runtime, library, "clipped_swiglu")
+        self.kernel = load_kernel(runtime, library, "clipped_swiglu")
 
     def __call__(self, gate, up, *, out=None):
         if out is None:

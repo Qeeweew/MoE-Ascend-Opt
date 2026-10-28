@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 
 import torch
-
 from deepseek_v4_1_kernels.ops.position_quant import PositionQuant, RopeTables
 from deepseek_v4_1_kernels.paths import ROOT
 
@@ -84,7 +83,10 @@ def cache_gather_benchmark(op):
             torch.empty(m, dtype=torch.int32, device="npu"),
             torch.empty(m, dtype=torch.int64, device="npu"),
         )
-        fn = lambda: op.gather_cos_sin(cc, sc, positions, slots=slots, out=out)
+
+        def fn():
+            return op.gather_cos_sin(cc, sc, positions, slots=slots, out=out)
+
         for _ in range(2):
             fn()
         torch.npu.synchronize()

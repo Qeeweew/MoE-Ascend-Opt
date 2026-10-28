@@ -9,19 +9,16 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from ascendflow.runtime.torch import TorchRuntime
-
 from deepseek_v4_1_kernels.builders.ascendflow import build_operator
 from deepseek_v4_1_kernels.ops.attention import DraftAttention, DraftWindow
 from deepseek_v4_1_kernels.paths import ROOT
+from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.references.draft import oracle_attention, oracle_window
-from deepseek_v4_1_kernels.tests.support.native_draft_window import NativeDraftWindow
 
 
 def run_case(
     runtime,
     artifact,
-    native,
     batch,
     total,
     counts,
@@ -33,15 +30,11 @@ def run_case(
     capacity=256,
 ):
     blocks = max(1, batch * 8)
-    plan = (
-        NativeDraftWindow(batch, capacity=capacity, library=native)
-        if gather_root is None
-        else DraftWindow(
-            runtime,
-            batch,
-            capacity=capacity,
-            library=gather_root / f"b{batch}-s{capacity}/draft_window.so",
-        )
+    plan = DraftWindow(
+        runtime,
+        batch,
+        capacity=capacity,
+        library=gather_root / f"b{batch}-s{capacity}/draft_window.so",
     )
     op = DraftAttention(runtime, artifact / "draft_swa.so")
     q = torch.randn(total, 64, 512).bfloat16()
@@ -131,13 +124,13 @@ def main():
     parser.add_argument("--physical", type=int, default=6)
     parser.add_argument("--build", action="store_true")
     parser.add_argument(
-        "--native", type=Path, default=ROOT / "build/native/libdsv41_draft_window.so"
-    )
-    parser.add_argument(
         "--artifacts", type=Path, default=ROOT / "build/tests/draft-attention"
     )
     parser.add_argument(
-        "--gather-af-root", type=Path, help="explicit AF gather artifacts by bN-sS"
+        "--gather-af-root",
+        type=Path,
+        default=ROOT / "build/tests/draft-window",
+        help="AF gather artifacts by bN-sS",
     )
     parser.add_argument("--large-draft-artifact", type=Path)
     parser.add_argument(
@@ -158,6 +151,14 @@ def main():
                 B=b,
                 T=t,
             )
+    if args.build:
+        for batch, capacity in ((1, 256), (4, 256), (43, 256), (1, 512)):
+            build_operator(
+                "draft_window",
+                args.gather_af_root / f"b{batch}-s{capacity}",
+                B=batch,
+                S=capacity,
+            )
     torch.npu.set_device(0)
     torch.set_num_threads(4)
     torch.manual_seed(12309)
@@ -167,7 +168,6 @@ def main():
             run_case(
                 runtime,
                 args.artifacts,
-                args.native,
                 1,
                 6,
                 [6],
@@ -179,7 +179,6 @@ def main():
         run_case(
             runtime,
             args.artifacts.with_name(args.artifacts.name + "-var"),
-            args.native,
             4,
             16,
             [0, 3, 6, 7],
@@ -191,7 +190,6 @@ def main():
         run_case(
             runtime,
             args.artifacts.with_name(args.artifacts.name + "-t33"),
-            args.native,
             1,
             33,
             [33],
@@ -202,7 +200,6 @@ def main():
         run_case(
             runtime,
             args.artifacts.with_name(args.artifacts.name + "-t257"),
-            args.native,
             43,
             257,
             [6] * 42 + [5],
@@ -214,7 +211,6 @@ def main():
             run_case(
                 runtime,
                 args.large_draft_artifact,
-                args.native,
                 1,
                 257,
                 [257],
@@ -230,9 +226,7 @@ def main():
             {
                 "status": "passed",
                 "physical_device": args.physical,
-                "gather_backend": "ascendc"
-                if args.gather_af_root is None
-                else "ascendflow",
+                "gather_backend": "ascendflow",
                 "cases": records,
             },
             indent=2,

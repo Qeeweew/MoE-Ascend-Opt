@@ -11,7 +11,6 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch_npu  # noqa: F401
-
 from deepseek_v4_1_kernels.ops.engram_ops import EngramOps, HashParameters
 from deepseek_v4_1_kernels.paths import ROOT
 from deepseek_v4_1_kernels.tests.references.engram_hash import (
@@ -117,23 +116,23 @@ def graph_hash(op, p, params, records):
     )
 
 
-def gates(op, records):
+def gates(op, records, hidden=5120):
     for m in (0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 257):
-        x = torch.randn(m, 4, 5120).bfloat16()
-        kv = torch.randn(m, 25600).bfloat16()
-        qw, kw = [torch.randn(4, 5120).bfloat16() for _ in range(2)]
+        x = torch.randn(m, 4, hidden).bfloat16()
+        kv = torch.randn(m, 5 * hidden).bfloat16()
+        qw, kw = [torch.randn(4, hidden).bfloat16() for _ in range(2)]
         active = (torch.arange(m) % 3 != 1).int()
         if m:
             x[0, 0].zero_()
-            kv[0, :5120].zero_()
+            kv[0, :hidden].zero_()
             x[0, 1].fill_(1e-30)
-            kv[0, 5120:10240].fill_(1e-10)
+            kv[0, hidden : 2 * hidden].fill_(1e-10)
         cpu = [x, kv, qw, kw, active]
         dev = [a.npu() for a in cpu]
         canary = torch.full(
-            (m * 4 * 5120 + 32,), 17.0, dtype=torch.bfloat16, device="npu"
+            (m * 4 * hidden + 32,), 17.0, dtype=torch.bfloat16, device="npu"
         )
-        out = canary[: m * 4 * 5120].view(m, 4, 5120)
+        out = canary[: m * 4 * hidden].view(m, 4, hidden)
         stream = torch.npu.Stream()
         with torch.npu.stream(stream):
             for _ in range(2):
@@ -159,7 +158,7 @@ def gates(op, records):
             torch.testing.assert_close(
                 out.cpu().float(), expected.float(), atol=0.001, rtol=0.008
             )
-        assert bool((canary[m * 4 * 5120 :].cpu() == 17).all())
+        assert bool((canary[m * 4 * hidden :].cpu() == 17).all())
         records.append(
             {
                 "kind": "gate",
@@ -176,7 +175,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--physical", type=int, default=6)
     parser.add_argument(
-        "--library", type=Path, default=ROOT / "build/native/libdsv41_engram_ops.so"
+        "--library", type=Path, default=ROOT / "build/native/libdsv41_kernels.so"
     )
     parser.add_argument("--model-parameters", action="store_true")
     args = parser.parse_args()
@@ -250,6 +249,7 @@ def main():
         case_hash(op, p, params, counts, [i % 4 for i in range(len(counts))], records)
     graph_hash(op, p, params, records)
     gates(op, records)
+    gates(op, records, hidden=256)
     directory = ROOT / "runs/engram-ops"
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "validation.json").write_text(

@@ -10,9 +10,8 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from ascendflow.runtime.torch import TorchRuntime
-
 from deepseek_v4_1_kernels.paths import ROOT
+from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.references.mhc import check_bf16, combine_reference
 from deepseek_v4_1_kernels.tests.support.compiler import build_probe
 

@@ -31,9 +31,10 @@ def reference(x, ids, routes, experts, limit=10.0):
         if not rows.numel():
             continue
         gate, up, down = [dequantize(*packed[j : j + 2]).double() for j in (0, 2, 4)]
-        g, u = (x[rows] @ gate.T).bfloat16().float(), (
-            x[rows] @ up.T
-        ).bfloat16().float()
+        g, u = (
+            (x[rows] @ gate.T).bfloat16().float(),
+            (x[rows] @ up.T).bfloat16().float(),
+        )
         if limit > 0:
             g, u = g.clamp(max=limit), u.clamp(-limit, limit)
         activated = (torch.nn.functional.silu(g) * u).bfloat16().double()

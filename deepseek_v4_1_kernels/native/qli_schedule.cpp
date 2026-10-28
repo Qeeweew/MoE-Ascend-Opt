@@ -1,11 +1,12 @@
 /**
  * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
+ * This program is free software, you can redistribute it and/or modify it under the terms and
+ * conditions of CANN Open Software License Agreement Version 2.0 (the "License"). Please refer to
+ * the License for details. You may not use this file except in compliance with the License. THIS
+ * SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A
+ * PARTICULAR PURPOSE. See LICENSE in the root of the software repository for the full text of the
+ * License.
  */
 
 #include "qli_schedule.h"
@@ -15,22 +16,36 @@ namespace aicpu {
 ValidSocVersion QuantLightningIndexerV2MetadataCpuKernel::ProcessSocVersion() {
     return ValidSocVersion::ASCEND910B;
 }
-bool QuantLightningIndexerV2MetadataCpuKernel::Generate(int batch, int cores,
-    const int32_t* cu, const int32_t* lengths, const int32_t* residual, int ratio,
-    uint32_t* output) {
-    Tensor cq{const_cast<int32_t*>(cu)}, kl{const_cast<int32_t*>(lengths)},
-           rs{const_cast<int32_t*>(residual)}, dst{output};
-    cuSeqlensQ_=&cq; sequsedK_=&kl; cmpResidualK_=&rs; metadata_=&dst;
-    batchSize_=batch; aicCoreNum_=cores; aivCoreNum_=2*cores;
-    numHeadsQ_=groupSize_=32; numHeadsK_=1; headDim_=128; topk_=512;
-    layoutQ_="TND"; layoutK_="PA_BBND"; cmpRatio_=ratio;
-    maskMode_=3; attentionMode_=1; s1BaseSize_=4; mBaseSize_=128;
-    s2BaseSize_=2048; supportFd_=false;
-    SplitResult result{aicCoreNum_,aivCoreNum_};
+bool QuantLightningIndexerV2MetadataCpuKernel::Generate(int batch, int cores, const int32_t *cu,
+                                                        const int32_t *lengths,
+                                                        const int32_t *residual, int ratio,
+                                                        uint32_t *output) {
+    Tensor cq{const_cast<int32_t *>(cu)}, kl{const_cast<int32_t *>(lengths)},
+        rs{const_cast<int32_t *>(residual)}, dst{output};
+    cuSeqlensQ_ = &cq;
+    sequsedK_ = &kl;
+    cmpResidualK_ = &rs;
+    metadata_ = &dst;
+    batchSize_ = batch;
+    aicCoreNum_ = cores;
+    aivCoreNum_ = 2 * cores;
+    numHeadsQ_ = groupSize_ = 32;
+    numHeadsK_ = 1;
+    headDim_ = 128;
+    topk_ = 512;
+    layoutQ_ = "TND";
+    layoutK_ = "PA_BBND";
+    cmpRatio_ = ratio;
+    maskMode_ = 3;
+    attentionMode_ = 1;
+    s1BaseSize_ = 4;
+    mBaseSize_ = 128;
+    s2BaseSize_ = 2048;
+    supportFd_ = false;
+    SplitResult result{aicCoreNum_, aivCoreNum_};
     return BalanceSchedule(result) && GenMetadata(result);
 }
-uint32_t QuantLightningIndexerV2MetadataCpuKernel::GetS1SeqSize(uint32_t bIdx)
-{
+uint32_t QuantLightningIndexerV2MetadataCpuKernel::GetS1SeqSize(uint32_t bIdx) {
     // 1. 如果 sequsedQ_ 传了，直接使用
     if (sequsedQ_ != nullptr && sequsedQ_->GetData() != nullptr) {
         const int32_t *seqUsedPtr = static_cast<const int32_t *>(sequsedQ_->GetData());
@@ -48,8 +63,7 @@ uint32_t QuantLightningIndexerV2MetadataCpuKernel::GetS1SeqSize(uint32_t bIdx)
     return static_cast<uint32_t>(maxSeqlenQ_);
 }
 
-uint32_t QuantLightningIndexerV2MetadataCpuKernel::GetS2SeqSize(uint32_t bIdx)
-{
+uint32_t QuantLightningIndexerV2MetadataCpuKernel::GetS2SeqSize(uint32_t bIdx) {
     // 如果 seqUsedKv_ 传了，直接使用
     if (sequsedK_ != nullptr && sequsedK_->GetData() != nullptr) {
         const int32_t *seqUsedPtr = static_cast<const int32_t *>(sequsedK_->GetData());
@@ -67,8 +81,7 @@ uint32_t QuantLightningIndexerV2MetadataCpuKernel::GetS2SeqSize(uint32_t bIdx)
     return static_cast<uint32_t>(maxSeqlenK_);
 }
 
-uint64_t QuantLightningIndexerV2MetadataCpuKernel::GetRevertS2Size(uint32_t bIdx)
-{
+uint64_t QuantLightningIndexerV2MetadataCpuKernel::GetRevertS2Size(uint32_t bIdx) {
     uint32_t cmpS2Size = GetS2SeqSize(bIdx);
     if (cmpResidualK_ != nullptr && cmpResidualK_->GetData() != nullptr) {
         const int32_t *residualPtr = static_cast<const int32_t *>(cmpResidualK_->GetData());
@@ -79,15 +92,15 @@ uint64_t QuantLightningIndexerV2MetadataCpuKernel::GetRevertS2Size(uint32_t bIdx
     }
 }
 
-void QuantLightningIndexerV2MetadataCpuKernel::CalcSplitInfo(SplitContext &splitContext)
-{
+void QuantLightningIndexerV2MetadataCpuKernel::CalcSplitInfo(SplitContext &splitContext) {
     // 计算每个batch的切分，统计是否为空batch，记录最后有效batch（每个batch的每个N2切分是一样的）
     SplitInfo &splitInfo = splitContext.splitInfo;
     for (uint32_t bIdx = 0; bIdx < static_cast<uint32_t>(batchSize_); bIdx++) {
         uint32_t s1Size = GetS1SeqSize(bIdx);
         uint32_t s2Size = GetS2SeqSize(bIdx);
         maxS2Size_ = std::max(maxS2Size_, s2Size);
-        splitInfo.s1GBaseNum[bIdx] = (static_cast<uint64_t>(s1Size) * groupSize_ + (mBaseSize_ - 1U)) / mBaseSize_;
+        splitInfo.s1GBaseNum[bIdx] =
+            (static_cast<uint64_t>(s1Size) * groupSize_ + (mBaseSize_ - 1U)) / mBaseSize_;
         splitInfo.s1GTailSize[bIdx] = (static_cast<uint64_t>(s1Size) * groupSize_) % mBaseSize_;
         splitInfo.s2BaseNum[bIdx] = (s2Size + s2BaseSize_ - 1U) / s2BaseSize_;
         splitInfo.s2TailSize[bIdx] = s2Size % s2BaseSize_;
@@ -108,8 +121,8 @@ void QuantLightningIndexerV2MetadataCpuKernel::CalcSplitInfo(SplitContext &split
     }
 }
 
-int64_t QuantLightningIndexerV2MetadataCpuKernel::CalcPreTokenLeftUp(uint32_t s1Size, uint64_t s2Size) const
-{
+int64_t QuantLightningIndexerV2MetadataCpuKernel::CalcPreTokenLeftUp(uint32_t s1Size,
+                                                                     uint64_t s2Size) const {
     auto mode = static_cast<SparseMode>(maskMode_);
     if (mode == SparseMode::BAND) {
         return static_cast<int64_t>(s1Size) - static_cast<int64_t>(s2Size) + preToken_;
@@ -117,46 +130,50 @@ int64_t QuantLightningIndexerV2MetadataCpuKernel::CalcPreTokenLeftUp(uint32_t s1
     return preToken_;
 }
 
-int64_t QuantLightningIndexerV2MetadataCpuKernel::CalcNextTokenLeftUp(uint32_t s1Size, uint64_t s2Size) const
-{
+int64_t QuantLightningIndexerV2MetadataCpuKernel::CalcNextTokenLeftUp(uint32_t s1Size,
+                                                                      uint64_t s2Size) const {
     auto mode = static_cast<SparseMode>(maskMode_);
     switch (mode) {
-        case SparseMode::DEFAULT_MASK:
-        case SparseMode::ALL_MASK:
-        case SparseMode::LEFT_UP_CAUSAL:
-            return nextToken_;
-        case SparseMode::RIGHT_DOWN_CAUSAL:
-            return static_cast<int64_t>(s2Size) - static_cast<int64_t>(s1Size);
-        case SparseMode::BAND:
-            return static_cast<int64_t>(s2Size) - static_cast<int64_t>(s1Size) + nextToken_;
-        default:
-            return nextToken_;
+    case SparseMode::DEFAULT_MASK:
+    case SparseMode::ALL_MASK:
+    case SparseMode::LEFT_UP_CAUSAL:
+        return nextToken_;
+    case SparseMode::RIGHT_DOWN_CAUSAL:
+        return static_cast<int64_t>(s2Size) - static_cast<int64_t>(s1Size);
+    case SparseMode::BAND:
+        return static_cast<int64_t>(s2Size) - static_cast<int64_t>(s1Size) + nextToken_;
+    default:
+        return nextToken_;
     }
 }
 
-int64_t QuantLightningIndexerV2MetadataCpuKernel::CalcCost(uint32_t basicM, uint32_t basicS2) const
-{
+int64_t QuantLightningIndexerV2MetadataCpuKernel::CalcCost(uint32_t basicM,
+                                                           uint32_t basicS2) const {
     uint32_t alignCoefM = 16U;
     uint32_t alignCoefS2 = 64U;
-    uint32_t alignBasicM = (basicM + alignCoefM - 1U) >> 4U; // 按alignCoefM对齐，向上取整，4：移位操作实现除16
-    uint32_t alignBasicS2 = (basicS2 + alignCoefS2 - 1U) >> 6U; // 按alignCoefS2对齐，向上取整，6：移位操作实现除64
+    uint32_t alignBasicM =
+        (basicM + alignCoefM - 1U) >> 4U; // 按alignCoefM对齐，向上取整，4：移位操作实现除16
+    uint32_t alignBasicS2 =
+        (basicS2 + alignCoefS2 - 1U) >> 6U; // 按alignCoefS2对齐，向上取整，6：移位操作实现除64
     return static_cast<int64_t>(COST_WEIGHT_M * alignBasicM + COST_WEIGHT_S2 * alignBasicS2);
 }
 
-BlockCost<int64_t> QuantLightningIndexerV2MetadataCpuKernel::CalcCostTable(uint32_t s1NormalSize, uint32_t s2NormalSize,
-                                                                           uint32_t s1GTailSize,
-                                                                           uint32_t s2TailSize) const
-{
+BlockCost<int64_t> QuantLightningIndexerV2MetadataCpuKernel::CalcCostTable(
+    uint32_t s1NormalSize, uint32_t s2NormalSize, uint32_t s1GTailSize, uint32_t s2TailSize) const {
     BlockCost<int64_t> typeCost{};
     typeCost[NORMAL_BLOCK][NORMAL_BLOCK] = CalcCost(s1NormalSize, s2NormalSize);
-    typeCost[TAIL_BLOCK][NORMAL_BLOCK] = (s1GTailSize == 0U) ? 0U : CalcCost(s1GTailSize, s2NormalSize);
-    typeCost[NORMAL_BLOCK][TAIL_BLOCK] = (s2TailSize == 0U) ? 0U : CalcCost(s1NormalSize, s2TailSize);
-    typeCost[TAIL_BLOCK][TAIL_BLOCK] = (s1GTailSize == 0U || s2TailSize == 0U) ? 0U : CalcCost(s1GTailSize, s2TailSize);
+    typeCost[TAIL_BLOCK][NORMAL_BLOCK] =
+        (s1GTailSize == 0U) ? 0U : CalcCost(s1GTailSize, s2NormalSize);
+    typeCost[NORMAL_BLOCK][TAIL_BLOCK] =
+        (s2TailSize == 0U) ? 0U : CalcCost(s1NormalSize, s2TailSize);
+    typeCost[TAIL_BLOCK][TAIL_BLOCK] =
+        (s1GTailSize == 0U || s2TailSize == 0U) ? 0U : CalcCost(s1GTailSize, s2TailSize);
     return typeCost;
 }
 
-Range<int64_t> QuantLightningIndexerV2MetadataCpuKernel::CalcS2TokenRange(uint32_t s1GIdx, const BatchCache &batchCache)
-{
+Range<int64_t>
+QuantLightningIndexerV2MetadataCpuKernel::CalcS2TokenRange(uint32_t s1GIdx,
+                                                           const BatchCache &batchCache) {
     // no mask
     if (!attentionMode_) {
         return std::make_pair(0, static_cast<int64_t>(batchCache.revertS2Size));
@@ -164,9 +181,10 @@ Range<int64_t> QuantLightningIndexerV2MetadataCpuKernel::CalcS2TokenRange(uint32
 
     // 1. calc index of s2FirstToken, s2LastToken by index of s1GFirstToken, s1GLastToken
     int64_t s1GFirstToken = static_cast<int64_t>(s1GIdx) * static_cast<int64_t>(mBaseSize_);
-    int64_t s1GLastToken = std::min(s1GFirstToken + static_cast<int64_t>(mBaseSize_),
-                                    static_cast<int64_t>(batchCache.s1Size) * static_cast<int64_t>(groupSize_)) -
-                           1;
+    int64_t s1GLastToken =
+        std::min(s1GFirstToken + static_cast<int64_t>(mBaseSize_),
+                 static_cast<int64_t>(batchCache.s1Size) * static_cast<int64_t>(groupSize_)) -
+        1;
     int64_t s1FirstToken = 0;
     int64_t s1LastToken = 0;
     if (isS1G_) {
@@ -190,9 +208,9 @@ Range<int64_t> QuantLightningIndexerV2MetadataCpuKernel::CalcS2TokenRange(uint32
     return std::make_pair(s2FirstToken, s2LastToken);
 }
 
-void QuantLightningIndexerV2MetadataCpuKernel::CalcBatchCache(uint32_t bIdx, const SplitContext &splitContext,
-                                                              BatchCache &batchCache)
-{
+void QuantLightningIndexerV2MetadataCpuKernel::CalcBatchCache(uint32_t bIdx,
+                                                              const SplitContext &splitContext,
+                                                              BatchCache &batchCache) {
     const SplitInfo &splitInfo = splitContext.splitInfo;
 
     batchCache.bIdx = bIdx;
@@ -202,9 +220,10 @@ void QuantLightningIndexerV2MetadataCpuKernel::CalcBatchCache(uint32_t bIdx, con
     batchCache.nextTokenLeftUp = CalcNextTokenLeftUp(batchCache.s1Size, batchCache.revertS2Size);
 }
 
-void QuantLightningIndexerV2MetadataCpuKernel::CalcS1GCache(uint32_t s1GIdx, const SplitContext &splitContext,
-                                                            const BatchCache &batchCache, S1GCache &s1GCache)
-{
+void QuantLightningIndexerV2MetadataCpuKernel::CalcS1GCache(uint32_t s1GIdx,
+                                                            const SplitContext &splitContext,
+                                                            const BatchCache &batchCache,
+                                                            S1GCache &s1GCache) {
     const SplitInfo &splitInfo = splitContext.splitInfo;
 
     s1GCache.bIdx = batchCache.bIdx;
@@ -222,8 +241,10 @@ void QuantLightningIndexerV2MetadataCpuKernel::CalcS1GCache(uint32_t s1GIdx, con
     int64_t s2FirstToken = s2TokenRange.first;
     int64_t s2LastToken = s2TokenRange.second;
     // get valid range
-    s2FirstToken = Clip(s2FirstToken, static_cast<int64_t>(0), static_cast<int64_t>(batchCache.revertS2Size - 1U));
-    s2LastToken = Clip(s2LastToken, static_cast<int64_t>(0), static_cast<int64_t>(batchCache.revertS2Size - 1U));
+    s2FirstToken = Clip(s2FirstToken, static_cast<int64_t>(0),
+                        static_cast<int64_t>(batchCache.revertS2Size - 1U));
+    s2LastToken = Clip(s2LastToken, static_cast<int64_t>(0),
+                       static_cast<int64_t>(batchCache.revertS2Size - 1U));
 
     // get block start & end
     int64_t s2CmpLength = (s2LastToken - s2FirstToken + 1) / cmpRatio_;
@@ -254,24 +275,25 @@ void QuantLightningIndexerV2MetadataCpuKernel::CalcS1GCache(uint32_t s1GIdx, con
     BlockCost<int64_t> typeCost =
         CalcCostTable(mBaseSize_, s2BaseSize_, splitInfo.s1GTailSize[batchCache.bIdx], s2TailSize);
 
-    if (s1GIdx == (splitInfo.s1GBaseNum[batchCache.bIdx] - 1U) && splitInfo.s1GTailSize[batchCache.bIdx] != 0U) {
-        s1GCache.s1GCost =
-            typeCost[TAIL_BLOCK][NORMAL_BLOCK] * curNormalS2Num + typeCost[TAIL_BLOCK][TAIL_BLOCK] * curTailS2Num;
-        s1GCache.s1GLastBlockCost =
-            curTailS2Num > 0U ? typeCost[TAIL_BLOCK][TAIL_BLOCK] : typeCost[TAIL_BLOCK][NORMAL_BLOCK];
+    if (s1GIdx == (splitInfo.s1GBaseNum[batchCache.bIdx] - 1U) &&
+        splitInfo.s1GTailSize[batchCache.bIdx] != 0U) {
+        s1GCache.s1GCost = typeCost[TAIL_BLOCK][NORMAL_BLOCK] * curNormalS2Num +
+                           typeCost[TAIL_BLOCK][TAIL_BLOCK] * curTailS2Num;
+        s1GCache.s1GLastBlockCost = curTailS2Num > 0U ? typeCost[TAIL_BLOCK][TAIL_BLOCK]
+                                                      : typeCost[TAIL_BLOCK][NORMAL_BLOCK];
         s1GCache.s1GNormalBlockCost = typeCost[TAIL_BLOCK][NORMAL_BLOCK];
     } else {
-        s1GCache.s1GCost =
-            typeCost[NORMAL_BLOCK][NORMAL_BLOCK] * curNormalS2Num + typeCost[NORMAL_BLOCK][TAIL_BLOCK] * curTailS2Num;
-        s1GCache.s1GLastBlockCost =
-            curTailS2Num > 0U ? typeCost[NORMAL_BLOCK][TAIL_BLOCK] : typeCost[NORMAL_BLOCK][NORMAL_BLOCK];
+        s1GCache.s1GCost = typeCost[NORMAL_BLOCK][NORMAL_BLOCK] * curNormalS2Num +
+                           typeCost[NORMAL_BLOCK][TAIL_BLOCK] * curTailS2Num;
+        s1GCache.s1GLastBlockCost = curTailS2Num > 0U ? typeCost[NORMAL_BLOCK][TAIL_BLOCK]
+                                                      : typeCost[NORMAL_BLOCK][NORMAL_BLOCK];
         s1GCache.s1GNormalBlockCost = typeCost[NORMAL_BLOCK][NORMAL_BLOCK];
     }
 }
 
-void QuantLightningIndexerV2MetadataCpuKernel::CalcBatchCost(uint32_t bIdx, const SplitContext &splitContext,
-                                                             CostInfo &costInfo)
-{
+void QuantLightningIndexerV2MetadataCpuKernel::CalcBatchCost(uint32_t bIdx,
+                                                             const SplitContext &splitContext,
+                                                             CostInfo &costInfo) {
     const SplitInfo &splitInfo = splitContext.splitInfo;
 
     costInfo.bN2CostOfEachBatch[bIdx] = 0;
@@ -300,8 +322,7 @@ void QuantLightningIndexerV2MetadataCpuKernel::CalcBatchCost(uint32_t bIdx, cons
     }
 }
 
-void QuantLightningIndexerV2MetadataCpuKernel::CalcCostInfo(SplitContext &splitContext)
-{
+void QuantLightningIndexerV2MetadataCpuKernel::CalcCostInfo(SplitContext &splitContext) {
     const SplitInfo &splitInfo = splitContext.splitInfo;
     CostInfo &costInfo = splitContext.costInfo;
 
@@ -315,13 +336,13 @@ void QuantLightningIndexerV2MetadataCpuKernel::CalcCostInfo(SplitContext &splitC
     for (uint32_t bIdx = 0; bIdx < static_cast<uint32_t>(batchSize_); bIdx++) {
         CalcBatchCost(bIdx, splitContext, costInfo);
         costInfo.totalCost += costInfo.bN2CostOfEachBatch[bIdx] * numHeadsK_;
-        costInfo.totalBlockNum += costInfo.bN2BlockOfEachBatch[bIdx] * static_cast<uint32_t>(numHeadsK_);
+        costInfo.totalBlockNum +=
+            costInfo.bN2BlockOfEachBatch[bIdx] * static_cast<uint32_t>(numHeadsK_);
     }
 }
 
 void QuantLightningIndexerV2MetadataCpuKernel::UpdateCursor(const SplitContext &splitContext,
-                                                            AssignContext &assignContext)
-{
+                                                            AssignContext &assignContext) {
     const SplitInfo &splitInfo = splitContext.splitInfo;
     const CostInfo &costInfo = splitContext.costInfo;
 
@@ -329,7 +350,8 @@ void QuantLightningIndexerV2MetadataCpuKernel::UpdateCursor(const SplitContext &
     bool UpdateBatch = false;
 
     // Update S2
-    if (assignContext.curS2Idx >= assignContext.s1GCache.s2End) { // 边界assignInfo.s2End是取不到的开区间
+    if (assignContext.curS2Idx >=
+        assignContext.s1GCache.s2End) { // 边界assignInfo.s2End是取不到的开区间
         assignContext.curS2Idx = 0U;
         assignContext.curS1GIdx++;
         UpdateS1G = true;
@@ -342,8 +364,8 @@ void QuantLightningIndexerV2MetadataCpuKernel::UpdateCursor(const SplitContext &
     }
 
     // Update Batch
-    if (assignContext.curBN2Idx ==
-        static_cast<uint32_t>(batchSize_) * static_cast<uint32_t>(numHeadsK_)) { // 所有负载全部分配完
+    if (assignContext.curBN2Idx == static_cast<uint32_t>(batchSize_) *
+                                       static_cast<uint32_t>(numHeadsK_)) { // 所有负载全部分配完
         assignContext.curS1GIdx = 0U;
         assignContext.curS2Idx = 0U;
         assignContext.isFinished = true;
@@ -364,28 +386,30 @@ void QuantLightningIndexerV2MetadataCpuKernel::UpdateCursor(const SplitContext &
         assignContext.bN2Block = costInfo.bN2BlockOfEachBatch[assignContext.curBIdx];
     }
     if (UpdateS1G) {
-        CalcS1GCache(assignContext.curS1GIdx, splitContext, assignContext.batchCache, assignContext.s1GCache);
+        CalcS1GCache(assignContext.curS1GIdx, splitContext, assignContext.batchCache,
+                     assignContext.s1GCache);
         assignContext.curS2Idx = assignContext.s1GCache.s2Start;
     }
 }
 
 void QuantLightningIndexerV2MetadataCpuKernel::AssignByBatch(const SplitContext &splitContext,
-                                                             AssignContext &assignContext)
-{
+                                                             AssignContext &assignContext) {
     if (assignContext.isFinished) {
         return;
     }
     const CostInfo &costInfo = splitContext.costInfo;
     while (assignContext.bN2Cost == 0 ||
            IsWithinTolerance(assignContext.coreCache.costLimit,
-                             costInfo.bN2LastBlockCostOfEachBatch[assignContext.curBIdx] / FA_TOLERANCE_RATIO,
+                             costInfo.bN2LastBlockCostOfEachBatch[assignContext.curBIdx] /
+                                 FA_TOLERANCE_RATIO,
                              assignContext.coreCache.cost + assignContext.bN2Cost)) {
         assignContext.coreCache.cost += assignContext.bN2Cost;
         assignContext.coreCache.block += assignContext.bN2Block;
         assignContext.curBN2Idx++;
 
         // to the end
-        if (assignContext.curBN2Idx == static_cast<uint32_t>(batchSize_) * static_cast<uint32_t>(numHeadsK_)) {
+        if (assignContext.curBN2Idx ==
+            static_cast<uint32_t>(batchSize_) * static_cast<uint32_t>(numHeadsK_)) {
             assignContext.curS1GIdx = 0U;
             assignContext.curS2Idx = 0U;
             assignContext.isFinished = true;
@@ -401,14 +425,14 @@ void QuantLightningIndexerV2MetadataCpuKernel::AssignByBatch(const SplitContext 
         assignContext.bN2Cost = costInfo.bN2CostOfEachBatch[assignContext.curBIdx];
         assignContext.bN2Block = costInfo.bN2BlockOfEachBatch[assignContext.curBIdx];
         assignContext.curS1GIdx = 0U;
-        CalcS1GCache(assignContext.curS1GIdx, splitContext, assignContext.batchCache, assignContext.s1GCache);
+        CalcS1GCache(assignContext.curS1GIdx, splitContext, assignContext.batchCache,
+                     assignContext.s1GCache);
         assignContext.curS2Idx = assignContext.s1GCache.s2Start;
     }
 }
 
 void QuantLightningIndexerV2MetadataCpuKernel::AssignByRow(const SplitContext &splitContext,
-                                                           AssignContext &assignContext)
-{
+                                                           AssignContext &assignContext) {
     if (assignContext.isFinished) {
         return;
     }
@@ -420,24 +444,24 @@ void QuantLightningIndexerV2MetadataCpuKernel::AssignByRow(const SplitContext &s
         assignContext.coreCache.block += assignContext.s1GCache.s1GBlock;
 
         // 当前batch被分配一行出去，更新剩余负载
-        assignContext.bN2Cost = assignContext.bN2Cost > assignContext.s1GCache.s1GCost ?
-                                    assignContext.bN2Cost - assignContext.s1GCache.s1GCost :
-                                    0;
-        assignContext.bN2Block = assignContext.bN2Block > assignContext.s1GCache.s1GBlock ?
-                                     assignContext.bN2Block - assignContext.s1GCache.s1GBlock :
-                                     0U;
+        assignContext.bN2Cost = assignContext.bN2Cost > assignContext.s1GCache.s1GCost
+                                    ? assignContext.bN2Cost - assignContext.s1GCache.s1GCost
+                                    : 0;
+        assignContext.bN2Block = assignContext.bN2Block > assignContext.s1GCache.s1GBlock
+                                     ? assignContext.bN2Block - assignContext.s1GCache.s1GBlock
+                                     : 0U;
         // 计算新一行的信息
         do {
             assignContext.curS1GIdx++;
-            CalcS1GCache(assignContext.curS1GIdx, splitContext, assignContext.batchCache, assignContext.s1GCache);
+            CalcS1GCache(assignContext.curS1GIdx, splitContext, assignContext.batchCache,
+                         assignContext.s1GCache);
         } while (assignContext.s1GCache.s1GBlock == 0);
         assignContext.curS2Idx = assignContext.s1GCache.s2Start;
     }
 }
 
 void QuantLightningIndexerV2MetadataCpuKernel::AssignByBlock(const SplitContext &splitContext,
-                                                             AssignContext &assignContext)
-{
+                                                             AssignContext &assignContext) {
     if (assignContext.isFinished) {
         return;
     }
@@ -463,8 +487,7 @@ void QuantLightningIndexerV2MetadataCpuKernel::AssignByBlock(const SplitContext 
 }
 
 void QuantLightningIndexerV2MetadataCpuKernel::ForceAssign(const SplitContext &splitContext,
-                                                           AssignContext &assignContext)
-{
+                                                           AssignContext &assignContext) {
     if (assignContext.isFinished) {
         return;
     }
@@ -486,9 +509,8 @@ void QuantLightningIndexerV2MetadataCpuKernel::ForceAssign(const SplitContext &s
     UpdateCursor(splitContext, assignContext);
 }
 
-bool QuantLightningIndexerV2MetadataCpuKernel::IsNeedRecordFDInfo(const AssignContext &assignContext,
-                                                                  const SplitResult &splitRes)
-{
+bool QuantLightningIndexerV2MetadataCpuKernel::IsNeedRecordFDInfo(
+    const AssignContext &assignContext, const SplitResult &splitRes) {
     // 切分点大概率不会刚好在行尾，因此滞后处理归约信息的统计，到下一个切分点再判断是否需要归约
     // 核0无需处理
     if (assignContext.curCoreIdx == 0U) {
@@ -507,19 +529,20 @@ bool QuantLightningIndexerV2MetadataCpuKernel::IsNeedRecordFDInfo(const AssignCo
 }
 
 void QuantLightningIndexerV2MetadataCpuKernel::RecordFDInfo(const SplitContext &splitContext,
-                                                            const AssignContext &assignContext, SplitResult &result)
-{
+                                                            const AssignContext &assignContext,
+                                                            SplitResult &result) {
     const SplitInfo &splitInfo = splitContext.splitInfo;
     // 需要规约的行是上一个核的切分点所在位置
-    uint32_t splitBIdx = result.bN2End[assignContext.curCoreIdx - 1U] / static_cast<uint32_t>(numHeadsK_);
+    uint32_t splitBIdx =
+        result.bN2End[assignContext.curCoreIdx - 1U] / static_cast<uint32_t>(numHeadsK_);
     uint32_t splitS1GIdx = result.gS1End[assignContext.curCoreIdx - 1U];
     uint32_t s1Size = GetS1SeqSize(splitBIdx);
 
     // 计算归约数据的FD均衡划分信息
-    uint32_t curFdS1gSize =
-        (splitS1GIdx == splitInfo.s1GBaseNum[splitBIdx] - 1U) ?
-            (static_cast<uint64_t>(s1Size) * groupSize_ - static_cast<uint64_t>(splitS1GIdx) * mBaseSize_) :
-            mBaseSize_;
+    uint32_t curFdS1gSize = (splitS1GIdx == splitInfo.s1GBaseNum[splitBIdx] - 1U)
+                                ? (static_cast<uint64_t>(s1Size) * groupSize_ -
+                                   static_cast<uint64_t>(splitS1GIdx) * mBaseSize_)
+                                : mBaseSize_;
     // 记录
     result.maxS2SplitNum = std::max(result.maxS2SplitNum, assignContext.curKvSplitPart);
     // 若存在头归约，则切分点一定为上一个核结束的位置
@@ -532,17 +555,18 @@ void QuantLightningIndexerV2MetadataCpuKernel::RecordFDInfo(const SplitContext &
 }
 
 void QuantLightningIndexerV2MetadataCpuKernel::AssignBlockToCore(const SplitContext &splitContext,
-                                                                 AssignContext &assignContext, SplitResult &result)
-{
+                                                                 AssignContext &assignContext,
+                                                                 SplitResult &result) {
     const CostInfo &costInfo = splitContext.costInfo;
     result.firstFdDataWorkspaceIdx[assignContext.curCoreIdx] =
         assignContext.preFdDataNum + assignContext.curKvSplitPart - 1U;
     assignContext.coreCache = {};
-    assignContext.coreCache.costLimit = assignContext.unassignedCost / (aicCoreNum_ - assignContext.curCoreIdx);
+    assignContext.coreCache.costLimit =
+        assignContext.unassignedCost / (aicCoreNum_ - assignContext.curCoreIdx);
     if (!supportFd_) {
-        assignContext.coreCache.costLimit = costInfo.maxS1GCost > assignContext.coreCache.costLimit ?
-                                                costInfo.maxS1GCost :
-                                                assignContext.coreCache.costLimit;
+        assignContext.coreCache.costLimit = costInfo.maxS1GCost > assignContext.coreCache.costLimit
+                                                ? costInfo.maxS1GCost
+                                                : assignContext.coreCache.costLimit;
     }
     // 1、按整batch分配
     AssignByBatch(splitContext, assignContext);
@@ -574,9 +598,9 @@ void QuantLightningIndexerV2MetadataCpuKernel::AssignBlockToCore(const SplitCont
     }
 }
 
-void QuantLightningIndexerV2MetadataCpuKernel::CalcSplitPlan(int64_t costLimit, const SplitContext &splitContext,
-                                                             SplitResult &result)
-{
+void QuantLightningIndexerV2MetadataCpuKernel::CalcSplitPlan(int64_t costLimit,
+                                                             const SplitContext &splitContext,
+                                                             SplitResult &result) {
     const CostInfo &costInfo = splitContext.costInfo;
     if (aicCoreNum_ == 0U) {
         return;
@@ -590,7 +614,8 @@ void QuantLightningIndexerV2MetadataCpuKernel::CalcSplitPlan(int64_t costLimit, 
     assignContext.bN2Cost = costInfo.bN2CostOfEachBatch[assignContext.curBIdx];
     assignContext.bN2Block = costInfo.bN2BlockOfEachBatch[assignContext.curBIdx];
     CalcBatchCache(assignContext.curBIdx, splitContext, assignContext.batchCache);
-    CalcS1GCache(assignContext.curS1GIdx, splitContext, assignContext.batchCache, assignContext.s1GCache);
+    CalcS1GCache(assignContext.curS1GIdx, splitContext, assignContext.batchCache,
+                 assignContext.s1GCache);
     assignContext.curS2Idx = assignContext.s1GCache.s2Start;
     for (uint32_t i = 0; i < aicCoreNum_; ++i) {
         if (result.maxCost > costLimit) {
@@ -603,7 +628,8 @@ void QuantLightningIndexerV2MetadataCpuKernel::CalcSplitPlan(int64_t costLimit, 
         AssignBlockToCore(splitContext, assignContext, result);
         // Keep trailing zero-cost batches in the last AIC range so their outputs are initialized.
         if (!assignContext.isFinished && assignContext.unassignedCost <= 0) {
-            result.bN2End[i] = static_cast<uint32_t>(batchSize_) * static_cast<uint32_t>(numHeadsK_);
+            result.bN2End[i] =
+                static_cast<uint32_t>(batchSize_) * static_cast<uint32_t>(numHeadsK_);
             result.gS1End[i] = 0U;
             result.s2End[i] = 0U;
             assignContext.isFinished = true;
@@ -612,8 +638,7 @@ void QuantLightningIndexerV2MetadataCpuKernel::CalcSplitPlan(int64_t costLimit, 
     result.usedCoreNum = assignContext.curCoreIdx + 1;
 }
 
-void QuantLightningIndexerV2MetadataCpuKernel::SplitFD(SplitResult &splitRes)
-{
+void QuantLightningIndexerV2MetadataCpuKernel::SplitFD(SplitResult &splitRes) {
     // 计算FD的总数据量
     uint64_t totalFDLoad = 0;
     for (uint32_t i = 0; i < splitRes.numOfFdHead; i++) {
@@ -635,7 +660,8 @@ void QuantLightningIndexerV2MetadataCpuKernel::SplitFD(SplitResult &splitRes)
             continue;
         }
         // 计算当前归约任务所用核数，向下取整，避免使用核数超出总核数
-        uint32_t curFDVectorNum = splitRes.fdRes.fdS2SplitNum[i] * splitRes.fdRes.fdMSize[i] / averageLoad;
+        uint32_t curFDVectorNum =
+            splitRes.fdRes.fdS2SplitNum[i] * splitRes.fdRes.fdMSize[i] / averageLoad;
         curFDVectorNum = std::max(1U, curFDVectorNum);
         // 计算当前归约任务每个核的行数，向上取整，避免行数为0
         uint32_t curAveMSize = (splitRes.fdRes.fdMSize[i] + curFDVectorNum - 1U) / curFDVectorNum;
@@ -647,7 +673,8 @@ void QuantLightningIndexerV2MetadataCpuKernel::SplitFD(SplitResult &splitRes)
             splitRes.fdRes.fdIdx[curCoreIndex] = i;
             splitRes.fdRes.fdMStart[curCoreIndex] = vid * curAveMSize;
             splitRes.fdRes.fdMNum[curCoreIndex] =
-                (vid < curFDVectorNum - 1) ? curAveMSize : (splitRes.fdRes.fdMSize[i] - vid * curAveMSize);
+                (vid < curFDVectorNum - 1) ? curAveMSize
+                                           : (splitRes.fdRes.fdMSize[i] - vid * curAveMSize);
             curCoreIndex++;
         }
         // 更新冗余vec核数
@@ -656,8 +683,7 @@ void QuantLightningIndexerV2MetadataCpuKernel::SplitFD(SplitResult &splitRes)
     splitRes.fdRes.fdUsedVecNum = curCoreIndex;
 }
 
-bool QuantLightningIndexerV2MetadataCpuKernel::BalanceSchedule(SplitResult &splitRes)
-{
+bool QuantLightningIndexerV2MetadataCpuKernel::BalanceSchedule(SplitResult &splitRes) {
     SplitContext splitContext(batchSize_);
     // 1、划分基本块，统计信息
     CalcSplitInfo(splitContext);
@@ -682,9 +708,9 @@ bool QuantLightningIndexerV2MetadataCpuKernel::BalanceSchedule(SplitResult &spli
     return true;
 }
 
-bool QuantLightningIndexerV2MetadataCpuKernel::GenMetadata(SplitResult &splitRes)
-{
-    optiling::detail::QliV2Metadata *metadataPtr = static_cast<optiling::detail::QliV2Metadata *>(metadata_->GetData());
+bool QuantLightningIndexerV2MetadataCpuKernel::GenMetadata(SplitResult &splitRes) {
+    optiling::detail::QliV2Metadata *metadataPtr =
+        static_cast<optiling::detail::QliV2Metadata *>(metadata_->GetData());
     *metadataPtr = {};
     // LI Metadata Generate
     for (size_t i = 0; i < aicCoreNum_; ++i) {
@@ -715,8 +741,10 @@ bool QuantLightningIndexerV2MetadataCpuKernel::GenMetadata(SplitResult &splitRes
         uint32_t curFdIdx = splitRes.fdRes.fdIdx[i];
         metadataPtr->qldV2Metadata[i][QLD_V2_BN2_IDX_INDEX] = splitRes.fdRes.fdBN2Idx[curFdIdx];
         metadataPtr->qldV2Metadata[i][QLD_V2_M_IDX_INDEX] = splitRes.fdRes.fdMIdx[curFdIdx];
-        metadataPtr->qldV2Metadata[i][QLD_V2_WORKSPACE_IDX_INDEX] = splitRes.fdRes.fdWorkspaceIdx[curFdIdx];
-        metadataPtr->qldV2Metadata[i][QLD_V2_WORKSPACE_NUM_INDEX] = splitRes.fdRes.fdS2SplitNum[curFdIdx];
+        metadataPtr->qldV2Metadata[i][QLD_V2_WORKSPACE_IDX_INDEX] =
+            splitRes.fdRes.fdWorkspaceIdx[curFdIdx];
+        metadataPtr->qldV2Metadata[i][QLD_V2_WORKSPACE_NUM_INDEX] =
+            splitRes.fdRes.fdS2SplitNum[curFdIdx];
         metadataPtr->qldV2Metadata[i][QLD_V2_M_START_INDEX] = splitRes.fdRes.fdMStart[i];
         metadataPtr->qldV2Metadata[i][QLD_V2_M_NUM_INDEX] = splitRes.fdRes.fdMNum[i];
     }
@@ -724,14 +752,18 @@ bool QuantLightningIndexerV2MetadataCpuKernel::GenMetadata(SplitResult &splitRes
 }
 
 } // namespace aicpu
-extern "C" int dsv41_qli_metadata(int batch, int cores, const int32_t* cu,
-    const int32_t* lengths, const int32_t* residual, int ratio, uint32_t* output) {
-    if (batch < 0 || cores < 1 || cores > 36 || (ratio != 1 && ratio != 2)) return 1;
-    for (int i=0; i<batch; ++i) {
-        if (cu[i]<0 || cu[i+1]<cu[i] || lengths[i]<0 || residual[i]<0 || residual[i]>=ratio) return 2;
+extern "C" int dsv41_qli_metadata(int batch, int cores, const int32_t *cu, const int32_t *lengths,
+                                  const int32_t *residual, int ratio, uint32_t *output) {
+    if (batch < 0 || cores < 1 || cores > 36 || (ratio != 1 && ratio != 2))
+        return 1;
+    for (int i = 0; i < batch; ++i) {
+        if (cu[i] < 0 || cu[i + 1] < cu[i] || lengths[i] < 0 || residual[i] < 0 ||
+            residual[i] >= ratio)
+            return 2;
     }
-    if (cu[0]!=0) return 3;
-    std::fill(output, output+1024, 0);
+    if (cu[0] != 0)
+        return 3;
+    std::fill(output, output + 1024, 0);
     aicpu::QuantLightningIndexerV2MetadataCpuKernel op;
-    return op.Generate(batch,cores,cu,lengths,residual,ratio,output) ? 0 : 4;
+    return op.Generate(batch, cores, cu, lengths, residual, ratio, output) ? 0 : 4;
 }

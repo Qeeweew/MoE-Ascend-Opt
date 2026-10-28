@@ -145,10 +145,15 @@ mask先于实际读取。Graph更新位置、mapping和ragged commit lengths，�
 先由主构建显式生成两个小型特化，测试本身不构建：
 
 ```python
-build_operator('dense_projection', 'deepseek_v4_1_kernels/build/integration-projection-index',
-               K=512, COLUMNS=128)
-build_operator('rms_norm', 'deepseek_v4_1_kernels/build/integration-rms-index',
-               D=128, EPS=1e-20)
+build_operator(
+    "dense_projection",
+    "deepseek_v4_1_kernels/build/integration-projection-index",
+    K=512,
+    COLUMNS=128,
+)
+build_operator(
+    "rms_norm", "deepseek_v4_1_kernels/build/integration-rms-index", D=128, EPS=1e-20
+)
 ```
 
 根目录、既有独立Python环境下：

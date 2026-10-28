@@ -14,14 +14,15 @@ from types import SimpleNamespace
 import torch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 
+from deepseek_v4_1_kernels.paths import ROOT
+
 logger = logging.getLogger(__name__)
 
 
 class DSV41AttentionBackend(AttentionBackend):
     def __init__(self, runner):
-        from ascendflow.runtime.torch import TorchRuntime
-
         from deepseek_v4_1_kernels.ops import PositionQuant
+        from deepseek_v4_1_kernels.runtime.ascendflow import default_runtime
 
         self.config = runner.model_config.hf_config
         self.pool = runner.token_to_kv_pool
@@ -32,12 +33,15 @@ class DSV41AttentionBackend(AttentionBackend):
         if self.device.index is None:
             self.device = torch.device("npu", 0)
         self.data_type = self.kv_cache_dtype = torch.bfloat16
-        self.runtime = TorchRuntime()
-        self.runtime.__enter__()
+        self.runtime = default_runtime()
         self.position = PositionQuant(device=self.device)
         self.context_len = runner.model_config.context_len
         self.max_seq = ((self.context_len + 127) // 128) * 128
-        self.root = Path(os.environ["DSV41_ATTENTION_DIR"])
+        self.root = Path(
+            os.environ.get(
+                "DSV41_ATTENTION_DIR", ROOT / "build/sglang_dynamic_attention"
+            )
+        )
         self.shapes = sorted(
             (int(p.name.split("_")[0][1:]), int(p.name.split("_")[1][1:]), p)
             for p in self.root.glob("b*_t*")
@@ -70,9 +74,14 @@ class DSV41AttentionBackend(AttentionBackend):
             self.ced = CED(device=self.device)
             from sglang.srt.runtime_context import get_schedule
 
-            capacity = min(get_schedule().chunked_prefill_size, max(b for b, _, _ in self.shapes) * 128)
+            capacity = min(
+                get_schedule().chunked_prefill_size,
+                max(b for b, _, _ in self.shapes) * 128,
+            )
             if not any(t == capacity for _, t, _ in self.shapes):
-                raise RuntimeError("prebuild CED tail buckets with prepare_dsv41.py --enable-decoder-swa-bounded-replay")
+                raise RuntimeError(
+                    "prebuild CED tail buckets with prepare_dsv41.py --enable-decoder-swa-bounded-replay"
+                )
 
     def clear_request_state(self, request):
         self.request_prefixes.pop(request, None)
@@ -103,7 +112,9 @@ class DSV41AttentionBackend(AttentionBackend):
             )
         b, t, path = min(available, key=lambda x: (x[1] * x[0], x[1], x[0]))
         if decode == "tail" and t > 2 * max(128, rows):
-            raise RuntimeError(f"prebuild a bounded CED tail bucket for B={batch}, T={rows}; refusing T={t} padding")
+            raise RuntimeError(
+                f"prebuild a bounded CED tail bucket for B={batch}, T={rows}; refusing T={t} padding"
+            )
         eager = decode is False or decode == "tail"
         if eager:
             # Prefill runs eagerly. Retaining every actual (B, rows) shape
@@ -121,11 +132,18 @@ class DSV41AttentionBackend(AttentionBackend):
             # arenas that TorchRuntime retains until shutdown.
             self.operators[path] = SimpleNamespace(
                 swa=WindowAttention(self.runtime, (path / "swa/swa_mla.so").resolve()),
-                sparse={r: SparseAttention(self.runtime, (path / f"c{r}/sparse_mla.so").resolve())
-                        for r in (1, 2)},
+                sparse={
+                    r: SparseAttention(
+                        self.runtime, (path / f"c{r}/sparse_mla.so").resolve()
+                    )
+                    for r in (1, 2)
+                },
             )
         operators = self.operators[path]
-        empty = lambda shape, dtype: torch.zeros(shape, dtype=dtype, device=self.device)
+
+        def empty(shape, dtype):
+            return torch.zeros(shape, dtype=dtype, device=self.device)
+
         meta = SimpleNamespace(
             batch=batch,
             rows=rows,
@@ -164,6 +182,9 @@ class DSV41AttentionBackend(AttentionBackend):
             (batch, self.max_seq // 128), dtype=torch.int32, device="cpu"
         )
         for layer in self.config.index_source_layer_ids:
+            if self.ced_enabled and decode is False and layer >= self.ced_cut:
+                # These Indexer sources run only with the bounded tail metadata.
+                continue
             r = self.config.compress_ratios[layer]
             mode = (
                 "source"
@@ -210,7 +231,9 @@ class DSV41AttentionBackend(AttentionBackend):
             raise ValueError("V4.1 request exceeds deployment context capacity")
         requests = fb.req_pool_indices[:batch].to(device="cpu", dtype=torch.int64)
         if self.invalid_requests.intersection(requests.tolist()):
-            raise RuntimeError("V4.1 request state is invalid after a failed CED forward; release the request slot")
+            raise RuntimeError(
+                "V4.1 request state is invalid after a failed CED forward; release the request slot"
+            )
         cu = torch.tensor([0] + counts, dtype=torch.int32, device="cpu").cumsum(0).int()
         if int(cu[-1]) != rows:
             raise ValueError(
@@ -225,14 +248,17 @@ class DSV41AttentionBackend(AttentionBackend):
         swa_pages = (
             self.pool.translate_loc_from_full_to_swa(full_pages.long()) // 128
         ).int()
-        pad = lambda x, n: torch.cat(
-            (
-                x,
-                torch.zeros(
-                    (n - x.shape[0], *x.shape[1:]), dtype=x.dtype, device=x.device
-                ),
+
+        def pad(x, n):
+            return torch.cat(
+                (
+                    x,
+                    torch.zeros(
+                        (n - x.shape[0], *x.shape[1:]), dtype=x.dtype, device=x.device
+                    ),
+                )
             )
-        )
+
         meta.cu.copy_(torch.cat((cu, cu[-1:].expand(meta.b - batch))))
         meta.lengths.copy_(pad(lengths, meta.b))
         # NPU req pool reserves row zero for Graph padding. Give every padded
@@ -288,15 +314,21 @@ class DSV41AttentionBackend(AttentionBackend):
         from moe_ascend_npu.patches.dsv41_prefill import TailRows
 
         rows = tail_capacity(cu)
-        mapping = self.ced.metadata(full.cu[:full.batch + 1].contiguous(), capacity=rows)
+        mapping = self.ced.metadata(
+            full.cu[: full.batch + 1].contiguous(), capacity=rows
+        )
         tail = self._bucket(full.batch, rows, "tail")
         tail_counts = [min(n, 128) for n in counts]
-        tail_cu = torch.tensor([0] + tail_counts, dtype=torch.int32, device="cpu").cumsum(0).int()
+        tail_cu = (
+            torch.tensor([0] + tail_counts, dtype=torch.int32, device="cpu")
+            .cumsum(0)
+            .int()
+        )
         tail.cu.copy_(torch.cat((tail_cu, tail_cu[-1:].expand(tail.b - tail.batch))))
         for name in ("lengths", "table", "compressed_table"):
             target = getattr(tail, name)
             target.zero_()
-            target[:full.batch].copy_(getattr(full, name)[:full.batch])
+            target[: full.batch].copy_(getattr(full, name)[: full.batch])
         tail.requests.copy_(full.requests)
         tail.accepted.copy_(torch.tensor(tail_counts, dtype=torch.int32, device="cpu"))
         tail.accepted.masked_fill_(full.accepted == 0, 0)
@@ -307,7 +339,12 @@ class DSV41AttentionBackend(AttentionBackend):
             tail.cmp_lengths[r].copy_(full.cmp_lengths[r])
             tail.residual[r].copy_(full.residual[r])
         tail.window.zero_()
-        floor_lengths = torch.cat([torch.arange(1, n + 1, dtype=torch.int32, device="cpu") for n in tail_counts])
+        floor_lengths = torch.cat(
+            [
+                torch.arange(1, n + 1, dtype=torch.int32, device="cpu")
+                for n in tail_counts
+            ]
+        )
         tail.window[:rows, 0].copy_(floor_lengths)
         for layer, plan in tail.plans.items():
             r = self.config.compress_ratios[layer]
@@ -319,7 +356,9 @@ class DSV41AttentionBackend(AttentionBackend):
             plan._config.maxSeqlenQ = rows
         tail.late_layer_tail = TailRows(
             token_indices=mapping.row_map.long(),
-            positions=self.ced.gather(fb.positions.long().contiguous(), mapping.row_map),
+            positions=self.ced.gather(
+                fb.positions.long().contiguous(), mapping.row_map
+            ),
             extend_seq_lens=mapping.tail_cu[1:] - mapping.tail_cu[:-1],
             extend_seq_lens_cpu=tail_counts,
             swa_out_cache_loc=tail.swa_slots,
@@ -328,8 +367,12 @@ class DSV41AttentionBackend(AttentionBackend):
         )
         self.tail_forward_metadata = tail
         # No device readback in the layer loop or the completion hooks.
-        keep = torch.cat([torch.arange(int(cu[i + 1]) - n, int(cu[i + 1]), device="cpu")
-                          for i, n in enumerate(tail_counts)])
+        keep = torch.cat(
+            [
+                torch.arange(int(cu[i + 1]) - n, int(cu[i + 1]), device="cpu")
+                for i, n in enumerate(tail_counts)
+            ]
+        )
         self._ced_pending = (full.full_slots.cpu()[keep], full.swa_slots.cpu()[keep])
 
     def enter_late_layer_tail(self, fb):
@@ -339,8 +382,9 @@ class DSV41AttentionBackend(AttentionBackend):
         rows = tail.late_layer_tail
         for r in (1, 2):
             tail.indices[r].fill_(-1)
-            self.ced.gather(full.indices[r], rows.row_map,
-                            out=tail.indices[r][:tail.rows])
+            self.ced.gather(
+                full.indices[r], rows.row_map, out=tail.indices[r][: tail.rows]
+            )
         if full.candidates is not None:
             self.ced.gather(full.candidates, rows.row_map, out=tail.candidates)
         # Preserve the exact original objects, including optional scalar tensors.
@@ -350,7 +394,7 @@ class DSV41AttentionBackend(AttentionBackend):
             "out_cache_loc": tail.full_slots,
             "extend_seq_lens": rows.extend_seq_lens,
             "extend_seq_lens_cpu": rows.extend_seq_lens_cpu,
-            "extend_start_loc": tail.cu[:tail.batch],
+            "extend_start_loc": tail.cu[: tail.batch],
             "extend_num_tokens": tail.rows,
             "global_num_token_non_padded_cpu": tail.rows,
         }
@@ -415,7 +459,9 @@ class DSV41AttentionBackend(AttentionBackend):
     def forward_low_ratio_sources(self, *, layer, x, q_lora, positions, forward_batch):
         meta, r = self.forward_metadata, layer.compress_ratio
         if meta.late_layer_tail is not None and layer.compressor is not None:
-            raise RuntimeError("CED late queries cannot advance source compressor state")
+            raise RuntimeError(
+                "CED late queries cannot advance source compressor state"
+            )
         if layer.compressor is not None:
             source = self._source(layer)
             # The scheduler owns the committed prefix; warmup/capture do not
@@ -495,7 +541,7 @@ class DSV41AttentionBackend(AttentionBackend):
                     if staging is None or staging.shape[0] < m.t:
                         staging = q.new_empty((m.t, 64, 512))
                         setattr(self, name, staging)
-                    m.q = staging[:m.t]
+                    m.q = staging[: m.t]
                 else:
                     m.q = q.new_empty((m.t, 64, 512))
                 m.q.zero_()

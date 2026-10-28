@@ -53,13 +53,13 @@ def _metadata(self, fb, in_capture=False):
         prefix = torch.cat((prefix, prefix.new_zeros(batch - prefix.numel())))
     requests = fb.req_pool_indices[:batch].to(device="cpu", dtype=torch.int64)
     if self.invalid_requests.intersection(requests.tolist()):
-        raise RuntimeError("V4.1 request state is invalid after a failed CED forward; release the request slot")
+        raise RuntimeError(
+            "V4.1 request state is invalid after a failed CED forward; release the request slot"
+        )
     dummy = requests == 0
     prefix[dummy] = 0
     if bool((prefix < 0).any()) or bool((prefix + width > self.max_seq).any()):
-        raise ValueError(
-            "DSpark verify window exceeds deployment page-table capacity"
-        )
+        raise ValueError("DSpark verify window exceeds deployment page-table capacity")
     for request, start in zip(requests.tolist(), prefix.tolist()):
         if request and start % 2 and self.request_prefixes.get(request) != start:
             raise ValueError(
@@ -120,9 +120,10 @@ def _record(self, layer, source):
     records = meta.verify_sources
     if layer.layer_id not in records:
         rows, batch = meta.rows, meta.batch
-        allocate = lambda shape, dtype: torch.empty(
-            shape, dtype=dtype, device=self.device
-        )
+
+        def allocate(shape, dtype):
+            return torch.empty(shape, dtype=dtype, device=self.device)
+
         state = CompressorState.allocate(source.slots, device=self.device)
         records[layer.layer_id] = SimpleNamespace(
             source=source,

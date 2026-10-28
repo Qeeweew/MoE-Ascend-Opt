@@ -1,11 +1,12 @@
 /**
  * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
+ * This program is free software, you can redistribute it and/or modify it under the terms and
+ * conditions of CANN Open Software License Agreement Version 2.0 (the "License"). Please refer to
+ * the License for details. You may not use this file except in compliance with the License. THIS
+ * SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A
+ * PARTICULAR PURPOSE. See LICENSE in the root of the software repository for the full text of the
+ * License.
  */
 
 // Derived host-only scheduler; all arithmetic scheduling methods retain upstream code.
@@ -17,7 +18,14 @@
 #include <vector>
 #include <array>
 #include "vendor/qli/quant_lightning_indexer_v2_metadata.h"
-namespace aicpu { struct Tensor { void* data; void* GetData() const { return data; } }; }
+namespace aicpu {
+struct Tensor {
+    void *data;
+    void *GetData() const {
+        return data;
+    }
+};
+} // namespace aicpu
 namespace aicpu {
 constexpr int64_t FA_TOLERANCE_RATIO = 2;
 constexpr uint32_t COST_WEIGHT_M = 6U;
@@ -25,11 +33,7 @@ constexpr uint32_t COST_WEIGHT_S2 = 10U;
 constexpr uint32_t S1_BASE_SIZE_SMALL = 2;
 constexpr uint32_t TOPK_6K = 6144;
 
-enum BlockType : uint32_t {
-    NORMAL_BLOCK = 0,
-    TAIL_BLOCK,
-    BLOCK_MAX_TYPE
-};
+enum BlockType : uint32_t { NORMAL_BLOCK = 0, TAIL_BLOCK, BLOCK_MAX_TYPE };
 
 enum class SparseMode : uint8_t {
     DEFAULT_MASK = 0,
@@ -40,21 +44,15 @@ enum class SparseMode : uint8_t {
     SPARSE_BUTT,
 };
 
-enum class ValidSocVersion {
-    ASCEND910B = 0,
-    ASCEND950,
-    RESERVED_VERSION = 99999
-};
+enum class ValidSocVersion { ASCEND910B = 0, ASCEND950, RESERVED_VERSION = 99999 };
+
+template <class T> using Range = std::pair<T, T>;
 
 template <class T>
-using Range = std::pair<T, T>;
+using BlockCost = std::array<std::array<T, static_cast<size_t>(BLOCK_MAX_TYPE)>,
+                             static_cast<size_t>(BLOCK_MAX_TYPE)>;
 
-template <class T>
-using BlockCost = std::array<std::array<T, static_cast<size_t>(BLOCK_MAX_TYPE)>, static_cast<size_t>(BLOCK_MAX_TYPE)>;
-
-template <typename T>
-T Clip(T value, T minValue, T maxValue)
-{
+template <typename T> T Clip(T value, T minValue, T maxValue) {
     if (value < minValue) {
         return minValue;
     }
@@ -64,9 +62,7 @@ T Clip(T value, T minValue, T maxValue)
     return value;
 }
 
-template <typename T>
-inline bool IsWithinTolerance(T limit, T tolerance, T value)
-{
+template <typename T> inline bool IsWithinTolerance(T limit, T tolerance, T value) {
     return limit + tolerance >= value;
 }
 
@@ -75,25 +71,18 @@ struct FlashDecodeResult {
     uint32_t fdUsedVecNum{0U}; // 归约过程使用的vector数量
     // 1、归约任务的索引信息
     std::vector<uint32_t> fdBN2Idx{}; // 每个归约任务的BN2索引，脚标为归约任务的序号，最大为核数-1
-    std::vector<uint32_t> fdMIdx{};         // 每个归约任务的GS1索引，脚标为归约任务的序号
+    std::vector<uint32_t> fdMIdx{}; // 每个归约任务的GS1索引，脚标为归约任务的序号
     std::vector<uint32_t> fdWorkspaceIdx{}; // 每个归约任务在workspace中的存放位置
     std::vector<uint32_t> fdS2SplitNum{}; // 每个归约任务的S2核间切分份数，脚标为归约任务的序号
-    std::vector<uint32_t> fdMSize{};      // 每个归约任务m轴大小，脚标为归约任务的序号
+    std::vector<uint32_t> fdMSize{}; // 每个归约任务m轴大小，脚标为归约任务的序号
     // 2、FD负载均衡阶段，归约任务的分核（vec）信息
-    std::vector<uint32_t> fdIdx{};    // FD负载均衡阶段，每个vector处理的归约任务对应ID
+    std::vector<uint32_t> fdIdx{}; // FD负载均衡阶段，每个vector处理的归约任务对应ID
     std::vector<uint32_t> fdMStart{}; // FD负载均衡阶段，每个vector处理的归约任务的m轴起点
-    std::vector<uint32_t> fdMNum{};   // FD负载均衡阶段，每个vector处理的归约任务的m轴行数
+    std::vector<uint32_t> fdMNum{}; // FD负载均衡阶段，每个vector处理的归约任务的m轴行数
 
     FlashDecodeResult(uint32_t aicNum, uint32_t aivNum)
-        : fdBN2Idx(aicNum),
-          fdMIdx(aicNum),
-          fdWorkspaceIdx(aicNum),
-          fdS2SplitNum(aicNum),
-          fdMSize(aicNum),
-          fdIdx(aivNum),
-          fdMStart(aivNum),
-          fdMNum(aivNum)
-    {}
+        : fdBN2Idx(aicNum), fdMIdx(aicNum), fdWorkspaceIdx(aicNum), fdS2SplitNum(aicNum),
+          fdMSize(aicNum), fdIdx(aivNum), fdMStart(aivNum), fdMNum(aivNum) {}
 };
 
 // 分核功能模块输出：FA阶段的核间分核信息
@@ -109,10 +98,7 @@ struct SplitResult {
     FlashDecodeResult fdRes{0U, 0U};                 // FD信息
 
     SplitResult(uint32_t aicNum, uint32_t aivNum)
-        : bN2End(aicNum),
-          gS1End(aicNum),
-          s2End(aicNum),
-          firstFdDataWorkspaceIdx(aicNum),
+        : bN2End(aicNum), gS1End(aicNum), s2End(aicNum), firstFdDataWorkspaceIdx(aicNum),
           fdRes(aicNum, aivNum) {};
 };
 
@@ -125,11 +111,8 @@ struct SplitInfo {
     bool isKvSeqAllZero{true};
 
     explicit SplitInfo(uint32_t batchSize)
-        : s1GBaseNum(batchSize),
-          s2BaseNum(batchSize),
-          s1GTailSize(batchSize),
-          s2TailSize(batchSize)
-    {}
+        : s1GBaseNum(batchSize), s2BaseNum(batchSize), s1GTailSize(batchSize),
+          s2TailSize(batchSize) {}
 };
 
 // 分核功能模块内部使用：记录batch的开销信息
@@ -142,10 +125,8 @@ struct CostInfo {
     uint64_t maxS1GCost{0}; // 新增
 
     explicit CostInfo(uint32_t batchSize)
-        : bN2CostOfEachBatch(batchSize),
-          bN2BlockOfEachBatch(batchSize),
-          bN2LastBlockCostOfEachBatch(batchSize)
-    {}
+        : bN2CostOfEachBatch(batchSize), bN2BlockOfEachBatch(batchSize),
+          bN2LastBlockCostOfEachBatch(batchSize) {}
 };
 
 // 分核功能模块内部使用：分核过程中，case基本信息的上下文信息，组合以减少接口传参数量
@@ -153,10 +134,7 @@ struct SplitContext {
     SplitInfo splitInfo{0U};
     CostInfo costInfo{0U};
 
-    explicit SplitContext(uint32_t batchSize)
-        : splitInfo(batchSize),
-          costInfo(batchSize)
-    {}
+    explicit SplitContext(uint32_t batchSize) : splitInfo(batchSize), costInfo(batchSize) {}
 };
 
 // 分核功能模块内部使用：记录batch相关的临时信息
@@ -207,14 +185,13 @@ struct AssignContext {
     CoreCache coreCache{};
 };
 class QuantLightningIndexerV2MetadataCpuKernel {
-public:
+  public:
     QuantLightningIndexerV2MetadataCpuKernel() = default;
     ~QuantLightningIndexerV2MetadataCpuKernel() = default;
-    bool Generate(int batch, int cores, const int32_t* cu, const int32_t* lengths,
-                  const int32_t* residual, int ratio, uint32_t* output);
+    bool Generate(int batch, int cores, const int32_t *cu, const int32_t *lengths,
+                  const int32_t *residual, int ratio, uint32_t *output);
 
-private:
-
+  private:
     bool ParamsCheck();
     bool CheckCuSeqlensQ(int32_t batchSize) const;
     bool CheckCuSeqlensK(int32_t batchSize) const;
@@ -235,13 +212,13 @@ private:
     int64_t CalcNextTokenLeftUp(uint32_t s1Size, uint64_t s2Size) const;
     Range<int64_t> CalcS2TokenRange(uint32_t s1GIdx, const BatchCache &batchCache);
     int64_t CalcCost(uint32_t basicM, uint32_t basicS2) const;
-    BlockCost<int64_t> CalcCostTable(uint32_t s1NormalSize, uint32_t s2NormalSize, uint32_t s1GTailSize,
-                                     uint32_t s2TailSize) const;
+    BlockCost<int64_t> CalcCostTable(uint32_t s1NormalSize, uint32_t s2NormalSize,
+                                     uint32_t s1GTailSize, uint32_t s2TailSize) const;
 
     // cache calculation
     void CalcBatchCache(uint32_t bIdx, const SplitContext &splitContext, BatchCache &batchCache);
-    void CalcS1GCache(uint32_t s1GIdx, const SplitContext &splitContext, const BatchCache &batchCache,
-                      S1GCache &s1GCache);
+    void CalcS1GCache(uint32_t s1GIdx, const SplitContext &splitContext,
+                      const BatchCache &batchCache, S1GCache &s1GCache);
 
     // preprocess
     void CalcSplitInfo(SplitContext &splitContext);
@@ -254,17 +231,19 @@ private:
     void AssignByRow(const SplitContext &splitContext, AssignContext &assignContext);
     void AssignByBlock(const SplitContext &splitContext, AssignContext &assignContext);
     void ForceAssign(const SplitContext &splitContext, AssignContext &assignContext);
-    void AssignBlockToCore(const SplitContext &splitContext, AssignContext &assignContext, SplitResult &result);
+    void AssignBlockToCore(const SplitContext &splitContext, AssignContext &assignContext,
+                           SplitResult &result);
 
     // FD
     bool IsNeedRecordFDInfo(const AssignContext &assignContext, const SplitResult &splitRes);
-    void RecordFDInfo(const SplitContext &splitContext, const AssignContext &assignContext, SplitResult &result);
+    void RecordFDInfo(const SplitContext &splitContext, const AssignContext &assignContext,
+                      SplitResult &result);
 
     // main
     void SplitFD(SplitResult &splitRes);
     void CalcSplitPlan(int64_t costLimit, const SplitContext &splitContext, SplitResult &result);
 
-private:
+  private:
     // input
     Tensor *cuSeqlensQ_ = nullptr;
     Tensor *cuSeqlensK_ = nullptr;
@@ -303,7 +282,7 @@ private:
     uint32_t maxS2Size_ = 0;
     uint32_t fdToleranceRatio = 5U;
 
-private:
+  private:
     enum class ParamId : uint32_t {
         // input
         actSeqLenQ = 0,

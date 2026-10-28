@@ -11,9 +11,7 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from ascendflow.runtime.torch import TorchRuntime
-
-from deepseek_v4_1_kernels.builders.ascendflow import build_projection
+from deepseek_v4_1_kernels.builders.ascendflow import build_operator
 from deepseek_v4_1_kernels.ops.elementwise import ClippedSwiGLU
 from deepseek_v4_1_kernels.ops.projection import (
     DenseProjection,
@@ -23,6 +21,7 @@ from deepseek_v4_1_kernels.ops.projection import (
     repack_wo_a,
 )
 from deepseek_v4_1_kernels.paths import ROOT
+from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.references.projection import (
     compare,
     output_canary,
@@ -34,7 +33,10 @@ CASES = {
     "dense-c2": ("dense_projection", {"K": 5120, "COLUMNS": 512, "OUT_DTYPE": "f32"}),
     "dense-up": ("dense_projection", {"K": 5120, "COLUMNS": 2304}),
     "dense-down": ("dense_projection", {"K": 2304, "COLUMNS": 5120}),
-    "wo-a-small": ("wo_a_projection", {"GROUP_COUNT": 8, "K": 256, "RANK": 128}),
+    "wo-a-small": (
+        "wo_a_projection",
+        {"GROUP_COUNT": 8, "K": 256, "RANK": 128, "BN": 128},
+    ),
     "wo-a-real": ("wo_a_projection", {"GROUP_COUNT": 8, "K": 4096, "RANK": 1024}),
 }
 
@@ -88,7 +90,11 @@ def wo_a(runtime, base, records):
         g, k, n = params["GROUP_COUNT"], params["K"], params["RANK"]
         op = WoAProjection(runtime, base / case / "wo_a_projection.so")
         weight = (torch.randn(g, n, k) * 0.1).bfloat16()
-        packed = repack_wo_a(weight).npu()
+        viewed = repack_wo_a(weight)
+        assert (
+            viewed.untyped_storage().data_ptr() == weight.untyped_storage().data_ptr()
+        )
+        packed = viewed.npu()
         for m in (
             (0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 257)
             if case.endswith("small")
@@ -124,6 +130,46 @@ def wo_a(runtime, base, records):
                 assert (canary[:32].cpu() == 7).all() and (
                     canary[-32:].cpu() == 7
                 ).all()
+        if case == "wo-a-real":
+            for m in (8192, 32768):
+                inputs = torch.randn((m, g, k), dtype=torch.bfloat16, device="npu")
+                output, canary = output_canary((m, g, n), torch.bfloat16)
+                samples = torch.linspace(0, m - 1, 129, device="npu").long()
+                torch.npu.synchronize()
+                torch.npu.reset_peak_memory_stats()
+                before = torch.npu.memory_allocated()
+                op(inputs, packed, out=output)
+                torch.npu.synchronize()
+                extra = torch.npu.max_memory_allocated() - before
+                assert extra < 1024 * 1024, ("wo_a allocated a layout copy", extra)
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph):
+                    op(inputs, packed, out=output)
+                for replay in range(2):
+                    inputs.mul_(0.5)
+                    packed.mul_(0.5)
+                    torch.npu.synchronize()
+                    graph.replay()
+                    torch.npu.synchronize()
+                    x_sample = inputs[samples].cpu().float()
+                    w_sample = packed.cpu().float()
+                    reference = torch.einsum(
+                        "mgk,gnk->mgn", x_sample, w_sample
+                    ).bfloat16()
+                    compare(
+                        output[samples],
+                        reference,
+                        f"{case}/M{m}/graph{replay}",
+                        records,
+                    )
+                    assert torch.isfinite(output).all()
+                    assert (canary[:32].cpu() == 7).all() and (
+                        canary[-32:].cpu() == 7
+                    ).all()
+                records.append(
+                    {"case": f"{case}/M{m}/allocation", "extra_allocated_bytes": extra}
+                )
+                del graph, inputs, output, canary
         print("PASS", case, flush=True)
 
 
@@ -192,14 +238,22 @@ def main():
     parser.add_argument(
         "--swiglu-library",
         type=Path,
-        default=ROOT / "build/tests/float/clipped_swiglu/clipped_swiglu.so",
+        default=ROOT / "build/af/clipped_swiglu/clipped_swiglu.so",
     )
     args = parser.parse_args()
     assert os.environ.get("ASCEND_RT_VISIBLE_DEVICES") == str(args.physical)
+    selected = {
+        case: value
+        for case, value in CASES.items()
+        if args.only == "all"
+        or (args.only == "wo-a" and case.startswith("wo-a"))
+        or (args.only == "dense" and case.startswith("dense"))
+        or (args.only == "shared" and case in ("dense-up", "dense-down"))
+    }
     if args.build:
-        for case, (entry, params) in CASES.items():
+        for case, (entry, params) in selected.items():
             print("BUILD", case, flush=True)
-            build_projection(entry, args.output / case, **params)
+            build_operator(entry, args.output / case, **params)
     health = subprocess.check_output(["npu-smi", "info"], text=True)
     assert health.count("OK") >= 8
     assert f"No running processes found in NPU {args.physical}" in health
@@ -221,7 +275,7 @@ def main():
                 for record in records[first:]:
                     record["seed"] = seed
     artifact = {}
-    for case, (entry, _) in CASES.items():
+    for case, (entry, _) in selected.items():
         path = args.output / case / (entry + ".so")
         artifact[case] = {
             "library": str(path.resolve()),

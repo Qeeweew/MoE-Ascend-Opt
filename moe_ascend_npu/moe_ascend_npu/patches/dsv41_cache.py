@@ -111,7 +111,9 @@ def apply():
             if ced_enabled():
                 from moe_ascend_npu.patches.dsv41_prefill import WindowCoverage
 
-                self._dsv41_ced_coverage = WindowCoverage(self.full_size + self.page_size)
+                self._dsv41_ced_coverage = WindowCoverage(
+                    self.full_size + self.page_size
+                )
             self.mem_usage = self.get_kv_size_bytes() / 2**30
 
         def register_request_state_owner(self, owner):
@@ -362,7 +364,9 @@ def _patch_radix_components():
             return result
         initial = result.device_prefix_len
         while result.device_prefix_len:
-            full = self.path_device_indices(result.last_device_node)[:result.device_prefix_len]
+            full = self.path_device_indices(result.last_device_node)[
+                : result.device_prefix_len
+            ]
             swa = pool.translate_loc_from_full_to_swa(full.long())
             bound = coverage.reusable_prefix(full, swa, page=self.page_size)
             if bound == result.device_prefix_len:
@@ -371,7 +375,11 @@ def _patch_radix_components():
             # validators. Merely shortening a result would return the wrong
             # node/refcount/physical owners to scheduler and cache insertion.
             result = original_match(self, replace(params, key=params.key[:bound]))
-        self.ced_rejected_prefix_tokens = getattr(self, "ced_rejected_prefix_tokens", 0) + initial - result.device_prefix_len
+        self.ced_rejected_prefix_tokens = (
+            getattr(self, "ced_rejected_prefix_tokens", 0)
+            + initial
+            - result.device_prefix_len
+        )
         return result
 
     def fast(self):
@@ -382,7 +390,10 @@ def _patch_radix_components():
 
     def checkpoint(self, req, *, up_to, **kwargs):
         pool = self.token_to_kv_pool_allocator.get_kvcache()
-        if getattr(pool, "_dsv41_ced_coverage", None) is not None and not req.finished():
+        if (
+            getattr(pool, "_dsv41_ced_coverage", None) is not None
+            and not req.finished()
+        ):
             # A cold re-prefill can overlap FULL nodes whose late SWA rows were
             # never computed. Inserting/rebinding an active request would then
             # exchange its private, computed window for those old SWA pages.
@@ -446,8 +457,8 @@ def _patch_planner():
         # compressed coefficients need the speculative inflation at this point.
         if self._spec_infl != 1:
             compressed = sum(
-                self._compressed_bytes_per_full_token(r) * len(l)
-                for r, l in self.stage_owner_layers.items()
+                self._compressed_bytes_per_full_token(ratio) * len(layers)
+                for ratio, layers in self.stage_owner_layers.items()
             )
             self.bytes_per_full_token += compressed * (self._spec_infl - 1)
 

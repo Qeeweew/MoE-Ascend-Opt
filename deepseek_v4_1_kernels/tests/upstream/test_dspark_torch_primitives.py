@@ -16,7 +16,6 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 import torch_npu  # noqa: F401
-
 from deepseek_v4_1_kernels.paths import ROOT
 from deepseek_v4_1_kernels.tests.references.dspark_weights import H, M, R, V, weights
 

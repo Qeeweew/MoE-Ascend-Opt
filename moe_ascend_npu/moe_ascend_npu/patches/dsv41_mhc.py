@@ -7,6 +7,7 @@ from functools import cache, wraps
 
 import torch
 
+from deepseek_v4_1_kernels.config import V41
 from moe_ascend_npu.patches.dsv41_weights import enabled
 
 logger = logging.getLogger(__name__)
@@ -14,12 +15,10 @@ logger = logging.getLogger(__name__)
 
 @cache
 def operator():
-    from ascendflow.runtime.torch import TorchRuntime
-
     from deepseek_v4_1_kernels.ops import MHC
+    from deepseek_v4_1_kernels.runtime.ascendflow import default_runtime
 
-    runtime = TorchRuntime()
-    runtime.__enter__()
+    runtime = default_runtime()
     # The operator owns the runtime for the lifetime of captured graphs.
     return MHC(runtime)
 
@@ -31,7 +30,7 @@ def _supported(cfg, residual):
 def _validate_config(cfg):
     if (cfg.mult, cfg.hidden, cfg.sinkhorn_iters, cfg.eps, cfg.rms_eps) != (
         4,
-        5120,
+        V41.hidden,
         20,
         1e-6,
         1e-20,
@@ -143,7 +142,7 @@ def apply():
             enabled()
             and x.device.type == "npu"
             and hc_mult == 4
-            and x.shape[-1] == 5120
+            and x.shape[-1] == V41.hidden
         ):
             return x.unsqueeze(1).expand(-1, hc_mult, -1).contiguous()
         return original_broadcast(x, hc_mult)
@@ -157,5 +156,5 @@ def apply():
     kernel_mhc.hc_combine = head_collapse
     kernel_mhc.hc_broadcast = broadcast
     logger.info(
-        "V4.1/910B: AscendFlow mHC projection/combine/post/head, native Sinkhorn installed"
+        "V4.1/910B: AscendFlow mHC FP32 Cube/AIV projection, combine/post/head, native Sinkhorn installed"
     )

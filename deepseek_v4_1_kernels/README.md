@@ -2,7 +2,7 @@
 
 面向 `/mnt/models/DeepSeek-V4.1-Flash-1017` 的独立算子库，验证平台为 910B3。
 源码在本目录；不并入 `moe_ascend_npu/`，不修改 SGLang / sgl-kernel-npu。
-本轮独立算子开发与串联资格验证已完成，下一阶段进行模型接线。完整范围与逐项证据见
+独立算子及SGLang补丁已接通，完整范围与逐项验收状态见
 [算子清单](OPERATOR_STATUS.md)。
 
 | 接口 | 实现与用途 |
@@ -20,6 +20,11 @@
 | `ops.fp8_weight.FP8Weight` | Ascend C，checkpoint 32×32 E8M0 block scale → BF16、有界加载 |
 | `ops.router.Router / ced.CED` | Ascend C，sqrtsoftplus router、CED metadata / typed row movement |
 | `ops.dspark_schedule.DSparkSchedule` | Ascend C，FP32 survival与verify预算排序，替代AiCPU链 |
+
+CMake通过CANN原生ASC目标增量构建，并统一发布Torch-NPU扩展
+`build/native/libdsv41_kernels.so`。Python调用`torch.ops.dsv41`；AscendFlow
+按入口/shape保留专门化产物，由同一个扩展管理加载、stream和workspace。模型尺寸集中在
+`config.py`，由host或builder传入kernel；设备tile与压缩存储常量留在算法内。
 
 构建显式离线执行，import/forward 不编译、不安装、不注入补丁：
 
@@ -42,11 +47,12 @@ CPU routed MoE 保持原有压缩 MXFP4×INT8 / NUMA TP 合同。
 
 Engram 实际 2.06 GiB host 表已读通；6 token / 144 随机行的 device task 约12.6µs，
 HBM 对照约5.5µs。完整188.8 GiB注册容量、与 CPU MoE 的组合竞争仍待最终部署验证。
-mHC FP32 小 projection、大 M dense/wo_a 和大请求数verify预算排名仍需进一步性能调优。
+mHC已统一使用FP32 Cube/AIV投影；其FP32搬运、Sinkhorn/post，以及大M dense/wo_a
+和大请求数verify预算排名仍需进一步性能调优。
 
 SGLang BF16 loader/cache owner、CED eager prefill、DSpark与target/draft Graph已接通，
 并通过短请求、Radix及CED对照。任务质量、跨batch数值一致性和encoder replay仍待完成。
 当前部署见[部署指南](../docs/deepseek_v41.md)，执行安排见[实施方案](IMPLEMENTATION_PLAN.md)，模型与参考身份见
-[审计快照](source_audit_20261026.json)。
+固定 checkpoint 的 safetensors header 审计（原始快照在本地 `runs/`）。
 
 验证结论见[算子状态](OPERATOR_STATUS.md)；原始实验数据保存在本地`runs/`。

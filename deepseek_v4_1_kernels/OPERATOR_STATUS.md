@@ -9,17 +9,17 @@ AscendFlow 缺失能力暂用 Ascend C；小型通用编译器特性单独验证
 | INT8 QLI | 固定 arch22、ratio1/2、TopK512、candidate source/consumer | 单算子、空K、canary、Graph和主代理串联通过；[接口](docs/qli.md) |
 | BF16 C0/C1/C2 attention | AscendFlow；动态页表/物理池；window/compressed/sink联合softmax | 独立数值、分页/变长、T6/16/33/257、Graph通过；新增 T6/T16 共312比较，页表1..8192列/1M局部索引通过；[接口](docs/ascendflow_ops.md) |
 | RMSNorm / clipped SwiGLU | AscendFlow；FP32统计与Newton修正、主eps1e-20、clamp10 | 主代理102项基础组合通过；D128索引串联通过；scratch按32B对齐 |
-| RoPE / Index quant / scatter | Ascend C；尾64维交错、Q FP16 scale / K FP32 codes、重复slot last-wins | 主代理132数值组+22 cache gather组、边界、canary、Graph通过；[接口](docs/position_quant.md) |
+| RoPE / Index quant / scatter | Ascend C；RoPE尾64维strided DMA/双缓冲/跨head trig广播；Q FP16 scale / K FP32 codes、重复slot last-wins | 原132数值组+22 cache gather组、新增56项tile/8K/32K/跨2GiB与Graph、真实SGLang两项串联通过；32K主RoPE27.79→1.73ms；重构前32K server已复测，见prefill记录；[接口](docs/position_quant.md) |
 | C1/C2 compressor | Ascend C ABI2；C2 FP32 pool→BF16 norm、even RoPE anchor、只提交accepted prefix | 主代理272项通过；[接口](docs/compressor.md) |
-| mHC pre/post/head | AscendFlow+Ascend C Sinkhorn；完整FP32 Fn、previous-pre、last-pre head；嵌套UB credit缺陷已修复 | 主代理78项通过；[接口](docs/mhc.md) |
+| mHC pre/post/head | AscendFlow IEEE FP32 Cube/AIV统一投影；动态K分区、L1驻留Fn、固定ring；Ascend C Sinkhorn保留完整FP32与lag语义 | 统一路径158项通过，含8K/32K采样、真实0/20/39层权重、更新输入Graph与跨长度ring复用；32K server、32769-token跨块和target/draft Graph1..8通过，未单独隔离mHC收益；[接口](docs/mhc.md) |
 | Engram host gather | Ascend C；主机E4M3/E8M0→命中行BF16 | 全编码、32项、实际2.06GiB/跨2GiB和Graph通过；[接口](docs/engram.md) |
-| Engram hash/history/gate | Ascend C；真实tokenizer/prime/multipliers、整数hash、accepted commit | 主代理25项+真实model参数通过；独立peer11项通过 |
-| BF16 dense / grouped wo_a | AscendFlow；显式BF16/F32输出、8组4096→1024 | 主代理完整projection/shared测试576项、真实checkpoint剩余投影/Norm120项通过；[接口](docs/projection.md) |
+| Engram hash/history/gate | Ascend C；真实tokenizer/prime/multipliers、整数hash、accepted commit | 36项hash/history/gate通过，含D256/5120与Graph；另有真实model参数及独立peer验证 |
+| BF16 dense / grouped wo_a | AscendFlow；显式BF16/F32输出、wo_a直接读取checkpoint布局 | wo_a新增54项通过，含8K/32K Graph及零额外layout allocation；真实SGLang投影2项、32K server和跨块通过；同进程wo_a A/B吞吐提升9.6%；历史projection/shared576项和checkpoint投影/Norm120项；[接口](docs/projection.md) |
 | shared MLP | BF16 gate/up→clipped SwiGLU→down，独立shared系数 | 三seed/M0..8/33/257、FP64误差预算和Graph通过；见上一项 |
 | dense FP8 loader | Ascend C；32×32 E8M0 scale、有限分块staging | 主代理27项/真实shared w1全量逐位通过；[接口](docs/fp8_weight.md) |
-| Router | Ascend C；sqrtsoftplus、普通/视觉bias仅选集、384/top6与128/top3、renorm×1.5 | 68项及两种Graph通过；mixed image mask/alternate bias与Graph padding通过；[接口](docs/router.md) |
+| Router | Ascend C；4行Block/WholeReduce top6、sqrtsoftplus、普通/视觉bias仅选集、128/top3；实际行bias准备；同时输出counts及紧凑稳定分桶，无Torch sort | 完整plan130项、普通接口60项及Graph通过；真实MoE/SGLang adapter M1/6/33/129/1025通过；draft M1设备task3.932→3.468 µs，32K完整路由38.78→2.20 ms；重构前32K server已复测，见prefill记录；有限输入，tie顺序未指定；[接口](docs/router.md) |
 | CED tail primitives | Ascend C；per-request tail map、BF16/F32/I32/I64 row movement | 主代理142项、canary和Graph通过；[接口](docs/ced.md) |
-| draft window gather | AscendFlow；BF16分页搬运、整数有效长度发布；native仅显式对照 | 动态行数新版本：主代理173项编译器回归、15项通用DMA、52项gather与22项attention串联通过 |
+| draft window gather | AscendFlow；BF16分页搬运、整数有效长度发布；旧native对照已移除 | 动态行数新版本：主代理173项编译器回归、15项通用DMA、52项gather与22项attention串联通过 |
 | draft noncausal attention | AscendFlow；128context+完整draft block、sink一次 | 主代理22项含single-request257/S512与变更输入Graph通过；future可见性辨别用例通过 |
 | DSpark verify预算 | Ascend C；严格FP32 survival、向量排名、position/request稳定平局、32B安全输出 | 主代理5469+30项通过；[接口](docs/dspark_schedule.md) |
 | CPU MXFP4 MoE | packed4bit、单字节重编码scale、group32激活、内部NUMA TP、4×20 worker | GEMM/MoE/真实checkpoint验证见外层CPU MoE文档；新增有界packed export |
@@ -36,7 +36,7 @@ AscendFlow 缺失能力暂用 Ascend C；小型通用编译器特性单独验证
 
 DSpark verify预算排序：专用AscendC替换已完成，subagent与主代理各5469项通过；主代理另验实际gamma5的30项Graph。官方路径4185数值/80组主代理Graph作为基线。6请求×gamma6的Graph区间319.09→23.672µs；msprof仅2个AIV、0AiCPU。见[接口与性能](docs/dspark_schedule.md)。
 
-性能仍存在明确优化项：QLI小T并行和candidate内稀疏QK、mHC FP32小projection、dense大M，以及DSpark预算排序的大请求数O(N²)扫描。
+性能仍存在明确优化项：QLI小T并行和candidate内稀疏QK、mHC FP32搬运与Sinkhorn/post、dense大M，以及DSpark预算排序的大请求数O(N²)扫描。
 AscendFlow gather已在对应工作负载与native对照达到设备task中位数相当。逐项报告不等同于峰值MFU或全模型速度。
 SGLang 的 opt-in 接线位于 `moe_ascend_npu/patches/dsv41_*.py`：BF16 loader、
 cache owner、实际 MQA C0/C1/C2、mHC、Engram、CPU routed/NPU shared 重叠，
@@ -54,3 +54,20 @@ CED已接通真实上游层循环，13项局部检查、跨chunk及图文server�
 [部署指南](../docs/deepseek_v41.md)。
 
 代码边界与测试分组见 [代码结构](docs/code_layout.md) 和 [测试入口](tests/README.md)。
+
+## 统一构建与接口重构（2026-10-28）
+
+Ascend C通过CANN原生ASC CMake目标编译，静态链接到同一个Torch-NPU扩展
+`libdsv41_kernels.so`，以不可覆盖路径发布。Python统一调用`torch.ops.dsv41`，
+移除ctypes与裸函数地址桥接；AscendFlow预编译产物的启动和workspace、NUMA注册内存
+由扩展管理。显式runtime仍用于独立测试；模型尺寸由config及constexpr/runtime参数传入。移除旧native draft-window、不可达的旧RoPE分支、
+MoE调试统计及源码审计原始JSON。
+
+重构使用离线构建、独立数值/Graph、SGLang局部调用链与启动预检验收，server保持关闭。
+历史server记录不替代本次完整HTTP回归；接口与使用方式见[构建说明](docs/build.md)。
+
+本轮CMake/Torch-NPU扩展验证：17项CPU单元测试；native算子数值/Graph、152项mHC、
+投影/shared MLP、draft gather/attention、NUMA pinned H2D和活跃专家MoE通过。
+实际SGLang MQA prefill及更新输入decode Graph、FusedMoE CPU TP1/2/4/8与prefill选择器通过。
+32K单MoE稳态：64/384活跃专家92.76/313.32 ms，与历史差异小于1%；完整计时条件见MoE文档。
+启动脚本`--check-only`通过，未重新启动server。

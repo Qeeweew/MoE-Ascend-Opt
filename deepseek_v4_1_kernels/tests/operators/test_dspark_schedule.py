@@ -1,5 +1,6 @@
 """Exact native schedule/survival, lex ties, canaries and changing Graph input."""
 
+# ruff: noqa: E402 - check exclusive device availability before Torch bootstrap
 from __future__ import annotations
 
 import argparse
@@ -18,7 +19,6 @@ _HEALTH = (
 
 import torch
 import torch_npu  # noqa: F401
-
 from deepseek_v4_1_kernels.ops.dspark_schedule import DSparkSchedule
 from deepseek_v4_1_kernels.tests.references.dspark import (
     ROOT,
@@ -210,7 +210,7 @@ def main():
     p.add_argument(
         "--library",
         type=Path,
-        default=ROOT / "build/native/libdsv41_dspark_schedule.so",
+        default=ROOT / "build/native/libdsv41_kernels.so",
     )
     p.add_argument(
         "--report", type=Path, default=ROOT / "runs/integration/dspark_native.json"

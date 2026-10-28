@@ -7,50 +7,36 @@ inside a Graph. Keep the plan and captured input tensors alive with the Graph.
 
 from __future__ import annotations
 
-import ctypes as C
-import os
-from pathlib import Path
+from dataclasses import astuple, dataclass
 
 import torch
 import torch_npu  # noqa: F401
 
-from deepseek_v4_1_kernels.paths import ROOT
+from deepseek_v4_1_kernels.paths import native_library_path
 from deepseek_v4_1_kernels.runtime.native import load_library, record_inputs
 
 
-class _Tiling(C.Structure):
-    _fields_ = [
-        (x, C.c_uint32)
-        for x in (
-            "bSize",
-            "n2Size",
-            "gSize",
-            "s1Size",
-            "s2Size",
-            "sparseCount",
-            "usedCoreNum",
-            "blockSize",
-            "maxBlockNumPerBatch",
-            "sparseMode",
-            "cmpRatio",
-            "returnValue",
-        )
-    ]
-    _fields_ += [("maxSeqlenQ", C.c_int32)]
-    _fields_ += [
-        (x, C.c_uint32)
-        for x in (
-            "keyStride0",
-            "keyDequantScaleStride0",
-            "quantMode",
-            "candidateMode",
-            "candidateTopkBlocks",
-            "candidateBlockSize",
-        )
-    ]
-
-
-assert C.sizeof(_Tiling) == 76
+@dataclass
+class _Tiling:
+    bSize: int
+    n2Size: int
+    gSize: int
+    s1Size: int
+    s2Size: int
+    sparseCount: int
+    usedCoreNum: int
+    blockSize: int
+    maxBlockNumPerBatch: int
+    sparseMode: int
+    cmpRatio: int
+    returnValue: int
+    maxSeqlenQ: int
+    keyStride0: int
+    keyDequantScaleStride0: int
+    quantMode: int
+    candidateMode: int
+    candidateTopkBlocks: int
+    candidateBlockSize: int
 
 
 def _cpu_i32(value, name):
@@ -107,27 +93,9 @@ class QLIPlan:
         self.cores = int(available if cores is None else cores)
         if self.cores < 1 or self.cores > min(available, 36):
             raise ValueError(f"cores must be in 1..{min(available, 36)}")
-        root = Path(
-            library_dir or os.environ.get("DSV41_NATIVE_DIR", ROOT / "build/native")
-        )
-        self._kernel = load_library((root / "libdsv41_qli.so").resolve())
-        self._schedule = load_library((root / "libdsv41_schedule.so").resolve())
-        self._launch = self._kernel.dsv41_qli_launch
-        self._launch.argtypes = [C.c_void_p, C.c_uint32, C.POINTER(_Tiling)] + [
-            C.c_void_p
-        ] * 14
-        self._launch.restype = None
-        self._metadata = self._schedule.dsv41_qli_metadata
-        self._metadata.argtypes = [
-            C.c_int,
-            C.c_int,
-            C.c_void_p,
-            C.c_void_p,
-            C.c_void_p,
-            C.c_int,
-            C.c_void_p,
-        ]
-        self._metadata.restype = C.c_int
+        self._library = load_library(native_library_path(directory=library_dir))
+        self._launch = self._library.qli
+        self._metadata = self._library.qli_metadata
         self._pages_shape = tuple(_cpu_i32(pages, "pages").shape)
         if len(self._pages_shape) != 2 or self._pages_shape[1] == 0:
             raise ValueError("pages must have shape [requests, positive page capacity]")
@@ -235,17 +203,7 @@ class QLIPlan:
             used.extend(row.tolist())
         md = torch.zeros((1024,), dtype=torch.int32)
         if self.batch and self.rows:
-            code = self._metadata(
-                self.batch,
-                self.cores,
-                cu.data_ptr(),
-                kl.data_ptr(),
-                rs.data_ptr(),
-                self.ratio,
-                md.data_ptr(),
-            )
-            if code:
-                raise ValueError(f"QLI schedule failed ({code})")
+            self._metadata(self.batch, self.cores, cu, kl, rs, self.ratio, md)
         self._max_page = max(used, default=-1)
         self._pages_cpu = pg.clone()
         self._lengths_cpu, self._cu_cpu, self._residual_cpu = (
@@ -380,7 +338,6 @@ class QLIPlan:
         self._config.keyStride0 = k.stride(0)
         self._config.keyDequantScaleStride0 = k_scale.stride(0)
         stream = torch.npu.current_stream(self.device)
-        stream_id = int(stream.npu_stream)
         args = (
             q,
             k,
@@ -397,14 +354,13 @@ class QLIPlan:
             candidate_output,
             self.workspace,
         )
-        # Raw C launches bypass dispatcher recording. Protect eager allocator
-        # reuse; captured tensors additionally must live as long as the Graph.
+        # Captured tensors must live as long as the Graph; eager stream
+        # lifetimes are recorded inside the extension.
         record_inputs(self, args, stream, attribute="_last_inputs")
         if self.rows:
             self._launch(
-                stream_id,
                 self.cores,
-                C.byref(self._config),
-                *(tensor.data_ptr() if tensor is not None else 0 for tensor in args),
+                astuple(self._config),
+                *args,
             )
         return output, candidate_output

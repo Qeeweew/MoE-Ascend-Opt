@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import torch
-
 from deepseek_v4_1_kernels.ops.qli import QLIPlan
 from deepseek_v4_1_kernels.tests.references.qli import compare, oracle
 
@@ -67,7 +66,18 @@ def make_case(
     else:
         candidate_device = None
     score, valid, candidate_expected = oracle(
-        q, k, w, qs, ks, pages, cu, lengths, residual, ratio, mode, candidate_input,
+        q,
+        k,
+        w,
+        qs,
+        ks,
+        pages,
+        cu,
+        lengths,
+        residual,
+        ratio,
+        mode,
+        candidate_input,
         row_indices=reference_rows,
     )
     output_storage = torch.full(
@@ -92,7 +102,9 @@ def make_case(
     if mode == "source":
         actual = candidate_result.cpu()
         for expected_row, valid_n in enumerate(valid):
-            row = expected_row if reference_rows is None else reference_rows[expected_row]
+            row = (
+                expected_row if reference_rows is None else reference_rows[expected_row]
+            )
             n = min(2048, (valid_n + 7) // 8)
             assert actual[row, :n].unique().numel() == n
             assert bool((actual[row, n:] == -1).all())

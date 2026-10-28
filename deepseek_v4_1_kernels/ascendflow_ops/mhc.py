@@ -3,6 +3,7 @@
 The tiny 4x4 Sinkhorn permutation/broadcast is a separate native operator.
 No compiler extensions or precomputed projection inputs are required.
 """
+
 from __future__ import annotations
 
 from ascendflow import language as N
@@ -11,64 +12,26 @@ from ascendflow import language as N
 
 
 @N.prim_func(disjoint_external=True)
-def mhc_project(
-    Residual: N.Tensor((M, 4, 5120), N.bf16),
-    Fn: N.Tensor((24, 20480), N.f32),
-    Partial: N.Tensor((M, 40, 32), N.f32, access="write", write_disjoint=True),
-    M: N.i64,
-    GROUPS: N.constexpr = 40,
-):
-    with N.Kernel(GROUPS, kind="vector") as group:
-        raw = N.alloc_ub((512,), N.bf16)
-        x = N.alloc_ub((512,), N.f32)
-        weight = N.alloc_ub((512,), N.f32)
-        product = N.alloc_ub((512,), N.f32)
-        scratch = N.alloc_ub((8,), N.f32)
-        stat = N.alloc_ub((8,), N.f32)
-        record = N.alloc_ub((32,), N.f32)
-        for task in N.serial(N.ceildiv(N.max(0, M * 40 - group), GROUPS)):
-            job = group + task * GROUPS
-            row = job // 40
-            part = job % 40
-            stream = part // 10
-            start = (part % 10) * 512
-            N.copy(Residual[row, stream, start : start + 512], raw)
-            N.cast(raw, out=x)
-            N.fill(record, 0.0)
-            N.mul(x, x, out=product)
-            N.reduce_sum(product, axis=0, scratch=scratch, out=stat[:1],
-                         order="r64_then_native_merge")
-            sumsq = N.load_scalar(stat[:1])
-            N.store_scalar(sumsq, out=record[24:25])
-            for coefficient in N.serial(24):
-                N.copy(Fn[coefficient, part * 512 : (part + 1) * 512], weight)
-                N.mul(x, weight, out=product)
-                N.reduce_sum(product, axis=0, scratch=scratch, out=stat[:1],
-                             order="r64_then_native_merge")
-                value = N.load_scalar(stat[:1])
-                N.store_scalar(value, out=record[coefficient : coefficient + 1])
-            N.copy(record, Partial[row, part, :])
-
-
-@N.prim_func(disjoint_external=True)
 def mhc_combine_norm(
-    Residual: N.Tensor((M, 4, 5120), N.bf16),
+    Residual: N.Tensor((M, 4, D), N.bf16),
     PreviousPre: N.Tensor((M, 4), N.f32),
-    NormWeight: N.Tensor((5120,), N.f32),
-    Out: N.Tensor((M, 5120), N.bf16, access="write", write_disjoint=True),
+    NormWeight: N.Tensor((D,), N.f32),
+    Out: N.Tensor((M, D), N.bf16, access="write", write_disjoint=True),
     M: N.i64,
     Initial: N.i64,
+    D: N.constexpr,
     NORM_EPS: N.constexpr = 1e-20,
     GROUPS: N.constexpr = 40,
 ):
     with N.Kernel(GROUPS, kind="vector") as group:
-        raw = N.alloc_ub((4, 5120), N.bf16)
-        rounded = N.alloc_ub((5120,), N.bf16)
-        value = N.alloc_ub((5120,), N.f32)
-        total = N.alloc_ub((5120,), N.f32)
-        work = N.alloc_ub((5120,), N.f32)
-        weight = N.alloc_ub((5120,), N.f32)
-        scratch = N.alloc_ub((40,), N.f32)
+        assert D > 0 and D % 512 == 0
+        raw = N.alloc_ub((4, D), N.bf16)
+        rounded = N.alloc_ub((D,), N.bf16)
+        value = N.alloc_ub((D,), N.f32)
+        total = N.alloc_ub((D,), N.f32)
+        work = N.alloc_ub((D,), N.f32)
+        weight = N.alloc_ub((D,), N.f32)
+        scratch = N.alloc_ub((N.ceildiv(D, 128),), N.f32)
         stat = N.alloc_ub((24,), N.f32)
         N.copy(NormWeight, weight)
         for task in N.serial(N.ceildiv(N.max(0, M - group), GROUPS)):
@@ -90,12 +53,22 @@ def mhc_combine_norm(
             N.cast(total, out=rounded)
             N.cast(rounded, out=value)
             N.mul(value, value, out=work)
-            N.reduce_sum(work[:2560], axis=0, scratch=scratch, out=stat[:1],
-                         order="r64_then_native_merge")
-            N.reduce_sum(work[2560:], axis=0, scratch=scratch, out=stat[8:9],
-                         order="r64_then_native_merge")
+            N.reduce_sum(
+                work[: (D // 2)],
+                axis=0,
+                scratch=scratch,
+                out=stat[:1],
+                order="r64_then_native_merge",
+            )
+            N.reduce_sum(
+                work[(D // 2) :],
+                axis=0,
+                scratch=scratch,
+                out=stat[8:9],
+                order="r64_then_native_merge",
+            )
             N.add(stat[:1], stat[8:9], out=stat[:1])
-            N.mul(stat[:1], 1.0 / 5120, out=stat[:1])
+            N.mul(stat[:1], 1.0 / D, out=stat[:1])
             N.add(stat[:1], NORM_EPS, out=stat[:1])
             N.add(stat[:1], 0.0, out=stat[8:9])
             N.rsqrt(stat[:1], out=stat[:1])
@@ -116,25 +89,27 @@ def mhc_combine_norm(
 
 @N.prim_func(disjoint_external=True)
 def mhc_post(
-    X: N.Tensor((M, 5120), N.bf16),
-    Residual: N.Tensor((M, 4, 5120), N.bf16),
+    X: N.Tensor((M, D), N.bf16),
+    Residual: N.Tensor((M, 4, D), N.bf16),
     Post: N.Tensor((M, 4), N.f32),
     Comb: N.Tensor((M, 4, 4), N.f32),
-    Out: N.Tensor((M, 4, 5120), N.bf16, access="write", write_disjoint=True),
+    Out: N.Tensor((M, 4, D), N.bf16, access="write", write_disjoint=True),
     M: N.i64,
+    D: N.constexpr,
     GROUPS: N.constexpr = 40,
 ):
     with N.Kernel(GROUPS, kind="vector") as group:
+        assert D > 0 and D % 512 == 0
         raw = N.alloc_ub((512,), N.bf16)
         packed = N.alloc_ub((512,), N.bf16)
         streams = N.alloc_ub((4, 512), N.f32)
         x = N.alloc_ub((512,), N.f32)
         total = N.alloc_ub((512,), N.f32)
         work = N.alloc_ub((512,), N.f32)
-        for task in N.serial(N.ceildiv(N.max(0, M * 10 - group), GROUPS)):
+        for task in N.serial(N.ceildiv(N.max(0, M * (D // 512) - group), GROUPS)):
             job = group + task * GROUPS
-            row = job // 10
-            start = (job % 10) * 512
+            row = job // (D // 512)
+            start = (job % (D // 512)) * 512
             N.copy(X[row, start : start + 512], raw)
             N.cast(raw, out=x)
             for stream in N.serial(4):
@@ -144,7 +119,9 @@ def mhc_post(
                 first_comb = N.load_scalar(Comb[row, 0, destination : destination + 1])
                 N.mul(streams[0, :], first_comb, out=total)
                 for source in N.serial(1, 4):
-                    source_comb = N.load_scalar(Comb[row, source, destination : destination + 1])
+                    source_comb = N.load_scalar(
+                        Comb[row, source, destination : destination + 1]
+                    )
                     N.mul(streams[source, :], source_comb, out=work)
                     N.add(total, work, out=total)
                 post_value = N.load_scalar(Post[row, destination : destination + 1])
@@ -156,10 +133,11 @@ def mhc_post(
 
 @N.prim_func(disjoint_external=True)
 def mhc_collapse(
-    Residual: N.Tensor((M, 4, 5120), N.f32),
+    Residual: N.Tensor((M, 4, D), N.f32),
     PreviousPre: N.Tensor((M, 4), N.f32),
-    Out: N.Tensor((M, 5120), N.bf16, access="write", write_disjoint=True),
+    Out: N.Tensor((M, D), N.bf16, access="write", write_disjoint=True),
     M: N.i64,
+    D: N.constexpr,
     GROUPS: N.constexpr = 40,
 ):
     """SGLang's final head boundary, before the separate model RMSNorm.
@@ -169,10 +147,11 @@ def mhc_collapse(
     rows; this keeps the head separate without copying the whole model loop.
     """
     with N.Kernel(GROUPS, kind="vector") as group:
-        streams = N.alloc_ub((4, 5120), N.f32)
-        total = N.alloc_ub((5120,), N.f32)
-        work = N.alloc_ub((5120,), N.f32)
-        rounded = N.alloc_ub((5120,), N.bf16)
+        assert D > 0 and D % 512 == 0
+        streams = N.alloc_ub((4, D), N.f32)
+        total = N.alloc_ub((D,), N.f32)
+        work = N.alloc_ub((D,), N.f32)
+        rounded = N.alloc_ub((D,), N.bf16)
         for task in N.serial(N.ceildiv(N.max(0, M - group), GROUPS)):
             row = group + task * GROUPS
             N.copy(Residual[row, :, :], streams)

@@ -61,7 +61,9 @@ def copy_window_pages(
 
 
 @N.inline
-def copy_window_ring(Ori, OriTable, destination, length, rows, feature, PAGE, C, TABLE_PAGES):
+def copy_window_ring(
+    Ori, OriTable, destination, length, rows, feature, PAGE, C, TABLE_PAGES
+):
     # B1 prefill stores each logical window position at position % 128.
     # Page and ring boundaries coincide; at most two real page fragments.
     position = N.max(0, length - rows)
@@ -109,7 +111,11 @@ def gather_compressed(
     zero = N.load_scalar(zeros[0, 0:1])
     masked = N.load_scalar(zeros[1, 0:1])
     # With one slot, publish the previous block before reusing its storage.
-    ORDER = ("sparse_publish", "sparse_load") if SLOTS == 1 else ("sparse_load", "sparse_publish")
+    ORDER = (
+        ("sparse_publish", "sparse_load")
+        if SLOTS == 1
+        else ("sparse_load", "sparse_publish")
+    )
     for block in N.Pipelined(BK // 2 // ROWS, issue_order=ORDER):
         start = sid * (BK // 2) + block * ROWS
         with N.Stage(0, name="sparse_load"):
@@ -117,11 +123,21 @@ def gather_compressed(
                 index_slot = start + row
                 if index_slot < count:
                     index = N.load_index(Indices[index_slot : index_slot + 1])
-                    if index >= 0 and index < N.min(available, cutoff) and index // (PAGE // RATIO) < TABLE_PAGES:
+                    if (
+                        index >= 0
+                        and index < N.min(available, cutoff)
+                        and index // (PAGE // RATIO) < TABLE_PAGES
+                    ):
                         page = N.load_index(
-                            CmpTable[batch, index // (PAGE // RATIO) : index // (PAGE // RATIO) + 1]
+                            CmpTable[
+                                batch,
+                                index // (PAGE // RATIO) : index // (PAGE // RATIO) + 1,
+                            ]
                         )
-                        N.copy(Cmp[page, index % (PAGE // RATIO), 0, :], rows.at(block)[row, :])
+                        N.copy(
+                            Cmp[page, index % (PAGE // RATIO), 0, :],
+                            rows.at(block)[row, :],
+                        )
                         N.store_scalar(zero, out=masks.at(block)[row : row + 1])
                     else:
                         N.store_scalar(masked, out=masks.at(block)[row : row + 1])

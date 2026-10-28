@@ -17,11 +17,10 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from ascendflow.runtime.torch import TorchRuntime
-
 from deepseek_v4_1_kernels.ops.attention import SparseAttention, WindowAttention
 from deepseek_v4_1_kernels.ops.elementwise import ClippedSwiGLU, RMSNorm
 from deepseek_v4_1_kernels.paths import ROOT
+from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.references.attention import attention_data
 
 

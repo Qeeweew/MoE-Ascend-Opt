@@ -2,33 +2,24 @@
 
 from __future__ import annotations
 
-import ctypes as C
-from pathlib import Path
-
 import torch
 import torch_npu  # noqa: F401
 
-from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.native import NativeOperator, load_library, overlaps, record_inputs
+from deepseek_v4_1_kernels.paths import native_library_path
+from deepseek_v4_1_kernels.runtime.native import (
+    NativeOperator,
+    load_library,
+    overlaps,
+    record_inputs,
+)
 
 
 class DSparkSchedule(NativeOperator):
     def __init__(self, *, library=None, device="npu:0"):
         super().__init__(device)
-        path = Path(library or ROOT / "build/native/libdsv41_dspark_schedule.so")
-        self.library = load_library(path.resolve())
-        self.prepare = self.library.dsv41_dspark_schedule_prepare_launch
-        self.prepare.argtypes = (
-            [C.c_void_p, C.c_uint32, C.c_void_p, C.c_void_p]
-            + [C.c_int64] * 4
-            + [C.c_float]
-        )
-        self.prepare.restype = None
-        self.finish = self.library.dsv41_dspark_schedule_finish_launch
-        self.finish.argtypes = [C.c_void_p, C.c_uint32, C.c_void_p, C.c_void_p] + [
-            C.c_int64
-        ] * 6
-        self.finish.restype = None
+        self.library = load_library(native_library_path(library))
+        self.prepare = self.library.dspark_schedule_prepare
+        self.finish = self.library.dspark_schedule_finish
         self._last = ()
 
     @staticmethod
@@ -89,10 +80,9 @@ class DSparkSchedule(NativeOperator):
         with torch.npu.device(self.device):
             if budget > 0:
                 self.prepare(
-                    stream.npu_stream,
                     blocks,
-                    confidence.data_ptr(),
-                    survival.data_ptr(),
+                    confidence,
+                    survival,
                     rows,
                     gamma,
                     columns,
@@ -100,10 +90,9 @@ class DSparkSchedule(NativeOperator):
                     eps,
                 )
             self.finish(
-                stream.npu_stream,
                 blocks,
-                survival.data_ptr(),
-                out.data_ptr(),
+                survival,
+                out,
                 rows,
                 columns,
                 stride,

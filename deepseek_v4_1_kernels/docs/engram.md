@@ -30,7 +30,7 @@ codes = HostBuffer((vocab, 256), device=0)  # 默认 anonymous mmap + 注册
 scales = HostBuffer((vocab, 8), device=0)
 codes.tensor.copy_(raw_codes_cpu)
 scales.tensor.copy_(raw_scales_cpu)
-table = EngramTable(codes, scales, library=".../libdsv41_engram.so")
+table = EngramTable(codes, scales, library=".../libdsv41_kernels.so")
 
 # 执行阶段；out 可由调用者一次分配并在 eager / Graph 中复用。
 out = torch.empty((*ids.shape, 256), dtype=torch.bfloat16, device=ids.device)
@@ -66,8 +66,8 @@ scales.close()
 ## Stream、Graph 和生命周期
 
 - launcher 在调用者当前 NPU stream 上异步提交；不在每次 gather 内同步。
-- wrapper 对 IDs、output、LUT/group tensors 和 HBM 对照表调用 `record_stream`，
-  处理 ctypes 绕过 Torch dispatcher 的 allocator 跟踪问题。
+- Torch-NPU 扩展在实际 consumer stream 上为 IDs、output、LUT/group tensors
+  和 HBM 对照表记录 allocator 生命周期，Python 只传 Tensor。
 - **Graph owner 必须强引用 table、两个 HostBuffer、IDs、output 及相关稳定地址 buffers，
   保持到最后一次 replay 完成且 Graph 销毁之后。** `record_stream` 不代替 Graph 的对象所有权。
 - capture / replay 期间不得 resize、unregister、close 或替换表 backing；修改 IDs 或压缩字节
@@ -168,7 +168,7 @@ double buffering、批量读取/相同行合并等优化空间；应先看全模
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=2 deepseek_v4_1_kernels/.venv/bin/python \
   -m deepseek_v4_1_kernels.tests.operators.test_engram \
-  --library deepseek_v4_1_kernels/build/native/libdsv41_engram.so
+  --library deepseek_v4_1_kernels/build/native/libdsv41_kernels.so
 
 ASCEND_RT_VISIBLE_DEVICES=2 deepseek_v4_1_kernels/.venv/bin/python \
   -m deepseek_v4_1_kernels.benchmarks.engram_host --numa 4 --allocation mmap \

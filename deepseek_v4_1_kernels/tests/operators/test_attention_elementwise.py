@@ -14,12 +14,11 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from ascendflow.runtime.torch import TorchRuntime
-
 from deepseek_v4_1_kernels.builders.ascendflow import build_operator
 from deepseek_v4_1_kernels.ops.attention import SparseAttention, WindowAttention
 from deepseek_v4_1_kernels.ops.elementwise import ClippedSwiGLU, RMSNorm
 from deepseek_v4_1_kernels.paths import ROOT
+from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.references.attention import (
     attention_data,
     attention_oracle,
@@ -141,11 +140,18 @@ def task_queue_order(runtime, directory, records):
                     else:
                         swiglu(gate, up, out=output)
                     torch.testing.assert_close(output.cpu(), expected, atol=0, rtol=0)
-                records.append({"case": f"swiglu/task-queue/{mode}/stream{int(stream.npu_stream)}",
-                                "trials": 80, "max_abs": 0.0})
+                records.append(
+                    {
+                        "case": f"swiglu/task-queue/{mode}/stream{int(stream.npu_stream)}",
+                        "trials": 80,
+                        "max_abs": 0.0,
+                    }
+                )
 
 
-def attention(runtime, directory, records, variant=False, large_tokens=0, max_sequence=0):
+def attention(
+    runtime, directory, records, variant=False, large_tokens=0, max_sequence=0
+):
     b, t, max_seq = (4, 16, 1024) if variant else (1, large_tokens or 6, 4096)
     max_seq = max_sequence or max_seq
     qlens_cases = (
@@ -206,7 +212,7 @@ def attention(runtime, directory, records, variant=False, large_tokens=0, max_se
         empty = list(device_args)
         empty[0] = empty[0][:0]
         assert op(*empty).shape[0] == 0
-        for table_index in ((2,) if mode == "swa" else (4, 5)):
+        for table_index in (2,) if mode == "swa" else (4, 5):
             invalid = list(device_args)
             invalid[table_index] = invalid[table_index][:, :0]
             try:
@@ -219,9 +225,17 @@ def attention(runtime, directory, records, variant=False, large_tokens=0, max_se
         # logical positions. This is local attention/index qualification, not
         # evidence that an end-to-end 1M prompt fits or generates correctly.
         for columns in (1, 8, 257, 513, 1025, 8192):
+
             def capacity_inputs(odd=0):
-                values = attention_data(mode, b, t, columns * 128, "full",
-                                        qlens_cases[0], physical_blocks=(17, 23))
+                values = attention_data(
+                    mode,
+                    b,
+                    t,
+                    columns * 128,
+                    "full",
+                    qlens_cases[0],
+                    physical_blocks=(17, 23),
+                )
                 length_index = 4 if mode == "swa" else 7
                 values[length_index].sub_(odd)
                 if mode != "swa":
@@ -230,19 +244,26 @@ def attention(runtime, directory, records, variant=False, large_tokens=0, max_se
                     values[9].copy_(values[7] % r)
                     for batch in range(b):
                         available = int(values[8][batch])
-                        for token in range(int(values[6][batch]), int(values[6][batch + 1])):
+                        for token in range(
+                            int(values[6][batch]), int(values[6][batch + 1])
+                        ):
                             # Include the final page and causal exclusions at
                             # the end of the six-token verification window.
                             count = min(512, available)
-                            values[3][token, 0, :count] = torch.arange(available - count, available)
+                            values[3][token, 0, :count] = torch.arange(
+                                available - count, available
+                            )
                 return values
 
             cpu = capacity_inputs()
             dev = [x.npu() for x in cpu]
             result = torch.empty_like(dev[0])
             op(*dev, out=result)
-            records.append(compare(result, attention_oracle(mode, cpu),
-                                   f"{mode}/table{columns}/eager"))
+            records.append(
+                compare(
+                    result, attention_oracle(mode, cpu), f"{mode}/table{columns}/eager"
+                )
+            )
             with torch.npu.stream(stream):
                 op(*dev, out=result)
             stream.synchronize()
@@ -256,20 +277,38 @@ def attention(runtime, directory, records, variant=False, large_tokens=0, max_se
                 torch.npu.synchronize()
                 capacity_graph.replay()
                 torch.npu.synchronize()
-                records.append(compare(result, attention_oracle(mode, cpu),
-                                       f"{mode}/table{columns}/graph-tail{odd}"))
+                records.append(
+                    compare(
+                        result,
+                        attention_oracle(mode, cpu),
+                        f"{mode}/table{columns}/graph-tail{odd}",
+                    )
+                )
         # Physical pool capacities do not specialize the artifact. Move all
         # logical pages upward, including the last physical page, and use
         # independently sized original/compressed pools with the same binary.
         for extra in (1, 7):
+
             def expanded_pools():
                 values = attention_data(mode, b, t, max_seq, "full", qlens_cases[0])
-                values[1] = torch.cat((values[1].new_full((extra, *values[1].shape[1:]), float("nan")), values[1]))
+                values[1] = torch.cat(
+                    (
+                        values[1].new_full((extra, *values[1].shape[1:]), float("nan")),
+                        values[1],
+                    )
+                )
                 table_index = 2 if mode == "swa" else 4
                 values[table_index] += extra
                 if mode != "swa":
                     cmp_extra = extra + 3
-                    values[2] = torch.cat((values[2].new_full((cmp_extra, *values[2].shape[1:]), float("nan")), values[2]))
+                    values[2] = torch.cat(
+                        (
+                            values[2].new_full(
+                                (cmp_extra, *values[2].shape[1:]), float("nan")
+                            ),
+                            values[2],
+                        )
+                    )
                     values[5] += cmp_extra
                 return values
 
@@ -277,8 +316,13 @@ def attention(runtime, directory, records, variant=False, large_tokens=0, max_se
             pool_device = [x.npu() for x in pool_cpu]
             pool_output = torch.empty_like(pool_device[0])
             op(*pool_device, out=pool_output)
-            records.append(compare(pool_output, attention_oracle(mode, pool_cpu),
-                                   f"{mode}/dynamic-pool+{extra}/eager"))
+            records.append(
+                compare(
+                    pool_output,
+                    attention_oracle(mode, pool_cpu),
+                    f"{mode}/dynamic-pool+{extra}/eager",
+                )
+            )
             with torch.npu.stream(stream):
                 op(*pool_device, out=pool_output)
             stream.synchronize()
@@ -292,8 +336,13 @@ def attention(runtime, directory, records, variant=False, large_tokens=0, max_se
                 torch.npu.synchronize()
                 pool_graph.replay()
                 torch.npu.synchronize()
-                records.append(compare(pool_output, attention_oracle(mode, pool_cpu),
-                    f"{mode}/dynamic-pool+{extra}/graph{replay}"))
+                records.append(
+                    compare(
+                        pool_output,
+                        attention_oracle(mode, pool_cpu),
+                        f"{mode}/dynamic-pool+{extra}/graph{replay}",
+                    )
+                )
 
 
 def prefill_attention(runtime, directory, records, *, tokens, capacity):
@@ -307,21 +356,43 @@ def prefill_attention(runtime, directory, records, *, tokens, capacity):
     for batch in sorted({1, capacity}):
         counts = [tokens] if batch == 1 else [1] * (batch - 1) + [tokens - batch + 1]
         cu = [0] + list(torch.tensor(counts).cumsum(0).tolist())
-        samples = sorted({0, 1, 127, 128, 255, 511, tokens // 2, tokens - 2, tokens - 1,
-                          *(v for v in cu[:-1]), *(v - 1 for v in cu[1:])})
+        samples = sorted(
+            {
+                0,
+                1,
+                127,
+                128,
+                255,
+                511,
+                tokens // 2,
+                tokens - 2,
+                tokens - 1,
+                *(v for v in cu[:-1]),
+                *(v - 1 for v in cu[1:]),
+            }
+        )
         samples = [t for t in samples if 0 <= t < tokens]
         for mode in ("swa", "c1", "c2"):
             entry = "swa_mla" if mode == "swa" else "sparse_mla"
             cls = WindowAttention if mode == "swa" else SparseAttention
             op = cls(runtime, artifact_root / mode / (entry + ".so"))
-            storage = torch.full((tokens * 64 * 512 + 256,), 123, dtype=torch.bfloat16, device="npu")
+            storage = torch.full(
+                (tokens * 64 * 512 + 256,), 123, dtype=torch.bfloat16, device="npu"
+            )
             output = storage[:-256].view(tokens, 64, 512)
             stream = torch.npu.Stream()
             graph = None
             device_args = None
             for case in ("short", "full"):
-                cpu_args = attention_data(mode, capacity, tokens, tokens * 2, case,
-                                          counts + [0] * (capacity - batch), physical_blocks=(137, 139))
+                cpu_args = attention_data(
+                    mode,
+                    capacity,
+                    tokens,
+                    tokens * 2,
+                    case,
+                    counts + [0] * (capacity - batch),
+                    physical_blocks=(137, 139),
+                )
                 if device_args is None:
                     device_args = [value.npu() for value in cpu_args]
                 else:
@@ -332,7 +403,11 @@ def prefill_attention(runtime, directory, records, *, tokens, capacity):
                     with torch.npu.stream(stream):
                         op(*device_args, out=output)
                     stream.synchronize()
-                    records.append(compare(output[samples], expected, f"{mode}/B{batch}T{tokens}/eager"))
+                    records.append(
+                        compare(
+                            output[samples], expected, f"{mode}/B{batch}T{tokens}/eager"
+                        )
+                    )
                     graph = torch.npu.NPUGraph()
                     with torch.npu.graph(graph, stream=stream):
                         op(*device_args, out=output)
@@ -341,9 +416,20 @@ def prefill_attention(runtime, directory, records, *, tokens, capacity):
                 graph.replay()
                 torch.npu.synchronize()
                 assert bool(torch.isfinite(output).all().cpu()), (mode, batch, case)
-                assert bool((storage[-256:].cpu() == 123).all()), "prefill output canary"
-                records.append(compare(output[samples], expected, f"{mode}/B{batch}T{tokens}/graph-{case}"))
-            print(f"PASS {mode} B{batch}T{tokens}: eager, updated-input Graph, boundaries and canary", flush=True)
+                assert bool((storage[-256:].cpu() == 123).all()), (
+                    "prefill output canary"
+                )
+                records.append(
+                    compare(
+                        output[samples],
+                        expected,
+                        f"{mode}/B{batch}T{tokens}/graph-{case}",
+                    )
+                )
+            print(
+                f"PASS {mode} B{batch}T{tokens}: eager, updated-input Graph, boundaries and canary",
+                flush=True,
+            )
             del graph, device_args, storage, output, cpu_args
 
 
@@ -357,17 +443,29 @@ def main():
     p.add_argument("--variant", action="store_true")
     p.add_argument("--large-tokens", type=int, default=0)
     p.add_argument("--max-seq", type=int, default=0)
-    p.add_argument("--production-prefill", action="store_true", help="validate a deployment bucket with a sampled CPU oracle")
-    p.add_argument("--batch", type=int, default=8, help="request capacity for --production-prefill")
+    p.add_argument(
+        "--production-prefill",
+        action="store_true",
+        help="validate a deployment bucket with a sampled CPU oracle",
+    )
+    p.add_argument(
+        "--batch", type=int, default=8, help="request capacity for --production-prefill"
+    )
     args = p.parse_args()
     assert os.environ.get("ASCEND_RT_VISIBLE_DEVICES") == str(args.physical)
     if args.production_prefill:
         if args.only != "attention" or args.large_tokens < args.batch:
-            p.error("--production-prefill requires --only attention and --large-tokens >= --batch")
+            p.error(
+                "--production-prefill requires --only attention and --large-tokens >= --batch"
+            )
         if args.build:
             for name in ("swa", "c1", "c2"):
-                build_operator(name, args.output / f"b{args.batch}_t{args.large_tokens}" / name,
-                               B=args.batch, T=args.large_tokens)
+                build_operator(
+                    name,
+                    args.output / f"b{args.batch}_t{args.large_tokens}" / name,
+                    B=args.batch,
+                    T=args.large_tokens,
+                )
     elif args.build:
         names = ["rms_norm", "clipped_swiglu"] if args.only == "elementwise" else []
         if args.only == "all":
@@ -403,9 +501,22 @@ def main():
             elementwise(runtime, args.output, records)
         if args.only in {"all", "attention"}:
             if args.production_prefill:
-                prefill_attention(runtime, args.output, records, tokens=args.large_tokens, capacity=args.batch)
+                prefill_attention(
+                    runtime,
+                    args.output,
+                    records,
+                    tokens=args.large_tokens,
+                    capacity=args.batch,
+                )
             else:
-                attention(runtime, args.output, records, args.variant, args.large_tokens, args.max_seq)
+                attention(
+                    runtime,
+                    args.output,
+                    records,
+                    args.variant,
+                    args.large_tokens,
+                    args.max_seq,
+                )
     out = args.report_dir
     out.mkdir(parents=True, exist_ok=True)
     report = out / (

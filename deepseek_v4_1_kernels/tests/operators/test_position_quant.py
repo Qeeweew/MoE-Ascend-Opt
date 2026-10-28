@@ -8,7 +8,6 @@ from pathlib import Path
 
 import torch
 import torch_npu
-
 from deepseek_v4_1_kernels.ops.position_quant import PositionQuant, RopeTables
 from deepseek_v4_1_kernels.tests.references.position_quant import (
     checked_k,
@@ -399,6 +398,7 @@ def main():
     cache_gather_graph(op)
     import gc
     import weakref
+
     temporary = torch.randn(33, 64, 512, dtype=torch.bfloat16, device="npu")
     borrowed = weakref.ref(temporary)
     cos = torch.ones(33, 32, device="npu")

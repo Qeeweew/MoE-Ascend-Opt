@@ -61,11 +61,20 @@ prepare 复杂度 O(B*columns)，rank 是 O((B*columns)^2) 的向量扫描基线
 ```python
 from deepseek_v4_1_kernels.ops.dspark_schedule import DSparkSchedule
 
-op = DSparkSchedule(library="path/to/libdsv41_dspark_schedule.so")
-survival = torch.empty(op.workspace_shape(B, gamma), dtype=torch.float32, device="npu:0")
+op = DSparkSchedule(library="path/to/libdsv41_kernels.so")
+survival = torch.empty(
+    op.workspace_shape(B, gamma), dtype=torch.float32, device="npu:0"
+)
 out = torch.empty(B, dtype=torch.int32, device="npu:0")
-op(confidence, budget, min_verify_len=1, max_verify_len=0,
-   survival_eps=1e-6, survival=survival, out=out)
+op(
+    confidence,
+    budget,
+    min_verify_len=1,
+    max_verify_len=0,
+    survival_eps=1e-6,
+    survival=survival,
+    out=out,
+)
 ```
 
 图内使用时在 capture 前分配并传入 workspace/output，整个 Graph 生命周期保持

@@ -6,14 +6,12 @@ Every layer/source owns its state; callers serialize operations on that state.
 
 from __future__ import annotations
 
-import ctypes
 from dataclasses import dataclass
-from functools import cache
 from pathlib import Path
 
 import torch
 
-from deepseek_v4_1_kernels.paths import ROOT
+from deepseek_v4_1_kernels.paths import native_library_path
 from deepseek_v4_1_kernels.runtime.native import (
     check_tensor,
     load_library,
@@ -21,30 +19,6 @@ from deepseek_v4_1_kernels.runtime.native import (
 from deepseek_v4_1_kernels.runtime.native import (
     require_disjoint as _disjoint,
 )
-
-
-@cache
-def _library(path):
-    lib = load_library(path)
-    query = getattr(lib, "dsv41_compressor_abi_version", None)
-    if query is None:
-        raise RuntimeError(
-            "compressor library has no ABI version; rebuild compressor (required ABI 2)"
-        )
-    query.argtypes, query.restype = [], ctypes.c_uint32
-    if query() != 2:
-        raise RuntimeError(
-            "compressor library ABI mismatch; rebuild compressor (required ABI 2)"
-        )
-    for name, tensors, scalars in (("prepare", 12, 4), ("commit", 11, 3)):
-        fn = getattr(lib, "dsv41_compressor_" + name + "_launch")
-        fn.argtypes = (
-            [ctypes.c_void_p, ctypes.c_uint32]
-            + [ctypes.c_void_p] * tensors
-            + [ctypes.c_int64] * scalars
-        )
-        fn.restype = None
-    return lib
 
 
 @dataclass
@@ -126,10 +100,8 @@ class ProjectedCompressor:
             "committed_lengths",
         )
         _disjoint((gamma, state.pending, state.committed_lengths))
-        self.library_path = Path(
-            library or ROOT / "build/native/libdsv41_compressor.so"
-        ).resolve()
-        self.library = _library(self.library_path)
+        self.library_path = Path(native_library_path(library)).resolve()
+        self.library = load_library(self.library_path)
 
     def prepare(
         self,
@@ -196,19 +168,14 @@ class ProjectedCompressor:
         )
         _disjoint(tensors)
         if batches:
-            stream = torch.npu.current_stream(self.device)
-            self.library.dsv41_compressor_prepare_launch(
-                stream.npu_stream,
+            self.library.compressor_prepare(
                 min(40, max(tokens, batches)),
-                *(0 if t is None else t.data_ptr() for t in tensors),
+                *tensors,
                 tokens,
                 batches,
                 self.slots,
                 self.ratio,
             )
-            for t in tensors:
-                if t is not None:
-                    t.record_stream(stream)
         return Provisional(
             out,
             pooled,
@@ -277,16 +244,11 @@ class ProjectedCompressor:
         )
         _disjoint((*tensors, p.latent, p.pooled, p.positions, p.rope_positions))
         if batches:
-            stream = torch.npu.current_stream(self.device)
-            self.library.dsv41_compressor_commit_launch(
-                stream.npu_stream,
+            self.library.compressor_commit(
                 min(40, batches),
-                *(0 if t is None else t.data_ptr() for t in tensors),
+                *tensors,
                 batches,
                 self.slots,
                 self.ratio,
             )
-            for t in tensors:
-                if t is not None:
-                    t.record_stream(stream)
         return positions, rope_positions, status

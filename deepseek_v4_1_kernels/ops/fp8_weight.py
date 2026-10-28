@@ -7,7 +7,6 @@ and synchronizes the caller stream before releasing mapped checkpoint storage.
 
 from __future__ import annotations
 
-import ctypes
 import json
 import mmap
 import struct
@@ -17,7 +16,7 @@ from pathlib import Path
 import torch
 import torch_npu  # noqa: F401
 
-from deepseek_v4_1_kernels.paths import ROOT
+from deepseek_v4_1_kernels.paths import native_library_path
 from deepseek_v4_1_kernels.runtime.native import load_library
 
 
@@ -32,18 +31,6 @@ def _bytes(tensor, kind):
             f"{kind} must be a contiguous 2-D raw-byte or checkpoint FP8 tensor"
         )
     return tensor.view(torch.uint8)
-
-
-@cache
-def _library(path):
-    lib = load_library(Path(path).resolve())
-    lib.dsv41_fp8_weight_launch.argtypes = (
-        [ctypes.c_void_p, ctypes.c_uint32]
-        + [ctypes.c_void_p] * 5
-        + [ctypes.c_int64] * 2
-    )
-    lib.dsv41_fp8_weight_launch.restype = None
-    return lib
 
 
 @cache
@@ -70,9 +57,7 @@ def _validate_out(out, shape):
 
 class FP8Weight:
     def __init__(self, library=None):
-        self.lib = _library(
-            Path(library or ROOT / "build/native/libdsv41_fp8_weight.so").resolve()
-        )
+        self.lib = load_library(native_library_path(library))
         self.lut, self.groups = _tables()
         self.last_load = None
 
@@ -102,22 +87,18 @@ class FP8Weight:
                     raise ValueError(
                         "FP8 weight output must not alias compressed inputs"
                     )
-            stream = torch.npu.current_stream(0)
             jobs = ((rows + 31) // 32) * ((cols + 127) // 128)
             with torch.npu.device(0):
-                self.lib.dsv41_fp8_weight_launch(
-                    stream.npu_stream,
+                self.lib.fp8_weight(
                     min(40, jobs),
-                    codes.data_ptr(),
-                    scales.data_ptr(),
-                    out.data_ptr(),
-                    self.lut.data_ptr(),
-                    self.groups.data_ptr(),
+                    codes,
+                    scales,
+                    out,
+                    self.lut,
+                    self.groups,
                     rows,
                     cols,
                 )
-            for tensor in (codes, scales, out, self.lut, self.groups):
-                tensor.record_stream(stream)
         return out
 
     def load_cpu(
@@ -235,12 +216,9 @@ class FP8Weight:
                 count=ss["data_offsets"][1] - ss["data_offsets"][0],
                 offset=scale_start + ss["data_offsets"][0],
             ).reshape(ss["shape"])
-            result = self.load_cpu(codes, scales, **options)
-            del codes, scales
-            codes = scales = None
-            return result
+            return self.load_cpu(codes, scales, **options)
         finally:
-            codes = scales = None
+            del codes, scales
             for mapping in mappings.values():
                 mapping.close()
 

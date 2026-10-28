@@ -1,140 +1,94 @@
-# 独立算子库的构建策略
+# CMake、Torch-NPU 扩展与离线产物
 
-当前使用 **按算子增量构建、离线 shape specialization、不可覆盖的产物路径**。
-不编译 vllm-ascend 全库，不在 import / forward 自动 JIT，不调用安装脚本修改 SGLang。
-最终 wheel / ACLNN 注册方式留到模型接入阶段决定；现阶段 Python 接口直接加载共享库。
+Ascend C 算子由 CMake 增量编译，直接链接为一个 Torch-NPU 扩展：
+`build/native/libdsv41_kernels.so`。Python 通过 `torch.ops.dsv41` 传 Tensor 和标量；
+不使用项目内 ctypes、裸 tensor 地址或函数地址表。import、forward 和 Graph replay 均不编译。
 
-## 环境和命令
+## 构建
 
-以下均从仓库根目录运行。当前 CANN 为 `/usr/local/Ascend/cann-9.1.0`，目标 `dav-2201`。
-原生构建仅需 Python 标准库、g++、CANN，不依赖 Torch 或 xdsl，也不初始化 NPU。
+使用 CANN 的 `find_package(ASC)` 与 `ascendc_library(... STATIC ...)` 管理设备目标，
+再链接到 Torch-NPU 扩展；不维护单独的 bisheng 命令或运行库清单。参考 CANN 9.1 的
+`ascendc_kernel_cmake`、CATLASS 和 vllm-ascend 的同类目标组织。
+
+环境需要 CMake ≥3.22、C++17、Torch/Torch-NPU、CANN 9.1，以及 libnuma/libffi 开发库。
+910B 使用 `dav-2201`。
 
 ```bash
+source /usr/local/Ascend/cann-9.1.0/set_env.sh
 python -m deepseek_v4_1_kernels.build --jobs 2
-# 只改一个算子时只构建它；QLI运行另需schedule组件
-python -m deepseek_v4_1_kernels.build --components engram
-python -m deepseek_v4_1_kernels.build --components qli schedule
+
+# 更新组件；CMake 同时重建受头文件变化影响的已选组件。
+python -m deepseek_v4_1_kernels.build --components position_quant
 ```
 
-AscendFlow 使用独立环境。此环境已经建好；若重建，保留与当前worktree匹配的依赖：
+构建入口只负责调用 CMake、加锁和发布，不再自行编译或链接对象。也可以直接使用 CMake：
+
+```bash
+cmake -S deepseek_v4_1_kernels -B deepseek_v4_1_kernels/build/cmake \
+  -DPython3_EXECUTABLE="$(command -v python)" \
+  -DCANN_ROOT=/usr/local/Ascend/cann-9.1.0
+cmake --build deepseek_v4_1_kernels/build/cmake --parallel 2
+```
+
+直接 CMake 构建的库供独立测试使用；部署用前一入口发布不可覆盖的版本和原子 symlink。
+`DSV41_NATIVE_DIR` 指定扩展目录，默认 `build/native`。Torch 注册是进程全局的：一个进程
+只加载一个扩展版本，发布更新在新进程生效；旧进程与已捕获 Graph 继续保留原版本。
+编译、链接或源码一致性检查失败时，保持原发布。历史版本不自动删除。
+升级CANN或Torch工具链后使用`--force`完整重建。
+
+扩展直接链接 Engram、QLI/host schedule、RoPE/quant/cache scatter、Compressor、
+mHC Sinkhorn、Router、CED、FP8 解码、DSpark schedule 与 MXFP4 prefill。
+MoE 的 gather/GEMM/activate/GEMM/scatter 整专家提交也在扩展内部，直接调用链接的 kernel。
+已移除 Ascend C draft-window，保留 AscendFlow 实现与独立 CPU 参考。
+
+## AscendFlow
+
+AscendFlow 仍显式离线生成按入口/shape 专门化的产物。同名入口可对应不同 shape，因此
+这些产物独立保存，由同一个 Torch-NPU 扩展加载。生产运行不依赖编译器的 Python runtime。
 
 ```bash
 python -m venv --system-site-packages deepseek_v4_1_kernels/.venv
 deepseek_v4_1_kernels/.venv/bin/pip install xdsl==0.73.0 z3-solver==4.15.4.0
 deepseek_v4_1_kernels/.venv/bin/pip install --no-deps -e ./AscendFlow
 
-# 十二个默认入口：RMS/SwiGLU、C0/C1/C2、draft gather/attention、mHC三项、dense和wo_a
-# 建库不初始化NPU，可以与其他卡上已加载旧版本的测试隔离进行。
-deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.build --backend ascendflow --jobs 2
-
-# 额外shape显式放到另一个目录，不覆盖默认shape选择
-# B4T16无需同时重建动态M的两个elementwise算子。
-deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.build --backend ascendflow \
-  --operators swa c1 c2 --batch 4 --tokens 16 \
-  --output deepseek_v4_1_kernels/build/af-b4t16
+deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.build \
+  --backend ascendflow --jobs 2
 ```
 
-专用投影可以直接构建到独立目录，避免不同参数互相覆盖公共选择：
+模型尺寸集中在 `config.py`，作为显式 constexpr 传入 DSL；kernel 不重复硬编码
+5120/20480。Engram gate 从输入取得维度并检查 UB 预算。页大小、压缩格式的 8×1024 tile、
+Cube tile 属于算法与存储合同。
 
-```python
-from deepseek_v4_1_kernels.builders.ascendflow import build_operator
-build_operator("dense_projection", "deepseek_v4_1_kernels/build/shared-up",
-               K=5120, COLUMNS=2304)
-build_operator("dense_projection", "deepseek_v4_1_kernels/build/shared-down",
-               K=2304, COLUMNS=5120)
-build_operator("dense_projection", "deepseek_v4_1_kernels/build/c2-project",
-               K=5120, COLUMNS=512, OUT_DTYPE="f32")
-build_operator("rms_norm", "deepseek_v4_1_kernels/build/index-norm", D=128)
-build_operator("draft_window", "deepseek_v4_1_kernels/build/draft-b1",
-               B=1, S=256, PAGES=32, COLUMNS=32)
-```
+| 位置 | 职责 |
+|---|---|
+| `native/` | Ascend C 计算、host tiling 和 launch 声明 |
+| `extension/` | Torch 注册、当前流、allocator 记录、AF ABI 和 host memory 所有权 |
+| `ascendflow_ops/` | DSL 计算与流水线 |
+| `builders/` | 离线构建与原子发布 |
+| `runtime/ascendflow.py` | metadata/shape 合同与共享句柄生命周期 |
+| `ops/` | 张量接口、输出/工作区分配及算子组合 |
+| 包内 `patches/dsv41_*.py` | SGLang 调用适配 |
 
-构建统一放在 `builders/`。`build_operator(name, output, **parameters)` 返回包含
-不可覆盖库路径的记录；`build_native(output, components=[...])` 返回发布目录。
-调用模块 `ops/` 不再提供构建 helper，forward 只加载和调用已发布产物。
-支持显式 `force=True`。它现在也使用内容缓存；forward完全不调用builder。
-同一进程中不要并发调用这个离线接口：它临时设置DSL helper的导入路径。
-CLI通过独立Python子进程实现并发，避免共享这些状态。
+AF 使用 `torch.ops.dsv41.af_run`。扩展通过 libffi 适配离线产物的可变参数 ABI；原生算子
+直接链接调用。扩展每次启动前通过 torch_npu 取得当前流并提交 Torch host queue，记录
+输入的 allocator stream；AF workspace 按句柄、设备、流和 runtime 参数隔离并保持地址稳定。
+显式 `TorchRuntime` 可用于独立测试，服务使用共享 runtime 覆盖 Graph 生命周期。
 
-运行方传入以下路径，内部先resolve为唯一真实路径再加载：
+HostBuffer 的 mmap/ACL 分配、NUMA VMA 策略、注册、设备映射和释放由 C++ 所有。
+Tensor/view 共享所有权，DMA 退休后才解除注册；MoE staging 仍保持压缩格式和有界环形缓冲。
 
-```text
-build/native/libdsv41_engram.so
-build/native/libdsv41_qli.so
-build/native/libdsv41_schedule.so
-build/af/rms_norm/rms_norm.so
-build/af/clipped_swiglu/clipped_swiglu.so
-build/af/swa/swa_mla.so
-build/af/c1/sparse_mla.so
-build/af/c2/sparse_mla.so
-```
+AF metadata 继续校验 dtype、ND/NZ、shape、runtime 参数和 disjoint 合同。
+Attention 的 B/T 及 head/tile 几何专门化，页池/页表容量为 runtime 维度；mHC、elementwise
+和 projection 的 M 为 runtime 维度，不逐 batch 重编。
 
-## 为什么分开编译
-
-- attention DSL 全部位于 `ascendflow_ops/`：C1/C2 为 `sparse_attention.py`，
-  分页与选行为 `attention_gather.py`；普通与 draft SWA 在同一个 `swa.py` 中，
-  共用 softmax/归一化 helper。构建依赖本地算子源码和 AscendFlow 编译器，
-  不导入 `AscendFlow/examples`。来源见 `ascendflow_ops/SPARSE_ATTENTION_SOURCE.json`。
-- 原生当前13个独立组件：engram、qli、schedule、engram_ops、position_quant、compressor、mhc、draft_window、router、ced、fp8_weight、dspark_schedule、mxfp4_prefill。QLI只编所需arch22实例，不拉起vLLM/Torch extension；native draft_window仅显式对照，主接口使用AscendFlow。
-- C0/C1/C2虽共用helper，但语义不同，分别生成artifact；RMS/SwiGLU的M是runtime维度，
-  不为M1..8/128/2048分别编一遍。
-- 默认并发2，控制CANN编译进程和solver的CPU/内存竞争；不要同时启动多个各自jobs=2的
-  大构建后把竞争结果当独占构建峰值。大机器可以显式改jobs并实测。
-- 每个算子构建最多300秒，失败保留log。AscendFlow由其自身进程组watchdog覆盖
-  Python→IR→ASC→CANN；原生builder杀掉超时编译进程组，不能只杀父shell。
-- attention 仅 B/T 和固定 head/tile 几何为编译期参数；C0/SWA 的 `BLOCKS`、
-  `TABLE_PAGES`，C1/C2 的 `ORI_BLOCKS` / `CMP_BLOCKS` 和
-  `ORI_TABLE_PAGES` / `CMP_TABLE_PAGES` 均为运行时维度。
-  同一份离线产物可用于不同逻辑上下文与物理池容量，两张页表也可独立改变容量。
-  sparse gather 只从 GM 读取选中行的 page ID，不在 UB 缓存完整页表。
-  长度、页表、indices 保持运行时数据。构建接口兼容旧的 MAX_SEQ / 物理页容量参数，
-  但在计算缓存键前丢弃它们，因此不会因显存/KV池预算改变而重复编译。
-  每个 Graph 中 cache 地址和形状仍须保持稳定；换池应使用对应的 Graph。
-  只预构建部署所需shape，不生成B×T×context×所有页容量的笛卡尔积。
-  后续Graph bucket如需padding，必须先证明dummy请求、mask和写slot合同，不能任意补零。
-
-单个总`.so`目前没有必要：动态库只在启动时加载，小型多个库不会增加每次kernel的设备launch数。
-把所有算子塞进同一translation unit反而扩大重编译范围；未来打wheel可以将这些独立产物一起分发。
-
-## 缓存身份和发布
-
-原生key包含源文件和递归本地quoted includes的内容hash、编译flags、目标芯片、
-编译器真实路径/文件身份、SDK版本头与builder版本。AscendFlow key进一步包含
-整个compiler `src`、由AST追踪的实际传递DSL helpers、构建包装、xdsl/z3版本和全部显式参数。无关算子DSL不进入当前key。
-修改编译器lowering、同步分析或helper后不会误用旧库；只改测试/文档不触发重编译。
-若SDK被原地替换却沿用相同版本头，应显式`--force`，不假定版本身份可以捕获任意安装损坏。
-
-同一个key的并发构建用目录内锁串行化，不同算子可以并行。发布前复核输入没有变化，
-校验成功库的SHA256；缓存命中也验证库hash。原生发布到input-key/library-hash目录，
-AscendFlow每次成功或强制构建拥有独立artifact目录，IR/ASC/verification日志与库一起保留。
-
-公共库名是原子更新的symlink。旧库和已加载的内存映射继续有效；失败不改变上次成功选择，
-诊断留在构建目录。不要用原路径覆盖已dlopen的库，也不要在Graph活跃时清理其真实artifact。
-原生`manifests/*.json`和AscendFlow`operator.json`记录key、库hash、命中和用时。
-当前缓存不自动GC；清理应在所有使用进程退出之后执行。
-
-## 构建验证
-
-`tests/unit/test_build.py`用真实小型C++动态库检查内容缓存、传递头变更触发重编、
-旧库已加载时新旧版本共存，以及编译失败保留上次成功发布和诊断。
-离线缓存命中仍执行产物身份检查，不调用编译器。
+## 验证
 
 ```bash
-python -m pytest deepseek_v4_1_kernels/tests/unit/test_build.py -q
-ASCEND_RT_VISIBLE_DEVICES=6 ASCEND_DEVICE_ID=0 \
-  deepseek_v4_1_kernels/.venv/bin/python \
-  -m deepseek_v4_1_kernels.tests.integration.test_index_attention
+deepseek_v4_1_kernels/.venv/bin/python -m pytest deepseek_v4_1_kernels/tests/unit -q
+bash scripts/serve_dsv41.sh --check-only
 ```
 
-构建成功与单算子验证不替代模型链路及质量验收；当前资格见[算子状态](../OPERATOR_STATUS.md)。
-
-## 扩展算子库
-
-native13组件和AscendFlow12个默认入口使用相同的内容缓存与稳定产物发布策略。
-额外shape仅构建需要的入口；mHC/dense/wo_a/elementwise的M均是runtime维，不对M1..8单独编译。
-BF16 dense支持显式FP32输出用于C2 projection或router logits；wo_a默认8组4096→1024。
-draft_window只特化B/S/物理pages/table列数，cu/length/table值是设备输入；超出容量明确返回负状态。
-
-编译器本次新增小型通用`store_index`用于INT32/INT64 UB标量发布，沿既有S访问/同步路径，
-未扩展INT8/TopK/FP8算术。编译器变更自动使旧key失效；原生成物保持可用直到调用者释放。
-库分发应一并保留`.so`及其metadata文件，不能只复制symlink。
+单元测试验证 CMake 增量编译、头依赖重建、失败保留原发布、共享 runtime 生命周期。
+启动预检检查扩展、AF metadata、CPU 压缩布局与 pinned memory，不加载模型。
+设备数值与 eager/Graph 验证见[测试入口](../tests/README.md)。原始日志与产物保留在忽略的
+`runs/`、`build/` 中，不提交；HTTP 性能验收范围见[算子状态](../OPERATOR_STATUS.md)。

@@ -67,10 +67,6 @@ def _embedding_init(self, num_embeddings, dim, layer_id):
     )
     self.weight.weight_loader = self._load_rows
     self.scale.weight_loader = self._load_rows
-    self._host_table_ptrs = (
-        self.host_table.codes.device_pointer,
-        self.host_table.scales.device_pointer,
-    )
     logger.info(
         "V4.1 layer %d Engram: registered %.3f GiB compressed host table",
         layer_id,

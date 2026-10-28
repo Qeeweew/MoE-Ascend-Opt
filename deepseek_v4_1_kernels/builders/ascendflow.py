@@ -13,6 +13,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from deepseek_v4_1_kernels.config import V41, specialization
 from deepseek_v4_1_kernels.paths import ROOT
 
 COMPILER = ROOT.parent / "AscendFlow"
@@ -22,7 +23,7 @@ LOCAL_OPERATORS = {
     "swa": ("swa.py", "swa_mla"),
     "draft_swa": ("swa.py", "draft_swa"),
     "draft_window": ("draft_window.py", "draft_window"),
-    "mhc_project": ("mhc.py", "mhc_project"),
+    "mhc_project": ("mhc_project.py", "mhc_project"),
     "mhc_combine_norm": ("mhc.py", "mhc_combine_norm"),
     "mhc_post": ("mhc.py", "mhc_post"),
     "mhc_collapse": ("mhc.py", "mhc_collapse"),
@@ -44,9 +45,14 @@ def build_operator(name, output, *, force=False, **parameters):
     """
     from deepseek_v4_1_kernels.builders.cache import cached_build
 
-    parameters = dict(parameters)
+    parameters = {**specialization(name), **parameters}
     if name in {"swa", "c1", "c2"}:
-        for capacity in ("MAX_SEQ", "TABLE_PAGES", "ORI_TABLE_PAGES", "CMP_TABLE_PAGES"):
+        for capacity in (
+            "MAX_SEQ",
+            "TABLE_PAGES",
+            "ORI_TABLE_PAGES",
+            "CMP_TABLE_PAGES",
+        ):
             parameters.pop(capacity, None)
     if name == "swa":
         parameters.pop("BLOCKS", None)
@@ -84,8 +90,6 @@ def build_operator(name, output, *, force=False, **parameters):
             )
         # Projection still imports the compiler example's grouped-GEMM helper.
         # Attention has no dependency on that example search path.
-        import sys
-
         path = sys.path[:]
         try:
             if source.name == "projection.py":
@@ -106,13 +110,6 @@ def build_operator(name, output, *, force=False, **parameters):
     )
 
 
-def build_projection(name, output, *, force=False, **parameters):
-    if name not in {"dense_projection", "wo_a_projection"}:
-        raise ValueError("choose dense_projection or wo_a_projection")
-    record = build_operator(name, output, force=force, **parameters)
-    return Path(record["library"])
-
-
 NAMES = (
     "rms_norm",
     "clipped_swiglu",
@@ -128,7 +125,6 @@ NAMES = (
     "dense_projection",
     "wo_a_projection",
 )
-from deepseek_v4_1_kernels.paths import ROOT
 
 
 def main(argv=None):
@@ -138,16 +134,21 @@ def main(argv=None):
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--tokens", type=int, default=6)
-    parser.add_argument("--max-seq", type=int, default=4096, help="legacy option; attention capacity is runtime")
+    parser.add_argument(
+        "--max-seq",
+        type=int,
+        default=V41.wo_k,
+        help="legacy option; attention capacity is runtime",
+    )
     parser.add_argument("--original-blocks", type=int, default=32)
     parser.add_argument("--compressed-blocks", type=int, default=32)
     parser.add_argument("--window-capacity", type=int, default=256)
-    parser.add_argument("--k", type=int, default=5120)
-    parser.add_argument("--columns", type=int, default=2304)
+    parser.add_argument("--k", type=int, default=V41.hidden)
+    parser.add_argument("--columns", type=int, default=V41.intermediate)
     parser.add_argument("--out-dtype", choices=("bf16", "f32"), default="bf16")
-    parser.add_argument("--wo-k", type=int, default=4096)
-    parser.add_argument("--wo-rank", type=int, default=1024)
-    parser.add_argument("--wo-groups", type=int, default=8)
+    parser.add_argument("--wo-k", type=int, default=V41.wo_k)
+    parser.add_argument("--wo-rank", type=int, default=V41.wo_rank)
+    parser.add_argument("--wo-groups", type=int, default=V41.wo_groups)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--one", choices=NAMES, help=argparse.SUPPRESS)
     argv = sys.argv[1:] if argv is None else argv

@@ -12,7 +12,6 @@ between graph replays; the actual 188.8 GiB tables are not loaded here.
 from __future__ import annotations
 
 import argparse
-import ctypes
 import json
 import os
 import statistics
@@ -21,7 +20,6 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-
 from deepseek_v4_1_kernels.ops.engram import ROOT, EngramTable, HostBuffer
 from deepseek_v4_1_kernels.tests.support.engram_cpu import cpu_function
 
@@ -40,29 +38,9 @@ def place_cpu(node):
 
 
 def page_nodes(buffer):
-    lib = ctypes.CDLL("libnuma.so.1", use_errno=True)
-    function = lib.numa_move_pages
-    function.argtypes = [
-        ctypes.c_int,
-        ctypes.c_ulong,
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.c_int,
-    ]
-    function.restype = ctypes.c_int
-    count = 64
-    base = buffer.tensor.data_ptr()
-    addresses = (ctypes.c_void_p * count)(
-        *[base + (buffer.nbytes // count * i // 4096 * 4096) for i in range(count)]
-    )
-    nodes = (ctypes.c_int * count)()
-    rc = function(0, count, addresses, None, nodes, 0)
-    return {
-        "rc": rc,
-        "errno": ctypes.get_errno() if rc else 0,
-        "nodes": {str(n): list(nodes).count(n) for n in set(nodes)},
-    }
+    from collections import Counter
+
+    return {"nodes": dict(Counter(torch.ops.dsv41.page_nodes(buffer.tensor, 64)))}
 
 
 def make_ids(generator, launches, rows, vocab, pattern):
@@ -184,7 +162,6 @@ def main(args):
                 "codes_page_sample": page_nodes(codes),
                 "scales_page_sample": page_nodes(scales),
                 "host_pointer": hex(codes.tensor.data_ptr()),
-                "device_pointer": hex(codes.device_pointer),
                 "registration_flags": "0x10000002",
             }
         )
@@ -258,7 +235,7 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--launches", type=int, default=32)
     parser.add_argument(
-        "--library", default=str(ROOT / "build/native/libdsv41_engram.so")
+        "--library", default=str(ROOT / "build/native/libdsv41_kernels.so")
     )
     parser.add_argument("--output", type=Path)
     main(parser.parse_args())

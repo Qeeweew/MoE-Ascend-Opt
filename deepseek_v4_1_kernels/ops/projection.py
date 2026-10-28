@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from deepseek_v4_1_kernels.runtime.ascendflow import load_kernel
+
 
 def repack_linear(weight):
     """Startup-only [N,K] BF16 checkpoint weight -> contiguous [1,K,N]."""
@@ -11,24 +13,26 @@ def repack_linear(weight):
 
 
 def repack_wo_a(weight, groups=8):
-    """Startup-only [G*R,K] or [G,R,K] BF16 weight -> contiguous [G,K,R]."""
+    """View checkpoint [G*R,K] as [G,R,K]; preserve storage without repack."""
     if str(weight.dtype) != "torch.bfloat16" or weight.ndim not in (2, 3):
         raise ValueError("repack_wo_a expects BF16 [G*R,K] or [G,R,K] weight")
+    if not weight.is_contiguous():
+        raise ValueError("wo_a checkpoint weight must be contiguous")
     if weight.ndim == 2:
         if groups <= 0 or weight.shape[0] % groups:
             raise ValueError("flattened wo_a rows must divide into complete groups")
         weight = weight.reshape(groups, weight.shape[0] // groups, weight.shape[1])
-    return weight.transpose(1, 2).contiguous()
+    return weight
 
 
 class DenseProjection:
     def __init__(self, runtime, library):
-        self.runtime = runtime
-        self.kernel = runtime.kernel(library, "dense_projection")
+        self.kernel = load_kernel(runtime, library, "dense_projection")
+        self.runtime = self.kernel.runtime
         spec = next(t for t in self.kernel.metadata["tensors"] if t["name"] == "Y")
         self.columns = spec["shape"][1]
         self.dtype = getattr(
-            runtime.torch, "bfloat16" if spec["dtype"] == "bf16" else "float32"
+            self.runtime.torch, "bfloat16" if spec["dtype"] == "bf16" else "float32"
         )
 
     def __call__(self, x, weight, *, out=None):
@@ -40,10 +44,13 @@ class DenseProjection:
 
 class WoAProjection:
     def __init__(self, runtime, library):
-        self.runtime = runtime
-        self.kernel = runtime.kernel(library, "wo_a_projection")
+        self.kernel = load_kernel(runtime, library, "wo_a_projection")
+        self.runtime = self.kernel.runtime
         spec = next(t for t in self.kernel.metadata["tensors"] if t["name"] == "Y")
         self.groups, self.rank = spec["shape"][1:]
+        weight = next(t for t in self.kernel.metadata["tensors"] if t["name"] == "W")
+        if weight["shape"][:2] != [self.groups, self.rank]:
+            raise ValueError("rebuild wo_a_projection for checkpoint [G,R,K] weights")
 
     def __call__(self, x, weight, *, out=None):
         if out is None:

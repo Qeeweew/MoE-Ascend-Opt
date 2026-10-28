@@ -5,30 +5,37 @@
 不修改编译器，不依赖 SGLang，不进行 FP8 计算或在线权重转换。
 
 当前状态：910B3 独立 eager 与 Graph replay 已验证，包括真实模型 shape 的 C2 projection、
-shared MLP、wo_a。没有接入全模型，暂未用真实权重验证模型生成质量。
+shared MLP、wo_a。C2已提供模型补丁；wo_a现新增直接读取checkpoint布局的SGLang接入，
+本轮32K server验收结果另记于[mxfp4 prefill](mxfp4_prefill.md)。完整任务质量仍未验收。
 
 ## 计算和接口
 
 | entry | 输入/权重 | 输出 |
 |---|---|---|
 | `dense_projection` | BF16 `X[M,K]`, BF16 `W[1,K,N]` | 显式选择 BF16 或 FP32 `Y[M,N]` |
-| `wo_a_projection` | BF16 `X[M,G,K]`, BF16 `W[G,K,R]` | BF16 `Y[M,G,R]` |
+| `wo_a_projection` | BF16 `X[M,G,K]`, BF16 `W[G,R,K]` | BF16 `Y[M,G,R]` |
 
 两者都用 FP32 累加；`dense_projection` 的 FP32 输出直接从 L0C 写出，**不经过 BF16
 中间存储**，适用于 C2 的 KV/score projection。M 是运行时参数，允许零和任意 token 数，
 不把 1..8 的验收范围当作 batch 上限。
 
 ```python
-from ascendflow.runtime.torch import TorchRuntime
+from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
+from deepseek_v4_1_kernels.builders.ascendflow import build_operator
 from deepseek_v4_1_kernels.ops.projection import (
-    build_projection, DenseProjection, WoAProjection, SharedMLP,
-    repack_linear, repack_wo_a,
+    DenseProjection,
+    WoAProjection,
+    SharedMLP,
+    repack_linear,
+    repack_wo_a,
 )
 
-build_projection("dense_projection", "build/c2-proj", K=5120, COLUMNS=512, OUT_DTYPE="f32")
-build_projection("dense_projection", "build/shared-up", K=5120, COLUMNS=2304)
-build_projection("dense_projection", "build/shared-down", K=2304, COLUMNS=5120)
-build_projection("wo_a_projection", "build/wo-a", GROUP_COUNT=8, K=4096, RANK=1024)
+build_operator(
+    "dense_projection", "build/c2-proj", K=5120, COLUMNS=512, OUT_DTYPE="f32"
+)
+build_operator("dense_projection", "build/shared-up", K=5120, COLUMNS=2304)
+build_operator("dense_projection", "build/shared-down", K=2304, COLUMNS=5120)
+build_operator("wo_a_projection", "build/wo-a", GROUP_COUNT=8, K=4096, RANK=1024)
 
 runtime = TorchRuntime()
 proj = DenseProjection(runtime, "build/c2-proj/dense_projection.so")
@@ -38,8 +45,8 @@ kv_fp32 = proj(hidden_bf16, packed_wkv, out=kv_fp32)
 score_fp32 = proj(hidden_bf16, packed_wgate, out=score_fp32)
 
 woa = WoAProjection(runtime, "build/wo-a/wo_a_projection.so")
-packed_woa = repack_wo_a(woa_bf16)  # checkpoint [8192,4096] -> [8,4096,1024]
-o_low_rank = woa(inverse_rope_out.view(T,8,4096), packed_woa, out=o_low_rank)
+packed_woa = repack_wo_a(woa_bf16)  # [8192,4096] -> [8,1024,4096]，仅view，无副本
+o_low_rank = woa(inverse_rope_out.view(T, 8, 4096), packed_woa, out=o_low_rank)
 ```
 
 wo_a 使用 token-major `[T,8,4096]`，不在每次 forward 转置/拷贝为 group-major。
@@ -47,15 +54,20 @@ wo_a 使用 token-major `[T,8,4096]`，不在每次 forward 转置/拷贝为 gro
 inverse RoPE 由独立算子完成；本组件不隐式添加 Q/head normalization。
 
 实际 checkpoint 的 `layers.0.attn.wo_a.weight` 是 FP8 `[8192,4096]`；调用前须按其 E8M0
-scale 语义解码为 BF16，再启动期 repack。本组件不承担 checkpoint FP8 decode。
+scale 语义解码为 BF16；wo_a直接消费checkpoint的[G,R,K]布局。本组件不承担 checkpoint FP8 decode。
 shared 权重同样先解码为 BF16。这里的 BF16 repack 与 CPU MoE 4-bit 压缩路径独立。
 
 `SharedMLP` 持有三个 projection、已有 clipped SwiGLU 和三份已 repack 权重：
 
 ```python
 mlp = SharedMLP(gate_op, up_op, down_op, swiglu_op, wg, wu, wd)
-shared_output = mlp(hidden_bf16, gate=gate_scratch, up=up_scratch,
-                    activation=activation_scratch, out=shared_output)
+shared_output = mlp(
+    hidden_bf16,
+    gate=gate_scratch,
+    up=up_scratch,
+    activation=activation_scratch,
+    out=shared_output,
+)
 ```
 
 gate/up GEMM 输出 BF16；gate 仅 clamp 上界 10，up clamp 到 [-10,10]；SwiGLU 用 FP32
@@ -65,13 +77,13 @@ shared expert 的结果尚未在这里与 CPU routed-expert 输出相加。所�
 
 ## 构建和资源政策
 
-`build_projection(name, output, **parameters)` 显式调用现有 `build_file`；每个 entry 包含
+`build_operator(name, output, **parameters)` 显式调用现有 `build_file`；每个 entry 包含
 Python、分析、ASC、CANN 的 300 秒总硬上限。只在显式构建时解析 worktree examples helper；
 加载 artifact 不导入这些 DSL helper。
 
-默认 BM16/BN128/BK256/CK64、20 个 Cube group。dense 的 K/N 需 16 对齐，允许 panel tail；
-wo_a 的 K/BK 与 R/BN 要整除。默认 policy 优先覆盖小 token 数，BM 可显式构建为较大值，
-但较大 tile 的性能资格须另做设备验证，不将参数可构建当作 MFU 最优的证据。
+dense默认BM16/BN128；wo_a默认BM128/BN256，两者BK256/CK64、20个Cube group。dense 的 K/N 需 16 对齐，允许 panel tail；
+wo_a 的 K/BK 与 R/BN 要整除。dense默认policy优先覆盖小token数，wo_a的BM128/BN256已验证32K性能；
+其他tile的性能资格须另做设备验证，不将参数可构建当作 MFU 最优的证据。
 
 所有 input/output 为同设备连续 ND，实际字节区间互不重叠。runtime 校验 shape、dtype、
 布局和别名，内部 tail copy 只读取实际行、补零 tile，在 FIX 时只写实际行。
@@ -127,7 +139,7 @@ ASCEND_RT_VISIBLE_DEVICES=4 ASCEND_DEVICE_ID=0 \
 | C1 epilogue prepare + commit | 5.317 | 16.329 |
 | C2 epilogue prepare + commit | 5.739 | 18.522 |
 
-以上 projection 都使用当前小 token 政策 BM16。大 M 尚未做 BM64/128 的 matched policy
+上表是改动前的BM16政策历史数据。大 M 尚未做 BM64/128 的 matched policy
 调优，不能据此宣称已达到大 batch 的最优 MFU。
 原始 event 样本、库 hash 与政策见 `runs/`中的本地验证记录，复现入口为
 `python -m deepseek_v4_1_kernels.benchmarks.benchmark_projection --physical 4`。
@@ -150,3 +162,16 @@ BF16输出交给主attention与KV cache。当前CANN虽注册了 `inplace_partia
 但910B实测缺少对应aclnn入口，故显式调用已验证的 `PositionQuant.rope`。
 完整测试入口为外层 `moe_ascend_npu/tests/test_dsv41_projection.py`，覆盖真实checkpoint
 参数、M1/6 Q/K和8-group wo_a、M1/6/33 C2投影及修改输入/位置后的Graph replay。
+
+## wo_a 去除布局副本（2026-10-28）
+
+wo_a改为直接读取BF16 `[G,R,K]` checkpoint权重，在L1/L0B搬运时转置小tile；
+输入保持token-major，输出直接发布 `[M,G,R]`，既不重排完整激活，也不保留第二份权重。
+`repack_wo_a`现只校验连续存储并返回 `[G,R,K]` view；旧 `[G,K,R]` artifact须重建，
+wrapper与启动前检查会拒绝旧ABI。`prepare_dsv41.py`统一构建/检查该组件。
+
+最终政策BM128/BN256/BK256/CK64。已覆盖M0/1..8/33/257与8K/32K，
+包括修改输入和权重的Graph、独立CPU公式、输出canary和额外分配检查。
+32K调用方预分配输出后，投影过程额外Torch allocation小于1 MiB；
+普通eager包含输出时峰值增量约512 MiB，替代原einsum约2.5 GiB的增量。
+原始独立记录保存在忽略的 `runs/prefill_memory_20261028/`。

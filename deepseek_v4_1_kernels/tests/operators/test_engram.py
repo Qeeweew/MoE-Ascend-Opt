@@ -7,7 +7,6 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-
 from deepseek_v4_1_kernels.ops.engram import EngramTable, HostBuffer
 from deepseek_v4_1_kernels.tests.references.engram import check, reference
 from deepseek_v4_1_kernels.tests.support.engram_cpu import cpu_function

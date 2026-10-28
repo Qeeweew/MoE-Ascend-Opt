@@ -56,8 +56,13 @@ attention 的 B/T 与 head/tile 几何固定在 artifact 中；物理页数、�
 默认 H=64、D=512、window=128、TopK=512。
 
 ```python
-from ascendflow.runtime.torch import TorchRuntime
-from deepseek_v4_1_kernels.ops import RMSNorm, ClippedSwiGLU, WindowAttention, SparseAttention
+from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
+from deepseek_v4_1_kernels.ops import (
+    RMSNorm,
+    ClippedSwiGLU,
+    WindowAttention,
+    SparseAttention,
+)
 
 runtime = TorchRuntime()  # 生命周期覆盖使用这些 kernel 的所有 stream/graph
 norm = RMSNorm(runtime, "build/rms/rms_norm.so")
@@ -68,8 +73,21 @@ z = swiglu(gate_bf16, up_bf16, out=z_bf16)
 swa = WindowAttention(runtime, "build/swa/swa_mla.so")
 o = swa(q, kv, table, cu, lengths, sinks, window_lengths, out=o)
 sparse = SparseAttention(runtime, "build/c2/sparse_mla.so")
-o = sparse(q, kv, cmp_kv, indices, table, cmp_table, cu, lengths,
-           cmp_lengths, residual, window_lengths, sinks, out=o)
+o = sparse(
+    q,
+    kv,
+    cmp_kv,
+    indices,
+    table,
+    cmp_table,
+    cu,
+    lengths,
+    cmp_lengths,
+    residual,
+    window_lengths,
+    sinks,
+    out=o,
+)
 ```
 
 所有 Tensor 是逻辑 NPU 0 上连续 ND 张量；调用进程必须显式映射物理卡。

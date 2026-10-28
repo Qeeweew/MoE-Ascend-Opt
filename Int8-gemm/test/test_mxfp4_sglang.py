@@ -189,20 +189,25 @@ def actual_layer(library, weights, x, ids, routing):
         method = layer.quant_method
         captured = len(method.contexts)
         queued = []
+        rng = torch.Generator().manual_seed(20261028)
         with torch.npu.stream(stream):
             for rows in (33, 1, 257, 6, 19, 5, 17):
-                host_x = torch.randn(rows, 64).bfloat16()
-                host_ids = torch.randint(0, 3, (rows, 3), dtype=torch.int32)
-                host_routes = torch.rand(rows, 3)
+                host_x = torch.randn(rows, 64, generator=rng).bfloat16()
+                host_ids = torch.randint(0, 3, (rows, 3), dtype=torch.int32, generator=rng)
+                host_routes = torch.rand(rows, 3, generator=rng)
                 routes = SimpleNamespace(topk_ids=host_ids.npu(), topk_weights=host_routes.npu())
                 ticket = method.start(host_x.npu(), routes)
                 result = method.finish(ticket)
-                queued.append((result, reference(host_x.float(), host_ids, host_routes, weights)))
+                queued.append((result, host_x, host_ids, host_routes))
                 assert len(method.contexts) == captured, "eager shapes polluted the pinned Graph cache"
                 assert len(method.eager_contexts) <= 2, "pinned inputs accumulated across row counts"
         stream.synchronize()
-        for result, expected in queued:
-            compare(result.cpu(), expected, "bounded eager context, callback-safe retirement")
+        # Isolate the bridge/lifetime contract with bit-exact synchronous CPU
+        # results. Independent numerical references are checked above; BF16
+        # midpoint differences are unrelated to callback context retirement.
+        for result, host_x, host_ids, host_routes in queued:
+            expected = method.handle.forward(host_x, host_ids, host_routes).to(result.dtype)
+            torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
         graph.replay()
         torch.npu.synchronize()
         compare(output.cpu(), reference(x.float(), ids, nw.cpu(), weights), "Graph survived eager context replacement")

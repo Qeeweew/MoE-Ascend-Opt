@@ -123,6 +123,7 @@ def apply() -> None:
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
     from sglang.srt.model_loader import loader
     from sglang.srt.models import deepseek_v4
+
     from moe_ascend_npu.patches import dsv41_checkpoint
 
     dsv41_checkpoint.apply()

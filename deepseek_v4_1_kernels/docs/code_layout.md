@@ -9,7 +9,9 @@ deepseek_v4_1_kernels/
     elementwise.py  # RMSNorm、clipped SwiGLU
     projection.py   # dense、wo_a、shared MLP
     ...             # QLI、compressor、mHC、Engram、Router、CED、DSpark
-  runtime/          # AF 预编译调用基类、ND/shape/device/alias 校验、原生库加载
+  runtime/          # AF metadata合同、ND/shape/device/alias校验、共享扩展加载
+  extension/        # Torch-NPU注册、直接native调用、AF ABI、stream/workspace/host memory
+  CMakeLists.txt    # CANN ASC静态目标 + 统一Torch-NPU扩展
   builders/         # 两种后端的增量构建、进程组期限、内容缓存和原子发布
   build.py          # 唯一离线构建 CLI：--backend native / ascendflow
   paths.py          # 包/编译器/CANN 路径；不初始化设备
@@ -23,8 +25,15 @@ deepseek_v4_1_kernels/
 
 ```python
 from deepseek_v4_1_kernels.ops import (
-    WindowAttention, SparseAttention, DraftAttention, DraftWindow,
-    RMSNorm, ClippedSwiGLU, DenseProjection, QLIPlan, Router,
+    WindowAttention,
+    SparseAttention,
+    DraftAttention,
+    DraftWindow,
+    RMSNorm,
+    ClippedSwiGLU,
+    DenseProjection,
+    QLIPlan,
+    Router,
 )
 from deepseek_v4_1_kernels.builders.ascendflow import build_operator
 from deepseek_v4_1_kernels.builders.native import build_native
@@ -34,7 +43,7 @@ from deepseek_v4_1_kernels.builders.native import build_native
 取出具体类后只加载该功能需要的 runtime。`ops/` 与 `runtime/` 不导入 builder
 或测试；实例构造与 forward 不编译，Graph 使用者继续持有输入、workspace、runtime 与库。
 原生 `.so` 和 AF 库均 resolve 到不可覆盖的真实路径后加载。
-原生 raw launch 通过 `runtime/native.py::record_inputs` 记录实际consumer stream；
+扩展为native/AF调用记录实际consumer stream；`record_inputs`只保留capture期引用；
 eager调用不在算子对象上保留上次激活，避免Router/QLI/RoPE把大prefill临时量变为常驻。
 capture时维持原引用行为，Graph调用者仍需持有全部捕获输入、输出和工作区。
 

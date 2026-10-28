@@ -13,12 +13,14 @@ def rms_norm(
     Weight: N.Tensor((D,), N.bf16),
     Y: N.Tensor((M, D), N.bf16, access="write", write_disjoint=True),
     M: N.i64,
-    D: N.constexpr = 5120,
+    D: N.constexpr,
     EPS: N.constexpr = 1e-20,
     GROUPS: N.constexpr = 40,
 ):
     with N.Kernel(GROUPS, kind="vector") as group:
-        assert D > 0 and D <= 8192 and D % 64 == 0 and EPS > 0.0, "complete FP32 reduction lanes"
+        assert D > 0 and D <= 8192 and D % 64 == 0 and EPS > 0.0, (
+            "complete FP32 reduction lanes"
+        )
         assert D <= 4096 or D % 128 == 0, "two equal complete reduction panels"
         REDUCE = D if D <= 4096 else D // 2
         PARTS = 1 if D <= 4096 else 2
@@ -33,7 +35,8 @@ def rms_norm(
         N.copy(Weight, weight16)
         N.cast(weight16, out=weight)
         for task in N.Pipelined(
-            N.ceildiv(N.max(0, M - group), GROUPS), issue_order=("store", "load", "compute")
+            N.ceildiv(N.max(0, M - group), GROUPS),
+            issue_order=("store", "load", "compute"),
         ):
             row = group + task * GROUPS
             with N.Stage(0, name="load"):
@@ -42,9 +45,13 @@ def rms_norm(
                 N.cast(loaded, out=value)
                 N.mul(value, value, out=work)
                 for part in N.unroll(PARTS):
-                    N.reduce_sum(work[part * REDUCE : (part + 1) * REDUCE], axis=0,
-                                 scratch=partial[:REDUCE // 64], out=stat[part * 8 : part * 8 + 1],
-                                 order="r64_then_native_merge")
+                    N.reduce_sum(
+                        work[part * REDUCE : (part + 1) * REDUCE],
+                        axis=0,
+                        scratch=partial[: REDUCE // 64],
+                        out=stat[part * 8 : part * 8 + 1],
+                        order="r64_then_native_merge",
+                    )
                 if PARTS == 2:
                     N.add(stat[:1], stat[8:9], out=stat[:1])
                 N.mul(stat[:1], 1.0 / D, out=stat[:1])
@@ -71,12 +78,14 @@ def clipped_swiglu(
     Up: N.Tensor((M, D), N.bf16),
     Y: N.Tensor((M, D), N.bf16, access="write", write_disjoint=True),
     M: N.i64,
-    D: N.constexpr = 2304,
+    D: N.constexpr,
     CLAMP: N.constexpr = 10.0,
     GROUPS: N.constexpr = 40,
 ):
     with N.Kernel(GROUPS, kind="vector") as group:
-        assert D > 0 and D % 64 == 0 and CLAMP > 0.0, "whole vector lanes and positive clamp"
+        assert D > 0 and D % 64 == 0 and CLAMP > 0.0, (
+            "whole vector lanes and positive clamp"
+        )
         gate16 = N.alloc_ub((D,), N.bf16, slots=2)
         up16 = N.alloc_ub((D,), N.bf16, slots=2)
         packed = N.alloc_ub((D,), N.bf16, slots=2)
@@ -91,7 +100,8 @@ def clipped_swiglu(
         N.fill(limit, -CLAMP)
         N.fill(ones, 1.0)
         for task in N.Pipelined(
-            N.ceildiv(N.max(0, M - group), GROUPS), issue_order=("store", "load", "compute")
+            N.ceildiv(N.max(0, M - group), GROUPS),
+            issue_order=("store", "load", "compute"),
         ):
             row = group + task * GROUPS
             with N.Stage(0, name="load"):

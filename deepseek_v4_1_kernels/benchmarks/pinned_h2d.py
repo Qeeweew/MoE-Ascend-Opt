@@ -2,22 +2,20 @@
 
 Each memory node runs in a fresh process to avoid the pinned allocator cache.
 CPU submission stays on one fixed NUMA node. Runtime/stream initialization
-precedes the memory-policy change; every sampled pinned page must match it.
+precedes the allocation; every sampled pinned page must match it.
 """
 
 from __future__ import annotations
 
 import argparse
-import ctypes as C
 import json
 import math
-import mmap
 import os
-from pathlib import Path
 import statistics
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 
 def cpu_set(node):
@@ -33,46 +31,9 @@ def cpu_set(node):
     return result
 
 
-def memory_policy(node):
-    numa = C.CDLL("libnuma.so.1", use_errno=True)
-    fn = numa.set_mempolicy
-    fn.argtypes = [C.c_int, C.POINTER(C.c_ulong), C.c_ulong]
-    fn.restype = C.c_int
-    mask = C.c_ulong(1 << node)
-    if fn(2, C.byref(mask), C.sizeof(mask) * 8):  # MPOL_BIND, this thread only
-        error = C.get_errno()
-        raise OSError(error, os.strerror(error))
-
-
-def page_nodes(tensor):
-    page = os.sysconf("SC_PAGE_SIZE")
-    base = (tensor.data_ptr() + page - 1) // page * page
-    pages = (tensor.data_ptr() + tensor.numel() - base) // page
-    count = min(1024, pages)
-    addresses = (C.c_void_p * count)(
-        *[base + (pages * i // count) * page for i in range(count)]
-    )
-    status = (C.c_int * count)()
-    fn = C.CDLL("libnuma.so.1", use_errno=True).numa_move_pages
-    fn.argtypes = [
-        C.c_int,
-        C.c_ulong,
-        C.POINTER(C.c_void_p),
-        C.POINTER(C.c_int),
-        C.POINTER(C.c_int),
-        C.c_int,
-    ]
-    fn.restype = C.c_int
-    rc = fn(0, count, addresses, None, status, 0)
-    if rc:
-        raise OSError(C.get_errno(), f"numa_move_pages query failed: {rc}")
-    return {str(node): list(status).count(node) for node in set(status)}
-
-
 def measure(args):
     os.sched_setaffinity(0, cpu_set(args.cpu_node))
     # Initialize the runtime and its submission threads using local memory.
-    memory_policy(args.cpu_node)
     import torch
     import torch_npu  # noqa: F401
 
@@ -81,47 +42,19 @@ def measure(args):
     torch.empty(1, device="npu")
     stream = torch.npu.Stream()
     torch.npu.synchronize()
-    acl = C.CDLL("libascendcl.so")
-    acl.aclrtHostRegisterV2.argtypes = [C.c_void_p, C.c_uint64, C.c_uint32]
-    acl.aclrtHostRegisterV2.restype = C.c_int
-    acl.aclrtHostUnregister.argtypes = [C.c_void_p]
-    acl.aclrtHostUnregister.restype = C.c_int
+    from deepseek_v4_1_kernels.runtime.numa_pinned import NumaPinnedBuffer
+
     results = []
     for size in args.bytes:
         device = [
             torch.empty(size, dtype=torch.uint8, device="npu")
             for _ in range(args.slots)
         ]
-        memory_policy(args.memory_node)
-        # aclrtMallocHost is a driver PFN mapping: move_pages cannot query it.
-        # First-touch ordinary pages under MPOL_BIND, then register+pin them.
-        mappings = [
-            mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
-            for _ in range(args.slots)
-        ]
-        pointers = [C.addressof(C.c_uint8.from_buffer(mapping)) for mapping in mappings]
-        host = [
-            torch.frombuffer(
-                (C.c_uint8 * size).from_address(pointer), dtype=torch.uint8
-            )
-            for pointer in pointers
-        ]
+        owners = [NumaPinnedBuffer(size, args.memory_node) for _ in range(args.slots)]
+        host = [owner.tensor for owner in owners]
         for slot, tensor in enumerate(host):
             tensor.fill_(37 + slot)
-        memory_policy(args.cpu_node)
-        before_registration = [page_nodes(tensor) for tensor in host]
-        for pointer in pointers:
-            rc = acl.aclrtHostRegisterV2(pointer, size, 0x10000002)  # MAPPED | PINNED
-            if rc:
-                raise RuntimeError(f"aclrtHostRegisterV2 failed: {rc}")
-        residency = [page_nodes(tensor) for tensor in host]
-        if any(
-            set(sample) != {str(args.memory_node)}
-            for sample in before_registration + residency
-        ):
-            raise RuntimeError(
-                f"pinned allocation did not obey NUMA policy: {residency}"
-            )
+        residency = [owner.page_nodes() for owner in owners]
         assert all(tensor.is_pinned() for tensor in host)
         copies = max(args.slots, math.ceil(args.round_mib * 2**20 / size))
         events = []
@@ -132,8 +65,9 @@ def measure(args):
                     destination.copy_(source, non_blocking=True)
             stream.synchronize()
             for _ in range(args.rounds):
-                start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(
-                    enable_timing=True
+                start, end = (
+                    torch.npu.Event(enable_timing=True),
+                    torch.npu.Event(enable_timing=True),
                 )
                 before = time.perf_counter()
                 start.record(stream)
@@ -159,7 +93,6 @@ def measure(args):
             pinned=True,
             allocation="mmap+aclrtHostRegisterV2",
             page_samples=residency,
-            pages_before_registration=before_registration,
             event_ms=event_ms,
             wall_ms=wall_ms,
             event_GBps=size * copies / event_ms / 1e6,
@@ -169,13 +102,9 @@ def measure(args):
         )
         print(json.dumps(result), flush=True)
         results.append(result)
-        for pointer in pointers:
-            rc = acl.aclrtHostUnregister(pointer)
-            if rc:
-                raise RuntimeError(f"aclrtHostUnregister failed: {rc}")
         del host, device
-        for mapping in mappings:
-            mapping.close()
+        for owner in owners:
+            owner.close()
     return results
 
 
@@ -242,7 +171,7 @@ def main():
                 record = json.loads(line)
                 results.append(record)
                 print(
-                    f"memory node{node}, {record['bytes_per_copy']/2**20:.2f} MiB: "
+                    f"memory node{node}, {record['bytes_per_copy'] / 2**20:.2f} MiB: "
                     f"event {record['event_GBps']:.3f} GB/s, wall {record['wall_GBps']:.3f} GB/s; "
                     f"pages={record['page_samples']}",
                     flush=True,

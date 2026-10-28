@@ -13,6 +13,7 @@ from pathlib import Path
 
 import torch
 
+from deepseek_v4_1_kernels.config import V41
 from moe_ascend_npu.patches.dsv41_weights import enabled
 
 logger = logging.getLogger(__name__)
@@ -20,27 +21,36 @@ logger = logging.getLogger(__name__)
 
 @cache
 def compressor_projection():
-    from ascendflow.runtime.torch import TorchRuntime
-
     from deepseek_v4_1_kernels.ops import DenseProjection
     from deepseek_v4_1_kernels.paths import ROOT
+    from deepseek_v4_1_kernels.runtime.ascendflow import default_runtime
 
     root = Path(
         os.environ.get(
             "DSV41_COMPRESSOR_PROJECTION_DIR", ROOT / "build/af/compressor_projection"
         )
     )
-    library = (root / "dense_projection/dense_projection.so").resolve()
+    library = (root / "dense_projection.so").resolve()
     if not library.exists():
         raise RuntimeError(
             "prebuild compressor_projection: dense_projection K=5120,COLUMNS=512,OUT_DTYPE=f32"
         )
-    runtime = TorchRuntime()
-    runtime.__enter__()
+    runtime = default_runtime()
     result = DenseProjection(runtime, library)
-    if result.columns != 512 or result.dtype != torch.float32:
+    if result.columns != V41.head_dim or result.dtype != torch.float32:
         raise ValueError("compressor projection artifact must publish FP32 [M,512]")
     return result
+
+
+@cache
+def wo_a_operator():
+    from deepseek_v4_1_kernels.ops import WoAProjection
+    from deepseek_v4_1_kernels.paths import ROOT
+    from deepseek_v4_1_kernels.runtime.ascendflow import default_runtime
+
+    root = Path(os.environ.get("DSV41_WO_A_DIR", ROOT / "build/af/wo_a_projection"))
+    runtime = default_runtime()
+    return WoAProjection(runtime, (root / "wo_a_projection.so").resolve(strict=True))
 
 
 @cache
@@ -63,7 +73,7 @@ def prepare_compressor(module):
     for suffix in ("wkv", "wgate"):
         weight = getattr(module, suffix).weight
         if (
-            weight.shape != (512, 5120)
+            weight.shape != (V41.head_dim, V41.hidden)
             or weight.dtype != torch.bfloat16
             or weight.device.type != "npu"
         ):
@@ -84,16 +94,33 @@ def apply():
     import torch_npu
     from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
     from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Compressor
+    from sglang.srt.models import deepseek_v4
     from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM, MQALayer
 
     if getattr(MQALayer._forward_prepare, "_dsv41_910b_projection", False):
         return
+    original_wo_a = deepseek_v4._apply_wo_a_bf16_matmul
     original_prepare = MQALayer._forward_prepare
     original_multi_prepare = MQALayer._forward_prepare_multi_stream_npu
     original_project = DeepseekV41Compressor.project
     original_post_load = DeepseekV4ForCausalLM.post_load_weights
     original_rotary = Dsv4NpuRoPE.apply_rotary_mul_inplace
     original_rope_positions = MQALayer._get_npu_rope_position_cache
+
+    @wraps(original_wo_a)
+    def wo_a(o, weight, *args, **kwargs):
+        if (
+            enabled()
+            and o.device.type == "npu"
+            and o.dtype == weight.dtype == torch.bfloat16
+            and o.ndim == 3
+            and o.shape[1:] == (V41.wo_groups, V41.wo_k)
+            and weight.shape == (V41.wo_groups, V41.wo_rank, V41.wo_k)
+        ):
+            if kwargs.get("fuse_mxfp8_quant") or kwargs.get("emit_fp8"):
+                raise ValueError("V4.1/910B wo_a requires BF16 output")
+            return wo_a_operator()(o, weight)
+        return original_wo_a(o, weight, *args, **kwargs)
 
     @wraps(original_rope_positions)
     def rope_positions(self, forward_batch, positions, dtype, inverse=False):
@@ -246,6 +273,7 @@ def apply():
         return result
 
     prepare._dsv41_910b_projection = True
+    deepseek_v4._apply_wo_a_bf16_matmul = wo_a
     MQALayer._forward_prepare = prepare
     MQALayer._get_npu_rope_position_cache = rope_positions
     MQALayer._forward_prepare_multi_stream_npu = multi_prepare
@@ -253,5 +281,5 @@ def apply():
     DeepseekV4ForCausalLM.post_load_weights = post_load
     Dsv4NpuRoPE.apply_rotary_mul_inplace = staticmethod(rotary)
     logger.info(
-        "V4.1/910B: BF16 Q/K preparation, native tail64 RoPE and AF FP32 compressor projection installed"
+        "V4.1/910B: BF16 Q/K preparation, checkpoint-layout wo_a, tail64 RoPE and FP32 compressor installed"
     )

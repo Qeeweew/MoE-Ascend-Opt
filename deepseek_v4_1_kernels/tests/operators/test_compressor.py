@@ -11,7 +11,6 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-
 from deepseek_v4_1_kernels.builders.native import build_native
 from deepseek_v4_1_kernels.ops.compressor import CompressorState, ProjectedCompressor
 from deepseek_v4_1_kernels.paths import ROOT
@@ -425,7 +424,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--physical", type=int, default=4)
     parser.add_argument(
-        "--library", type=Path, default=ROOT / "build/native/libdsv41_compressor.so"
+        "--library", type=Path, default=ROOT / "build/native/libdsv41_kernels.so"
     )
     parser.add_argument("--build", action="store_true")
     parser.add_argument(

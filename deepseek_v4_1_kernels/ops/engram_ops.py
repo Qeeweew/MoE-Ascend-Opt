@@ -5,34 +5,21 @@ Projection remains an explicit BF16 GEMM boundary. Imports never build kernels.
 
 from __future__ import annotations
 
-import ctypes as C
-from functools import cache
+import math
 from pathlib import Path
 
 import numpy as np
 import torch
 import torch_npu  # noqa: F401
 
-from deepseek_v4_1_kernels.paths import ROOT
+from deepseek_v4_1_kernels.paths import native_library_path
 from deepseek_v4_1_kernels.runtime.native import (
     check_tensor as _tensor,
 )
-from deepseek_v4_1_kernels.runtime.native import load_library
+from deepseek_v4_1_kernels.runtime.native import load_library, record_inputs
 from deepseek_v4_1_kernels.runtime.native import (
     require_disjoint as _disjoint,
 )
-
-
-@cache
-def _library(path):
-    lib = load_library(path)
-    for name, pointers, integers in (("hash", 11, 7), ("commit", 5, 3), ("gate", 6, 1)):
-        launch = getattr(lib, f"dsv41_engram_{name}_launch")
-        launch.argtypes = (
-            [C.c_void_p, C.c_uint32] + [C.c_void_p] * pointers + [C.c_int64] * integers
-        )
-        launch.restype = None
-    return lib
 
 
 class EngramOps:
@@ -44,20 +31,14 @@ class EngramOps:
             raise ValueError("requires NPU")
         if self.device.index is None:
             self.device = torch.device("npu", torch.npu.current_device())
-        self.library = _library(
-            Path(library or ROOT / "build/native/libdsv41_engram_ops.so").resolve()
-        )
-        self._last_tensors = ()
+        self.library = load_library(native_library_path(library))
 
     def _launch(self, name, tensors, blocks, *integers):
         stream = torch.npu.current_stream(self.device)
-        self._last_tensors = tensors
-        for tensor in tensors:
-            tensor.record_stream(stream)
-        getattr(self.library, f"dsv41_engram_{name}_launch")(
-            stream.npu_stream,
+        record_inputs(self, tensors, stream)
+        getattr(self.library, f"engram_{name}")(
             min(40, blocks),
-            *(x.data_ptr() for x in tensors),
+            *tensors,
             *integers,
         )
 
@@ -134,16 +115,25 @@ class EngramOps:
         return history
 
     def gate(self, hidden, kv, q_weight, k_weight, active, *, out=None):
-        """BF16 [T,4,5120] + projected BF16 [T,25600], per-branch FP32 RMS/dot.
+        """BF16 [T,B,D] + projected BF16 [T,(B+1)*D], per-branch FP32 RMS/dot.
 
-        q/k_weight BF16[4,5120], active INT32[T]. eps=1e-20; signed-square-root
+        q/k_weight BF16[B,D], active INT32[T]. eps=1e-20; signed-square-root
         clamp=1e-6. No rotated checkpoint support, dtype fallback or hidden GEMM.
         """
-        rows = hidden.shape[0]
-        _tensor(hidden, torch.bfloat16, (rows, 4, 5120), self.device, "hidden")
-        _tensor(kv, torch.bfloat16, (rows, 5 * 5120), self.device, "kv")
+        if hidden.ndim != 3:
+            raise ValueError("hidden requires [T,branches,D]")
+        rows, branches, hidden_size = hidden.shape
+        if branches < 1 or hidden_size < 64 or hidden_size % 64:
+            raise ValueError("positive branches and D aligned to 64 required")
+        # Three BF16 and five FP32 planes, plus 256 bytes of statistics.
+        if hidden_size * 26 + 256 > 192 * 1024:
+            raise ValueError("Engram gate row exceeds the 910B UB budget")
+        _tensor(hidden, torch.bfloat16, hidden.shape, self.device, "hidden")
+        _tensor(
+            kv, torch.bfloat16, (rows, (branches + 1) * hidden_size), self.device, "kv"
+        )
         for weight, name in ((q_weight, "q_weight"), (k_weight, "k_weight")):
-            _tensor(weight, torch.bfloat16, (4, 5120), self.device, name)
+            _tensor(weight, torch.bfloat16, (branches, hidden_size), self.device, name)
         _tensor(active, torch.int32, (rows,), self.device, "active")
         if out is None:
             out = torch.empty_like(hidden)
@@ -151,7 +141,15 @@ class EngramOps:
         args = (hidden, kv, q_weight, k_weight, active, out)
         _disjoint((out,), args[:-1])
         if rows:
-            self._launch("gate", args, rows * 4, rows)
+            self._launch(
+                "gate",
+                args,
+                rows * branches,
+                rows,
+                hidden_size,
+                branches,
+                1 / math.sqrt(hidden_size),
+            )
         return out
 
 

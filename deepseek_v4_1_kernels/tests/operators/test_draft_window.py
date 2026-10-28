@@ -11,15 +11,13 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from ascendflow.runtime.torch import TorchRuntime
-
 from deepseek_v4_1_kernels.builders.ascendflow import build_operator
 from deepseek_v4_1_kernels.ops.attention import DraftWindow
 from deepseek_v4_1_kernels.paths import ROOT
+from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.references.draft import oracle_window
 from deepseek_v4_1_kernels.tests.support.compiler import build_probe
 from deepseek_v4_1_kernels.tests.support.draft_inputs import data
-from deepseek_v4_1_kernels.tests.support.native_draft_window import NativeDraftWindow
 
 GEOMETRIES = ((1, 256), (4, 256), (43, 256), (1, 512))
 
@@ -102,28 +100,23 @@ def integer_endpoints(runtime, root, records):
             )
 
 
-def test_geometry(runtime, root, native, batch, capacity, records):
+def test_geometry(runtime, root, batch, capacity, records):
     af = DraftWindow(
         runtime, batch, capacity=capacity, library=artifact(root, batch, capacity)
     )
-    ref = NativeDraftWindow(batch, capacity=capacity, library=native)
-    af_guards, ref_guards = guards(af), guards(ref)
+    af_guards = guards(af)
     cpu = data(batch, capacity)
     inputs = [x.npu() for x in cpu]
     stream = torch.npu.Stream()
 
     def launch():
         af.gather(*inputs)
-        ref.gather(*inputs)
 
     def check(label):
         w, v = oracle_window(*cpu, capacity)
         assert torch.equal(af.window.cpu(), w), label
         assert torch.equal(af.visible.cpu(), v), label
-        assert torch.equal(af.window.cpu(), ref.window.cpu()), label
-        assert torch.equal(af.visible.cpu(), ref.visible.cpu()), label
         check_guards(af_guards)
-        check_guards(ref_guards)
         records.append({"case": f"draft_window/B{batch}S{capacity}/" + label})
 
     # Counts1..8 plus0/33/257, empty requests and unaligned page boundaries.
@@ -159,9 +152,8 @@ def test_geometry(runtime, root, native, batch, capacity, records):
         check(f"graph{replay}/prefix{prefix}")
 
 
-def invalid_and_empty(runtime, root, native, records):
+def invalid_and_empty(runtime, root, records):
     af = DraftWindow(runtime, 1, library=artifact(root, 1, 256))
-    ref = NativeDraftWindow(1, library=native)
     bases = guards(af)
     kv, table, cu, lengths = [x.npu() for x in data(1, 256)]
     for name, count, length, bad_column, page in (
@@ -179,10 +171,8 @@ def invalid_and_empty(runtime, root, native, records):
         cu.copy_(torch.tensor([0, count], dtype=torch.int32))
         lengths.fill_(length)
         af.gather(kv, table, cu, lengths)
-        ref.gather(kv, table, cu, lengths)
-        assert torch.equal(af.window.cpu(), ref.window.cpu()), name
-        assert torch.equal(af.visible.cpu(), ref.visible.cpu()), name
         assert int(af.visible.cpu()[0, 0]) < 0
+        assert torch.count_nonzero(af.visible.cpu()[0, 1:]).item() == 0
         check_guards(bases)
         records.append({"case": "draft_window/reject/" + name})
     empty = DraftWindow(runtime, 0)
@@ -215,9 +205,6 @@ def main():
     parser.add_argument(
         "--artifacts", type=Path, default=ROOT / "build/tests/draft-window"
     )
-    parser.add_argument(
-        "--native", type=Path, default=ROOT / "build/native/libdsv41_draft_window.so"
-    )
     parser.add_argument("--report", type=Path, default=None)
     args = parser.parse_args()
     if args.build:
@@ -235,11 +222,9 @@ def main():
     with TorchRuntime() as runtime:
         integer_endpoints(runtime, args.artifacts, records)
         for batch, capacity in GEOMETRIES:
-            test_geometry(
-                runtime, args.artifacts, args.native, batch, capacity, records
-            )
-        invalid_and_empty(runtime, args.artifacts, args.native, records)
-    libraries = [artifact(args.artifacts, *g) for g in GEOMETRIES] + [args.native]
+            test_geometry(runtime, args.artifacts, batch, capacity, records)
+        invalid_and_empty(runtime, args.artifacts, records)
+    libraries = [artifact(args.artifacts, *g) for g in GEOMETRIES]
     libraries += [
         args.artifacts / dtype / "store_index_probe.so" for dtype in ("i32", "i64")
     ]

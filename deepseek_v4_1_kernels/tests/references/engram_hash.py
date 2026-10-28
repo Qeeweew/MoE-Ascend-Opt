@@ -60,12 +60,13 @@ def oracle_commit(ids, cu, slots, accepted, history):
 
 def oracle_gate(x, kv, qw, kw, active):
     h = x.float()
-    key = kv[:, :20480].reshape(-1, 4, 5120).float()
-    value = kv[:, 20480:].float()
+    rows, branches, hidden = x.shape
+    key = kv[:, : branches * hidden].reshape(rows, branches, hidden).float()
+    value = kv[:, branches * hidden :].float()
     rstd = torch.rsqrt(h.square().mean(-1) + 1e-20) * torch.rsqrt(
         key.square().mean(-1) + 1e-20
     )
-    dot = (h * (qw.float() * kw.float()) * key).sum(-1) * rstd * (5120**-0.5)
+    dot = (h * (qw.float() * kw.float()) * key).sum(-1) * rstd * (hidden**-0.5)
     gate = torch.sigmoid(torch.copysign(dot.abs().clamp_min(1e-6).sqrt(), dot))
     gate = gate.masked_fill(~active.bool()[:, None], 0)
     return (h + gate[:, :, None] * value[:, None, :]).bfloat16()

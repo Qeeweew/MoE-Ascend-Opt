@@ -19,7 +19,6 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-
 from deepseek_v4_1_kernels.paths import ROOT
 
 B, T, V = 6, 6, 129280

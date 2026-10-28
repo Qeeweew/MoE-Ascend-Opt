@@ -66,7 +66,9 @@ p = op.prepare(kv_fp32, scores_fp32, cu_int32, request_ids_int32)
 # p.latent BF16[T,512], p.pooled FP32[T,512]
 # p.positions / p.completion_positions INT64[T], p.rope_positions INT64[T]
 # p.starts INT64[B]
-accepted_positions, accepted_rope_positions, status = op.commit(p, accepted_prefix_int32)
+accepted_positions, accepted_rope_positions, status = op.commit(
+    p, accepted_prefix_int32
+)
 ```
 
 prepare **只读**持久 state。输出与输入 token 行对齐：C1 每行完成；C2 仅原始位置为
@@ -139,13 +141,10 @@ ASCEND_RT_VISIBLE_DEVICES=4 ASCEND_DEVICE_ID=0 \
   -m deepseek_v4_1_kernels.tests.operators.test_compressor --physical 4 --build
 ```
 
-独立构建入口：`ops.compressor.build_compressor(output)`，源码 `native/compressor.asc`，导出
-`dsv41_compressor_prepare_launch`（12 Tensor 指针 + tokens/batches/slots/ratio）和
-`dsv41_compressor_commit_launch`（11 Tensor 指针 + batches/slots/ratio）。
-host 查询 `dsv41_compressor_abi_version()` 必须返回 2；Python 加载先核对版本，旧库缺少
-查询或版本不同会明确要求重建，不会把新参数列表传给旧 kernel。
-root 构建系统可以直接把 `compressor: compressor.asc` 注册为普通独立组件；本文件不修改
-共用 build/cache 系统。每次构建的编译进程组受 300 秒硬上限保护。
+构建使用 `python -m deepseek_v4_1_kernels.build --components compressor`。
+Python 通过 `ProjectedCompressor` 传 Tensor 与整数参数，扩展注册的
+`torch.ops.dsv41.compressor_prepare` / `compressor_commit` 直接调用链接的 Ascend C。
+内部 launch ABI 声明在 `native/launch.h`；统一扩展 ABI 不匹配时须重建。
 
 独立 CPU oracle 用显式二行 FP32 softmax/加权、BF16 handoff、FP32 RMS 公式验证；
 覆盖 C1/C2、M=0,1..8,33,257、prefix=0/1/127、跨页位置、跨 chunk、pre-fill→decode、

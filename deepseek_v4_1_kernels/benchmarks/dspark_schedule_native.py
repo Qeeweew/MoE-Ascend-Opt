@@ -1,5 +1,6 @@
 """Native two-launch schedule eager/Graph intervals; not single task timing."""
 
+# ruff: noqa: E402 - check exclusive device availability before Torch bootstrap
 from __future__ import annotations
 
 import argparse
@@ -19,7 +20,6 @@ _HEALTH = (
 
 import torch
 import torch_npu  # noqa: F401
-
 from deepseek_v4_1_kernels.ops.dspark_schedule import DSparkSchedule
 from deepseek_v4_1_kernels.tests.references.dspark import (
     ROOT,
@@ -34,7 +34,7 @@ def main():
     p.add_argument(
         "--library",
         type=Path,
-        default=ROOT / "build/dspark-schedule-agent/libdsv41_dspark_schedule.so",
+        default=ROOT / "build/dspark-schedule-agent/libdsv41_kernels.so",
     )
     p.add_argument("--requests", type=int, nargs="+", default=(1, 6, 33, 257, 1024))
     p.add_argument("--replays", type=int, default=10)

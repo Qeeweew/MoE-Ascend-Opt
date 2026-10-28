@@ -6,10 +6,9 @@ activations, routing permutation, intermediate values and FP32 sums stay NPU.
 
 from __future__ import annotations
 
-import ctypes as C
+import os
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
-import os
 from threading import Lock
 
 import torch
@@ -41,16 +40,7 @@ class _Workspace:
         self.h2d = torch.npu.Stream(device=ops.device)
         self.decode = torch.npu.Stream(device=ops.device)
         self.compute = torch.npu.Stream(device=ops.device)
-        self.submit_functions = [
-            C.cast(fn, C.c_void_p).value
-            for fn in (ops._gather, ops._activate, ops._scatter)
-        ]
-        try:
-            self.submit_expert = torch.ops.nanovllm.mxfp4_prefill_expert
-        except AttributeError as error:
-            raise RuntimeError(
-                "rebuild nanovllm_ext: missing native prefill submit bridge"
-            ) from error
+        self.submit_expert = torch.ops.dsv41.mxfp4_prefill_expert
         self.numa_node = numa_node
         self.host_owners = []
         try:
@@ -91,6 +81,9 @@ class _Workspace:
         self.consumed = [torch.npu.Event() for _ in range(2)]
         self.used_transfer = [False] * slots
         self.used_weight = [False] * 2
+        # Transfer lookahead is independent of the two expanded weight buffers.
+        # Keep enough compressed payloads in flight to hide CPU staging behind
+        # H2D/decode/compute; otherwise the producer waits on every third DMA.
         # Restrict only these two coordinators. The existing 4x20 compute
         # workers keep their own NUMA bindings, and caller affinity is respected.
         self.cpu_affinity = node_cpus(numa_node) & os.sched_getaffinity(0)
@@ -188,7 +181,6 @@ class _Workspace:
                             count,
                             limit,
                             ops.cores,
-                            self.submit_functions,
                         )
                         self.consumed[weight].record(self.compute)
                     self.used_transfer[transfer] = self.used_weight[weight] = True
@@ -229,7 +221,7 @@ class StreamedMXFP4MoE:
         *,
         device="npu:0",
         tile_rows=1024,
-        slots=3,
+        slots=8,
         limit=10.0,
         library_dir=None,
         numa_node=None,
@@ -258,10 +250,9 @@ class StreamedMXFP4MoE:
                 _workspaces[key] = _Workspace(ops, tile_rows, slots, numa_node)
             self.workspace = _workspaces[key]
         self.device = self.workspace.ops.device
-        self.last_routes = None
 
     @torch.inference_mode()
-    def start(self, x, ids, weights):
+    def start(self, x, ids, weights, *, routing_plan=None):
         if torch.npu.is_current_stream_capturing():
             raise RuntimeError(
                 "streamed prefill is eager-only; decode/verify use the existing CPU Graph path"
@@ -274,35 +265,57 @@ class StreamedMXFP4MoE:
         ops._check(weights, torch.float32, ids.shape, "route weights")
         if ids.ndim != 2 or ids.shape[0] != x.shape[0] or ids.shape[1] < 1:
             raise ValueError("route ids/weights must be [M,topk]")
-        flat = ids.flatten()
-        invalid = ((flat < -1) | (flat >= self.experts)).any()
-        invalid_weight = ((~torch.isfinite(weights)) & (ids >= 0)).any()
-        counts = torch.zeros(self.experts + 2, dtype=torch.int32, device=x.device)
-        counts.scatter_add_(
-            0, (flat.long() + 1).clamp_(0, self.experts + 1), torch.ones_like(flat)
-        )
-        # Stable sort preserves token/slot order within every expert, enabling
-        # deterministic duplicate reduction without atomic scatter writes.
-        _, order = torch.sort(flat, stable=True)
-        summary = (
-            torch.cat(
-                (counts, invalid.reshape(1).int(), invalid_weight.reshape(1).int())
+        if routing_plan is not None:
+            if (
+                routing_plan.ids.data_ptr() != ids.data_ptr()
+                or routing_plan.weights.data_ptr() != weights.data_ptr()
+            ):
+                raise ValueError("routing plan does not belong to these IDs/weights")
+            ops._check(
+                routing_plan.counts, torch.int32, (self.experts,), "expert counts"
             )
-            .cpu()
-            .tolist()
-        )
-        if summary[-2] or summary[-1]:
-            raise ValueError("invalid MXFP4 route id/weight")
-        active, offset = [], summary[0]
-        for expert, count in enumerate(summary[1 : self.experts + 1]):
-            if count:
-                active.append((expert, offset, count))
-            offset += count
-        self.last_routes = {
-            "active_experts": len(active),
-            "routes": sum(v[2] for v in active),
-            "weight_bytes": len(active) * ops.bytes,
-        }
+            ops._check(
+                routing_plan.offsets, torch.int64, (self.experts + 1,), "expert offsets"
+            )
+            ops._check(
+                routing_plan.order,
+                torch.int64,
+                (ids.numel(),),
+                "expert route indices",
+            )
+            # Native routing constructs valid IDs and normalized finite weights.
+            # Only the small counts vector crosses to the weight producer.
+            summary = routing_plan.counts.cpu().tolist()
+            order = routing_plan.order
+            active, offset = [], 0
+            for expert, count in enumerate(summary):
+                if count:
+                    active.append((expert, offset, count))
+                offset += count
+        else:
+            flat = ids.flatten()
+            invalid = ((flat < -1) | (flat >= self.experts)).any()
+            invalid_weight = ((~torch.isfinite(weights)) & (ids >= 0)).any()
+            counts = torch.zeros(self.experts + 2, dtype=torch.int32, device=x.device)
+            counts.scatter_add_(
+                0, (flat.long() + 1).clamp_(0, self.experts + 1), torch.ones_like(flat)
+            )
+            # Explicit IDs/weights remain accepted by the standalone MoE API.
+            _, order = torch.sort(flat, stable=True)
+            summary = (
+                torch.cat(
+                    (counts, invalid.reshape(1).int(), invalid_weight.reshape(1).int())
+                )
+                .cpu()
+                .tolist()
+            )
+            if summary[-2] or summary[-1]:
+                raise ValueError("invalid MXFP4 route id/weight")
+            active, offset = [], summary[0]
+            for expert, count in enumerate(summary[1 : self.experts + 1]):
+                if count:
+                    active.append((expert, offset, count))
+                offset += count
         output = torch.empty(x.shape, dtype=torch.float32, device=x.device)
         input_ready = torch.npu.Event()
         input_ready.record(torch.npu.current_stream(x.device))

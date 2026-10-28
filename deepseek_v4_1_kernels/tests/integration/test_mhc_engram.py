@@ -6,6 +6,7 @@ Engram uses small, independently valid synthetic hash tables, never checkpoint
 hash IDs reduced modulo an unrelated allocation.
 """
 
+# ruff: noqa: E402 - check exclusive device availability before Torch bootstrap
 from __future__ import annotations
 
 import argparse
@@ -29,8 +30,6 @@ _INITIAL_HEALTH = (
 import numpy as np
 import torch
 import torch_npu  # noqa: F401
-from ascendflow.runtime.torch import TorchRuntime
-
 from deepseek_v4_1_kernels.ops.ced import CED, TailMetadata
 from deepseek_v4_1_kernels.ops.elementwise import ClippedSwiGLU
 from deepseek_v4_1_kernels.ops.engram import EngramTable, HostBuffer
@@ -43,6 +42,7 @@ from deepseek_v4_1_kernels.ops.projection import (
 )
 from deepseek_v4_1_kernels.ops.router import Router
 from deepseek_v4_1_kernels.paths import ROOT
+from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.references.engram import check as check_engram_bits
 from deepseek_v4_1_kernels.tests.references.engram import reference as gather_reference
 from deepseek_v4_1_kernels.tests.references.engram_hash import (
@@ -122,7 +122,7 @@ def run_mhc(runtime, options, records):
     mhc = MHC(
         runtime,
         options.mhc_artifacts,
-        native_library=options.native / "libdsv41_mhc.so",
+        native_library=options.native / "libdsv41_kernels.so",
     )
     up = DenseProjection(runtime, options.projections / "dense-up/dense_projection.so")
     down = DenseProjection(
@@ -371,7 +371,7 @@ def engram_inputs(generation, history):
 
 
 def run_engram(runtime, options, records):
-    op = EngramOps(library=options.native / "libdsv41_engram_ops.so")
+    op = EngramOps(library=options.native / "libdsv41_kernels.so")
     projection = DenseProjection(runtime, options.engram_projection)
     ced = CED(library_dir=options.native)
     p = synthetic_parameters()
@@ -421,14 +421,10 @@ def run_engram(runtime, options, records):
             buffers.append((codes, scales))
             tables.append(
                 EngramTable(
-                    codes, scales, library=options.native / "libdsv41_engram.so"
+                    codes, scales, library=options.native / "libdsv41_kernels.so"
                 )
             )
-        host_addresses = [
-            (value.tensor.data_ptr(), value.device_pointer)
-            for pair in buffers
-            for value in pair
-        ]
+        host_addresses = [value.tensor.data_ptr() for pair in buffers for value in pair]
 
         def refresh_tables():
             for codes, scales in buffers:
@@ -547,9 +543,7 @@ def run_engram(runtime, options, records):
             torch.testing.assert_close(tails.cpu(), expected_tail, rtol=0, atol=0)
             assert pointers == addresses(tracked)
             assert host_addresses == [
-                (value.tensor.data_ptr(), value.device_pointer)
-                for pair in buffers
-                for value in pair
+                value.tensor.data_ptr() for pair in buffers for value in pair
             ]
             record = {
                 "case": label,
@@ -658,8 +652,8 @@ def main():
     if options.only in ("all", "mhc"):
         artifact_paths.extend(
             [
-                options.native / "libdsv41_mhc.so",
-                options.native / "libdsv41_router.so",
+                options.native / "libdsv41_kernels.so",
+                options.native / "libdsv41_kernels.so",
                 options.router_projection,
                 options.swiglu,
                 options.projections / "dense-up/dense_projection.so",

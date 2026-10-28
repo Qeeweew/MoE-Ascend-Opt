@@ -1,57 +1,17 @@
 """Standalone CPU-export / 910B streaming MoE qualification. No server/JIT."""
 
 import argparse
-import ctypes as C
+import importlib
 import json
-from pathlib import Path
 import struct
+from pathlib import Path
+from unittest.mock import patch
 
 import torch
-import torch_npu
-import nanovllm_ext  # noqa: F401
-
 from deepseek_v4_1_kernels.ops.mxfp4_prefill import MXFP4PrefillOps
 from deepseek_v4_1_kernels.runtime.mxfp4_prefill import StreamedMXFP4MoE
 from deepseek_v4_1_kernels.tests.references.mxfp4_prefill import dequantize, reference
-
-
-def weights(count, h, inter, seed=711):
-    rng = torch.Generator().manual_seed(seed)
-    result = []
-    for _ in range(count):
-        expert = []
-        for n, k in ((inter, h), (inter, h), (h, inter)):
-            expert += [
-                torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, generator=rng),
-                torch.randint(116, 124, (n, k // 32), dtype=torch.uint8, generator=rng),
-            ]
-        result.append(expert)
-    return result
-
-
-def engine_for(experts, h, inter, tp=4):
-    engine = torch.classes.nanovllm.MXFP4MoE(
-        len(experts), h, inter, tp, [], 2, 10.0, True
-    )
-    for i, expert in enumerate(experts):
-        engine.load_expert(i, *expert)
-    return engine
-
-
-def check(actual, expected, label):
-    actual = actual.cpu().float()
-    expected = expected.float()
-    relative = ((actual - expected).norm() / expected.norm().clamp_min(1e-20)).item()
-    maximum = (actual - expected).abs().max().item() if actual.numel() else 0.0
-    peak = expected.abs().max().item() if expected.numel() else 0.0
-    assert relative < 0.008 and maximum < 0.03 + 0.035 * peak, (
-        label,
-        relative,
-        maximum,
-    )
-    print(
-        f"PASS {label}: relative_l2={relative:.6g}, max_abs={maximum:.6g}", flush=True
-    )
+from deepseek_v4_1_kernels.tests.support.mxfp4 import check, engine_for, weights
 
 
 def scale_boundaries(op, h, inter):
@@ -109,14 +69,10 @@ def graph_chain(engine, experts, op, host, packed, gu, down):
         torch.mm(activated, down.t(), out=y)
         op.scatter(y, order, routes, output, 0, rows * topk, topk)
 
-    functions = [
-        C.cast(fn, C.c_void_p).value for fn in (op._gather, op._activate, op._scatter)
-    ]
-
     def submit():
         output.zero_()
         op.decode(packed, gu, down)
-        torch.ops.nanovllm.mxfp4_prefill_expert(
+        torch.ops.dsv41.mxfp4_prefill_expert(
             x,
             order,
             routes,
@@ -131,7 +87,6 @@ def graph_chain(engine, experts, op, host, packed, gu, down):
             rows * topk,
             10.0,
             op.cores,
-            functions,
         )
 
     for function, label in ((execute, "primitives"), (submit, "C++ submit bridge")):
@@ -203,6 +158,7 @@ def checkpoint(model):
 
 
 def main():
+    importlib.import_module("nanovllm_ext")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--model",
@@ -294,13 +250,14 @@ def main():
     ids = torch.zeros(33, 6, dtype=torch.int32)
     route = torch.rand(33, 6) / 6
     expected = reference(x, ids, route, experts)
-    check(
-        runner(x.to("npu"), ids.to("npu"), route.to("npu")),
-        expected,
-        "one active expert, cross-tile duplicate reduction",
-    )
-    assert runner.last_routes["active_experts"] == 1
-    assert runner.last_routes["weight_bytes"] == op.bytes
+    with patch.object(
+        runner.workspace, "_stage", wraps=runner.workspace._stage
+    ) as stage:
+        actual = runner(x.to("npu"), ids.to("npu"), route.to("npu"))
+        actual.cpu()
+        assert stage.call_count == 1
+        assert stage.call_args.args[1] == 0
+    check(actual, expected, "one active expert, cross-tile duplicate reduction")
     try:
         bad = ids.to("npu")
         bad[0, 0] = count

@@ -6,8 +6,20 @@ import torch
 
 
 def oracle(
-    q, k, w, qs, ks, pages, cu, lengths, residual, ratio, mode="off", candidates=None,
-    *, row_indices=None,
+    q,
+    k,
+    w,
+    qs,
+    ks,
+    pages,
+    cu,
+    lengths,
+    residual,
+    ratio,
+    mode="off",
+    candidates=None,
+    *,
+    row_indices=None,
 ):
     """Separate integer-dot/FP16-round/FP64-head-sum reference; no vendor code."""
     scores, valid_counts = [], []
@@ -39,7 +51,9 @@ def oracle(
             score[valid:] = -torch.inf
             candidate = torch.full((2048,), -1, dtype=torch.int32)
             if valid:
-                padded = torch.nn.functional.pad(score[:valid], (0, -valid % 8), value=-torch.inf)
+                padded = torch.nn.functional.pad(
+                    score[:valid], (0, -valid % 8), value=-torch.inf
+                )
                 block_scores = padded.reshape(-1, 8).amax(1)
                 block_scores[-1] = torch.inf
                 order = block_scores.argsort(descending=True, stable=True)

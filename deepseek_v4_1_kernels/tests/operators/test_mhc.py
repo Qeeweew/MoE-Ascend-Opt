@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from ascendflow.runtime.torch import TorchRuntime
-
 from deepseek_v4_1_kernels.ops.mhc import MHC, Triplet, Workspace
 from deepseek_v4_1_kernels.paths import ROOT
+from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.references.mhc import (
     check_bf16,
     check_coeff,
+    check_combine,
     combine_reference,
     data,
     post_reference,
@@ -38,18 +39,41 @@ def run(args):
     count, largest_relative = 0, 0.0
     with TorchRuntime() as runtime:
         op = MHC(runtime, args.artifacts, native_library=args.native_library)
-        for m in (0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 257):
+        for m in (
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            33,
+            129,
+            255,
+            256,
+            257,
+            385,
+            513,
+            641,
+            769,
+            1281,
+        ):
             print(f"mHC M={m}", flush=True)
             cpu = data(m, generator)
             r, fn, scale, base, previous, weight, x = cpu
             nr, nf, ns, nb, np, nw, nx = [value.npu() for value in cpu]
-            partial, partial_storage = guarded((m, 40, 32), torch.float32)
+            rows = (m + op.BM - 1) // op.BM * op.BM
+            splits = op.k_splits(m)
+            projection, projection_storage = guarded((splits, rows, 32), torch.float32)
+            square_sum, square_storage = guarded((splits, rows), torch.float32)
             pre, pre_storage = guarded((m, 4), torch.float32)
             post, post_storage = guarded((m, 4), torch.float32)
             comb, comb_storage = guarded((m, 4, 4), torch.float32)
             out, out_storage = guarded((m, 5120), torch.bfloat16)
             updated, updated_storage = guarded((m, 4, 5120), torch.bfloat16)
-            workspace = Workspace(partial, Triplet(pre, post, comb))
+            workspace = Workspace(projection, Triplet(pre, post, comb), square_sum)
             result = op.pre(nr, nf, ns, nb, nw, np, workspace=workspace, out=out)
             oracle = stats_reference(r, fn, scale, base)
             check_coeff(result.triplet, oracle)
@@ -57,21 +81,13 @@ def run(args):
             check_coeff(result.triplet, oracle32)
             largest_relative = max(
                 largest_relative,
-                check_bf16(
-                    result.input,
-                    combine_reference(r, previous, weight),
-                    fp32=combine_reference(r, previous, weight, torch.float32),
-                ),
+                check_combine(result.input, r, previous, weight),
             )
             count += 2
             initial = op.combine(nr, None, nw)
             largest_relative = max(
                 largest_relative,
-                check_bf16(
-                    initial,
-                    combine_reference(r, None, weight),
-                    fp32=combine_reference(r, None, weight, torch.float32),
-                ),
+                check_combine(initial, r, None, weight),
             )
             count += 1
             op.post(nx, nr, post, comb, out=updated)
@@ -88,18 +104,13 @@ def run(args):
             # Feed the actual BF16 post handoff into an independent head oracle.
             largest_relative = max(
                 largest_relative,
-                check_bf16(
-                    actual_head,
-                    combine_reference(updated.cpu(), pre.cpu(), weight),
-                    fp32=combine_reference(
-                        updated.cpu(), pre.cpu(), weight, torch.float32
-                    ),
-                ),
+                check_combine(actual_head, updated.cpu(), pre.cpu(), weight),
             )
             count += 1
             check_guards(
                 (
-                    partial_storage,
+                    projection_storage,
+                    square_storage,
                     pre_storage,
                     post_storage,
                     comb_storage,
@@ -108,22 +119,40 @@ def run(args):
                 )
             )
             if m:
-                partial_cpu = partial.cpu()
-                projected = torch.einsum(
-                    "mpk,cpk->mpc",
-                    r.double().reshape(m, 40, 512),
-                    fn.double().reshape(24, 40, 512),
+                torch.testing.assert_close(
+                    projection.cpu().double().sum(0)[:m, :24],
+                    r.double().flatten(1) @ fn.double().t(),
+                    rtol=2e-4,
+                    atol=5e-5,
                 )
                 torch.testing.assert_close(
-                    partial_cpu[:, :, :24].double(), projected, rtol=2e-4, atol=3e-6
-                )
-                torch.testing.assert_close(
-                    partial_cpu[:, :, 24].double(),
-                    r.double().reshape(m, 40, 512).square().sum(-1),
+                    square_sum.cpu().double().sum(0)[:m],
+                    r.double().flatten(1).square().sum(-1),
                     rtol=2e-6,
                     atol=1e-5,
                 )
-                assert torch.count_nonzero(partial_cpu[:, :, 25:]) == 0
+                assert torch.count_nonzero(projection[:, :, 24:]) == 0
+                assert torch.count_nonzero(projection[:, m:]) == 0
+                assert torch.count_nonzero(square_sum[:, m:]) == 0
+                # Check each K split independently; a wrong mapping must not
+                # hide behind a matching total or duplicate/missing panels.
+                rp = r.double().reshape(m, 10, 2048)
+                fp = fn.double().reshape(24, 10, 2048)
+                for split in range(splits):
+                    rx = rp[:, split::splits, :].flatten(1)
+                    fx = fp[:, split::splits, :].flatten(1)
+                    torch.testing.assert_close(
+                        projection[split, :m, :24].cpu().double(),
+                        rx @ fx.t(),
+                        rtol=2e-4,
+                        atol=5e-5,
+                    )
+                    torch.testing.assert_close(
+                        square_sum[split, :m].cpu().double(),
+                        rx.square().sum(-1),
+                        rtol=2e-6,
+                        atol=1e-5,
+                    )
                 count += 1
         # Directed zero/tiny/large residuals and saturated sigmoid/softmax.
         for amplitude, saturated in (
@@ -145,11 +174,7 @@ def run(args):
             oracle = stats_reference(r, fn, scale, base)
             oracle32 = stats_reference(r, fn, scale, base, torch.float32)
             check_coeff(result.triplet, oracle)
-            check_bf16(
-                result.input,
-                combine_reference(r, previous, weight),
-                fp32=combine_reference(r, previous, weight, torch.float32),
-            )
+            check_combine(result.input, r, previous, weight)
             updated = op.post(nx, nr, result.triplet.post, result.triplet.comb)
             check_bf16(
                 updated,
@@ -208,7 +233,8 @@ def run(args):
             v.data_ptr()
             for v in (
                 *inputs,
-                workspace.partial,
+                workspace.projection,
+                workspace.square_sum,
                 *workspace.triplet,
                 output,
                 updated,
@@ -226,11 +252,7 @@ def run(args):
             oracle = stats_reference(r, fn, scale, base)
             oracle32 = stats_reference(r, fn, scale, base, torch.float32)
             check_coeff(workspace.triplet, oracle)
-            check_bf16(
-                output,
-                combine_reference(r, previous, weight),
-                fp32=combine_reference(r, previous, weight, torch.float32),
-            )
+            check_combine(output, r, previous, weight)
             check_bf16(
                 updated,
                 post_reference(x, r, oracle.post, oracle.comb),
@@ -242,18 +264,13 @@ def run(args):
                     torch.float32,
                 ),
             )
-            check_bf16(
-                head,
-                combine_reference(updated.cpu(), workspace.triplet.pre.cpu(), weight),
-                fp32=combine_reference(
-                    updated.cpu(), workspace.triplet.pre.cpu(), weight, torch.float32
-                ),
-            )
+            check_combine(head, updated.cpu(), workspace.triplet.pre.cpu(), weight)
             assert addresses == [
                 v.data_ptr()
                 for v in (
                     *inputs,
-                    workspace.partial,
+                    workspace.projection,
+                    workspace.square_sum,
                     *workspace.triplet,
                     output,
                     updated,
@@ -262,6 +279,109 @@ def run(args):
             ]
             count += 1
         del graph
+
+        # Mixed C/V path: a partial tile and enough tiles to reuse a group.
+        # Update every input after capture; addresses and the internal ring
+        # remain stable across replay on a nondefault stream.
+        for gm in (1, 6, 8, 257, 641, 2561):
+            values = data(gm, generator)
+            gr, gf, gs, gb = [v.npu() for v in values[:4]]
+            gw = op.workspace(gr)
+            tensors = (gr, gf, gs, gb, gw.projection, gw.square_sum, *gw.triplet)
+            pointers = [v.data_ptr() for v in tensors]
+            stream.wait_stream(torch.npu.current_stream())
+            with torch.npu.stream(stream):
+                op.stats(gr, gf, gs, gb, workspace=gw)
+            stream.synchronize()
+            mixed_graph = torch.npu.NPUGraph()
+            with torch.npu.graph(mixed_graph, stream=stream):
+                op.stats(gr, gf, gs, gb, workspace=gw)
+            for amplitude in (0.0, 1e-8, 1.0, 1e4):
+                values = data(gm, generator, amplitude)
+                if amplitude == 1.0:
+                    values[3][:8] = torch.tensor([-1000.0, 1000.0] * 4)
+                    values[3][8:] = torch.tensor(
+                        [1000.0, -1000.0, -1000.0, -1000.0] * 4
+                    )
+                with torch.npu.stream(stream):
+                    for target, source in zip((gr, gf, gs, gb), values[:4]):
+                        target.copy_(source)
+                mixed_graph.replay()
+                stream.synchronize()
+                check_coeff(gw.triplet, stats_reference(*values[:4]))
+                check_coeff(gw.triplet, stats_reference(*values[:4], torch.float32))
+                assert pointers == [v.data_ptr() for v in tensors]
+                count += 1
+            del mixed_graph
+
+        # Real prefill sizes: full-output finiteness and an independent sample
+        # spanning every group, repeated row tile and the end of the request.
+        ring_addresses = {
+            key: tuple(v.data_ptr() for v in buffers)
+            for key, buffers in op._rings.items()
+        }
+        for lm in (8192, 32768):
+            print(f"mHC large prefill M={lm}", flush=True)
+            r = torch.randn((lm, 4, 5120), generator=generator).bfloat16()
+            _, fn, scale, base, *_ = data(1, generator)
+            nr_large, nf_large, ns_large, nb_large = [
+                v.npu() for v in (r, fn, scale, base)
+            ]
+            large_workspace = op.workspace(nr_large)
+            actual = op.stats(
+                nr_large, nf_large, ns_large, nb_large, workspace=large_workspace
+            )
+            indices = torch.linspace(0, lm - 1, 129).long()
+            sampled = Triplet(*(v.cpu()[indices] for v in actual))
+            check_coeff(sampled, stats_reference(r[indices], fn, scale, base))
+            check_coeff(
+                sampled, stats_reference(r[indices], fn, scale, base, torch.float32)
+            )
+            assert all(torch.isfinite(v).all() for v in actual)
+            torch.testing.assert_close(
+                large_workspace.projection.cpu().double().sum(0)[indices, :24],
+                r[indices].double().flatten(1) @ fn.double().t(),
+                rtol=2e-4,
+                atol=5e-5,
+            )
+            torch.testing.assert_close(
+                large_workspace.square_sum.cpu().double().sum(0)[indices],
+                r[indices].double().flatten(1).square().sum(-1),
+                rtol=2e-6,
+                atol=1e-5,
+            )
+            count += 1
+            assert ring_addresses == {
+                key: tuple(v.data_ptr() for v in buffers)
+                for key, buffers in op._rings.items()
+            }
+            assert op.project_kernel.workspace_nbytes == 0
+            del nr_large, nf_large, ns_large, nb_large, large_workspace, actual, r
+
+        if args.model:
+            from safetensors import safe_open
+
+            mapping = json.loads(
+                (args.model / "model.safetensors.index.json").read_text()
+            )["weight_map"]
+            r = data(257, generator)[0]
+            for layer in (0, 20, 39):
+                for connection in ("attn", "ffn"):
+                    prefix = f"layers.{layer}.hc_{connection}_"
+                    tensors = []
+                    for suffix in ("fn", "scale", "base"):
+                        name = prefix + suffix
+                        with safe_open(
+                            args.model / mapping[name], framework="pt", device="cpu"
+                        ) as handle:
+                            tensors.append(handle.get_tensor(name).float())
+                    fn, scale, base = tensors
+                    result = op.stats(*(v.npu() for v in (r, fn, scale, base)))
+                    check_coeff(result, stats_reference(r, fn, scale, base))
+                    check_coeff(
+                        result, stats_reference(r, fn, scale, base, torch.float32)
+                    )
+                    count += 1
 
         # Explicitly reject forbidden output/workspace aliases and dtype errors.
         def rejects(call):
@@ -279,12 +399,13 @@ def run(args):
         nr1 = nr[:1].contiguous()
         rejects(lambda: op.combine(nr1, np[:1].contiguous(), nw, out=nr1[:, 0]))
         bad = Workspace(
-            workspace.partial[:1],
+            workspace.projection,
             Triplet(
                 nb[:4].view(1, 4),
                 workspace.triplet.post[:1],
                 workspace.triplet.comb[:1],
             ),
+            workspace.square_sum,
         )
         rejects(lambda: op.stats(nr1, nf, ns, nb, workspace=bad))
         rejects(lambda: op.stats(nr, nf.bfloat16(), ns, nb))
@@ -297,6 +418,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--artifacts", type=Path, default=ROOT / "build/af")
     parser.add_argument(
-        "--native-library", type=Path, default=ROOT / "build/native/libdsv41_mhc.so"
+        "--model", type=Path, help="also check real mHC weights at layers 0/20/39"
+    )
+    parser.add_argument(
+        "--native-library", type=Path, default=ROOT / "build/native/libdsv41_kernels.so"
     )
     run(parser.parse_args())

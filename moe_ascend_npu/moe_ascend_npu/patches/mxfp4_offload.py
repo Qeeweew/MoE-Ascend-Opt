@@ -272,6 +272,7 @@ class MXFP4OffloadMethod(FusedMoEMethodBase):
                 device=f"npu:{torch.npu.current_device()}",
                 limit=self.limit,
                 tile_rows=int(os.environ.get("DSV41_NPU_PREFILL_TILE_ROWS", "1024")),
+                slots=int(os.environ.get("DSV41_NPU_PREFILL_TRANSFER_SLOTS", "8")),
             )
         logger.info(
             "CPU MXFP4 layer %s: repacked %d experts, NUMA TP=%d, workers/node=%d, %.2f s; streaming=%s, packed=%d bytes, input peak=%d bytes",
@@ -349,7 +350,7 @@ class MXFP4OffloadMethod(FusedMoEMethodBase):
                     event.record(torch.npu.current_stream(device))
                     break
 
-    def start(self, x, topk_output, *, npu_prefill=False):
+    def start(self, x, topk_output, *, npu_prefill=False, routing_plan=None):
         """Submit routed MoE before the independent BF16 shared expert.
 
         Pair with finish on the same stream. Large eager prefill can stream
@@ -365,7 +366,9 @@ class MXFP4OffloadMethod(FusedMoEMethodBase):
             and x.shape[0] >= self.npu_prefill_min_tokens
             and not torch.npu.is_current_stream_capturing()
         ):
-            return self.npu_prefill.start(x.contiguous(), ids, weights)
+            return self.npu_prefill.start(
+                x.contiguous(), ids, weights, routing_plan=routing_plan
+            )
         context = self._context(x, ids)
         out = torch.empty(x.shape, dtype=torch.float32, device=x.device)
         torch.ops.nanovllm.mxfp4_moe_npu_start(x.contiguous(), ids, weights, context)

@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
-import ctypes as C
 import math
-import os
-from pathlib import Path
 from typing import NamedTuple
 
 import torch
 import torch_npu  # noqa: F401
 
-from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.native import NativeOperator, load_library, overlaps, record_inputs
+from deepseek_v4_1_kernels.paths import native_library_path
+from deepseek_v4_1_kernels.runtime.native import (
+    NativeOperator,
+    load_library,
+    overlaps,
+    record_inputs,
+)
 
 
 class TailMetadata(NamedTuple):
@@ -42,33 +44,16 @@ def tail_capacity(cu_cpu, window=128):
 class CED(NativeOperator):
     def __init__(self, *, device="npu:0", library_dir=None):
         super().__init__(device)
-        root = Path(
-            library_dir or os.environ.get("DSV41_NATIVE_DIR", ROOT / "build/native")
-        )
-        self._library = load_library((root / "libdsv41_ced.so").resolve())
-        self._metadata = self._library.dsv41_ced_metadata_launch
-        self._metadata.argtypes = (
-            [C.c_void_p] + [C.c_void_p] * 5 + [C.c_uint32, C.c_uint32, C.c_int64]
-        )
-        self._metadata.restype = None
-        self._copy = self._library.dsv41_ced_copy_launch
-        self._copy.argtypes = (
-            [C.c_void_p, C.c_uint32]
-            + [C.c_void_p] * 3
-            + [C.c_int64] * 4
-            + [C.c_uint32] * 3
-        )
-        self._copy.restype = None
+        self._library = load_library(native_library_path(directory=library_dir))
+        self._metadata = self._library.ced_metadata
+        self._copy = self._library.ced_copy
         self._last = ()
 
     def _queue(self, fn, args):
         stream = torch.npu.current_stream(self.device)
         record_inputs(self, args, stream)
         with torch.npu.device(self.device):
-            fn(
-                int(stream.npu_stream),
-                *(x.data_ptr() if isinstance(x, torch.Tensor) else x for x in args),
-            )
+            fn(*args)
 
     def metadata(self, cu, *, window=128, capacity=None, out=None):
         """cu INT32[B+1] -> tail maps. capacity defaults B*window for Graph.

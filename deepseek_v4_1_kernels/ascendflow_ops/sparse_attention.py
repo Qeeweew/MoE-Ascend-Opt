@@ -7,6 +7,7 @@ QK and PV keep explicit L1/L0 rings, with one persistent query pipeline.
 from __future__ import annotations
 
 from ascendflow import language as N
+
 from deepseek_v4_1_kernels.ascendflow_ops.attention_gather import (
     copy_window_pages,
     copy_window_ring,
@@ -19,7 +20,9 @@ NEG_INF = float("-inf")
 
 
 @N.inline
-def load_cache(cache, geometry, destination, first, feature, IS_WINDOW, PAGE, C, TABLE_PAGES):
+def load_cache(
+    cache, geometry, destination, first, feature, IS_WINDOW, PAGE, C, TABLE_PAGES
+):
     ori_kv, ori_block_table, KV = cache
     batch, length, visible = geometry
     if IS_WINDOW:
@@ -68,7 +71,9 @@ def qk_tiles(
         # Transfer one L1 panel for two consecutive 128-wide L0 operands.
         LC = 2 * C if D % (2 * C) == 0 else C
         for n in N.unroll(WIDTH // 128):
-            for panel in N.Pipelined(D // LC, issue_order=("qk_load", "qk_dot", "qk_operand")):
+            for panel in N.Pipelined(
+                D // LC, issue_order=("qk_load", "qk_dot", "qk_operand")
+            ):
                 d = panel * LC
                 with N.Stage(0, name="qk_load"):
                     if n + OFFSET // 128 < KEEP:
@@ -155,7 +160,9 @@ def pv_tile(cache, geometry, P, PV, l1, p1, l0, S, PAGE, D, C, TABLE_PAGES, KEEP
     N.copy(P[:, 0:PC], cached_p[:, 0:PC])
     for column in N.serial(D // (NC * C)):
         d = column * (NC * C)
-        for chunk in N.Pipelined(S // 128, issue_order=("pv_load", "pv_dot", "pv_operand")):
+        for chunk in N.Pipelined(
+            S // 128, issue_order=("pv_load", "pv_dot", "pv_operand")
+        ):
             j = chunk * 128
             bank = chunk % 2
             with N.Stage(0, name="pv_load"):
@@ -188,7 +195,10 @@ def pv_tile(cache, geometry, P, PV, l1, p1, l0, S, PAGE, D, C, TABLE_PAGES, KEEP
                 for c in N.unroll(NC):
                     b = bank if NC == 1 else c
                     if chunk < KEEP:
-                        N.copy(resident.slot(chunk)[:, d + c * C : d + (c + 1) * C], b0.slot(b))
+                        N.copy(
+                            resident.slot(chunk)[:, d + c * C : d + (c + 1) * C],
+                            b0.slot(b),
+                        )
                     else:
                         N.copy(v1.at(chunk)[:, c * C : (c + 1) * C], b0.slot(b))
             with N.Stage(2, name="pv_dot"):
@@ -246,18 +256,36 @@ def sparse_mla(
     SCALE: N.constexpr = 0.04419417382415922,
 ):
     with N.Kernel(N.min(GROUPS, T * (H // BM)), kind="mixed") as group:
-        KV = N.alloc_workspace((N.min(GROUPS, T * (H // BM)), 3, S - WINDOW, D), DTYPE, name="KV")
-        Bias = N.alloc_workspace((N.min(GROUPS, T * (H // BM)), 3, S - WINDOW), N.f32, name="Bias")
-        Score = N.alloc_workspace((N.min(GROUPS, T * (H // BM)), 2, BM, S), N.f32, name="Score")
+        KV = N.alloc_workspace(
+            (N.min(GROUPS, T * (H // BM)), 3, S - WINDOW, D), DTYPE, name="KV"
+        )
+        Bias = N.alloc_workspace(
+            (N.min(GROUPS, T * (H // BM)), 3, S - WINDOW), N.f32, name="Bias"
+        )
+        Score = N.alloc_workspace(
+            (N.min(GROUPS, T * (H // BM)), 2, BM, S), N.f32, name="Score"
+        )
         P = N.alloc_workspace((N.min(GROUPS, T * (H // BM)), 2, BM, S), DTYPE, name="P")
-        PV = N.alloc_workspace((N.min(GROUPS, T * (H // BM)), 2, BM, D), N.f32, name="PV")
-        assert B > 0 and B < 2147483648 and T > 0 and T < 2147483648, "nonempty INT32 TND prefix"
+        PV = N.alloc_workspace(
+            (N.min(GROUPS, T * (H // BM)), 2, BM, D), N.f32, name="PV"
+        )
+        assert B > 0 and B < 2147483648 and T > 0 and T < 2147483648, (
+            "nonempty INT32 TND prefix"
+        )
         assert H % BM == 0 and (BM == 32 or BM == 64), "complete head tiles"
-        assert WINDOW == 128 and PAGE == 128 and BK == 512 and C == 128, "cache/tile geometry"
-        assert D % C == 0 and S == WINDOW + N.ceildiv(TOPK, BK) * BK, "complete selected capacities"
-        assert PARTS == 1 and (ROWS == 16 or ROWS == 32) and GROUPS > 0, "sparse query policy"
-        assert (VR == 4 or VR == 8 or VR == 16) and (BM // 2) % VR == 0, "softmax row groups"
-        assert (RATIO == 1 or RATIO == 2), "complete C1/C2 pages"
+        assert WINDOW == 128 and PAGE == 128 and BK == 512 and C == 128, (
+            "cache/tile geometry"
+        )
+        assert D % C == 0 and S == WINDOW + N.ceildiv(TOPK, BK) * BK, (
+            "complete selected capacities"
+        )
+        assert PARTS == 1 and (ROWS == 16 or ROWS == 32) and GROUPS > 0, (
+            "sparse query policy"
+        )
+        assert (VR == 4 or VR == 8 or VR == 16) and (BM // 2) % VR == 0, (
+            "softmax row groups"
+        )
+        assert RATIO == 1 or RATIO == 2, "complete C1/C2 pages"
         WIDTH = S - WINDOW
         assert N.ceildiv(S, 512) * 512 <= 4096, "resident softmax capacity"
         assert SCALE > 0.0, "positive attention scale"
@@ -269,7 +297,9 @@ def sparse_mla(
         q1 = N.alloc_l1((BM, D), DTYPE)
         kv1 = N.alloc_l1((128, NC * C), DTYPE, slots=2)
         if KEEP > 0:
-            resident = N.alloc_l1((128, D), DTYPE, slots=KEEP, name="resident_compressed")
+            resident = N.alloc_l1(
+                (128, D), DTYPE, slots=KEEP, name="resident_compressed"
+            )
         else:
             resident = kv1
         p1 = N.alloc_l1((BM, 128), DTYPE, slots=2)
@@ -299,7 +329,9 @@ def sparse_mla(
         scores = N.slotted_view(Score[group, :, :, :])
         p_values = N.slotted_view(P[group, :, :, :])
         products = N.slotted_view(PV[group, :, :, :])
-        partial = N.alloc_ub((VR * (WIDTH // 8 + (WIDTH // 64 if WIDTH > 512 else 0)),), N.f32)
+        partial = N.alloc_ub(
+            (VR * (WIDTH // 8 + (WIDTH // 64 if WIDTH > 512 else 0)),), N.f32
+        )
         broadcast = N.alloc_ub((VR, 8), N.f32)
         if WIDTH > 1024:
             softmax_work = N.alloc_ub((VR, 512), N.f32)
@@ -326,7 +358,10 @@ def sparse_mla(
         WORKERS = N.min(GROUPS, T * (H // BM))
         for query in N.Dataflow(
             N.ceildiv(T * (H // BM) - group, WORKERS),
-            issue_order={"cube": ("pv", "qk"), "vector": ("gather", "softmax", "finish")},
+            issue_order={
+                "cube": ("pv", "qk"),
+                "vector": ("gather", "softmax", "finish"),
+            },
         ):
             owner = group + query * WORKERS
             token = owner // (H // BM)
@@ -338,7 +373,9 @@ def sparse_mla(
                 )
                 available = N.load_index(seqused_cmp_kv[batch : batch + 1])
                 residual = N.load_index(cmp_residual_kv[batch : batch + 1])
-                cutoff = N.max(0, available * RATIO + residual - qlen + offset + 1) // RATIO
+                cutoff = (
+                    N.max(0, available * RATIO + residual - qlen + offset + 1) // RATIO
+                )
                 index_values = N.copy(cmp_sparse_indices[token, 0, :], indices)
                 gather_compressed(
                     Cmp=cmp_kv,
@@ -402,7 +439,10 @@ def sparse_mla(
                 )
                 # Acquire the complete compressed score prefix before Bias;
                 # this includes both gather publishers, even for window-only inputs.
-                N.copy(scores.at(query)[sid * (BM // 2) : sid * (BM // 2) + VR, WINDOW:S], score)
+                N.copy(
+                    scores.at(query)[sid * (BM // 2) : sid * (BM // 2) + VR, WINDOW:S],
+                    score,
+                )
                 N.copy(
                     scores.at(query)[sid * (BM // 2) : sid * (BM // 2) + VR, 0:WINDOW],
                     window_score,
@@ -450,21 +490,31 @@ def sparse_mla(
                     N.maximum(maximum, sink, out=maximum)
                     N.sub(sink, maximum, out=sink)
                     N.exp(sink, out=sink)
-                    N.sub(window_score, maximum[:, None], out=window_score, scratch=broadcast)
+                    N.sub(
+                        window_score,
+                        maximum[:, None],
+                        out=window_score,
+                        scratch=broadcast,
+                    )
                     if WIDTH <= 1024:
                         N.sub(score, maximum[:, None], out=score, scratch=broadcast)
                     else:
                         for part in N.serial(WIDTH // 512):
                             for row in N.serial(VR):
                                 N.copy(
-                                    score[row, part * 512 : (part + 1) * 512], softmax_work[row, :]
+                                    score[row, part * 512 : (part + 1) * 512],
+                                    softmax_work[row, :],
                                 )
                             N.sub(
-                                softmax_work, maximum[:, None], out=softmax_work, scratch=broadcast
+                                softmax_work,
+                                maximum[:, None],
+                                out=softmax_work,
+                                scratch=broadcast,
                             )
                             for row in N.serial(VR):
                                 N.copy(
-                                    softmax_work[row, :], score[row, part * 512 : (part + 1) * 512]
+                                    softmax_work[row, :],
+                                    score[row, part * 512 : (part + 1) * 512],
                                 )
                     N.exp(score, out=score)
                     N.exp(window_score, out=window_score)
@@ -518,7 +568,9 @@ def sparse_mla(
                     local = block * UR
                     r = sid * (BM // 2) + local
                     product = N.copy(products.at(query)[r : r + UR, :], pv)
-                    reciprocal = N.div(ones, final_l.at(query)[local : local + UR], out=inverse)
+                    reciprocal = N.div(
+                        ones, final_l.at(query)[local : local + UR], out=inverse
+                    )
                     normalized = N.mul(
                         product, reciprocal[:, None], out=pv, scratch=update_broadcast
                     )

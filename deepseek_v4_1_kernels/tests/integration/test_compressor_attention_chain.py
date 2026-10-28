@@ -15,7 +15,6 @@ import os
 from pathlib import Path
 
 import torch
-
 from deepseek_v4_1_kernels.paths import ROOT
 from deepseek_v4_1_kernels.tests.references.attention import attention_oracle
 from deepseek_v4_1_kernels.tests.references.compressor import (
@@ -57,7 +56,10 @@ def physical_slots(positions, table, page_size):
 def scenario(ratio, start, seed, *, accepted=T, baseline=None):
     """All histories use the same physical layout for index and main long KV."""
     g = torch.Generator().manual_seed(seed)
-    randn = lambda *shape: torch.randn(*shape, generator=g)
+
+    def randn(*shape):
+        return torch.randn(*shape, generator=g)
+
     page_size = 128 // ratio
     table = torch.roll(torch.arange(32, dtype=torch.int32), 7).reshape(1, 32)
     swa_table = torch.arange(31, -1, -1, dtype=torch.int32).reshape(1, 32)
@@ -350,7 +352,7 @@ class Chain:
             ratio,
             self.d["gamma"],
             self.state,
-            library=args.native / "libdsv41_compressor.so",
+            library=args.native / "libdsv41_kernels.so",
         )
         self.position = PositionQuant(device="npu:0", library_dir=args.native)
         self.projection = DenseProjection(runtime, args.index_projection)
@@ -371,7 +373,10 @@ class Chain:
             library_dir=args.native,
         )
         self.packed_weight = repack_linear(c["index_weight"]).npu()
-        empty = lambda shape, dtype: torch.empty(shape, dtype=dtype, device="npu")
+
+        def empty(shape, dtype):
+            return torch.empty(shape, dtype=dtype, device="npu")
+
         self.o = {
             name: empty(shape, dtype)
             for name, shape, dtype in (
@@ -611,7 +616,7 @@ def check(chain, c, label, records, *, full):
 
 
 def device_checks(args, records):
-    from ascendflow.runtime.torch import TorchRuntime
+    from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 
     assert os.environ.get("ASCEND_RT_VISIBLE_DEVICES") == str(args.physical)
     torch.npu.set_device(0)

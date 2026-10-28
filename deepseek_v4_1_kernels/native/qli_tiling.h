@@ -10,4 +10,4 @@ struct QLIV2TilingData {
     uint32_t candidateMode, candidateTopkBlocks, candidateBlockSize;
 };
 static_assert(sizeof(QLIV2TilingData) == 19 * sizeof(uint32_t));
-}
+} // namespace optiling::detail

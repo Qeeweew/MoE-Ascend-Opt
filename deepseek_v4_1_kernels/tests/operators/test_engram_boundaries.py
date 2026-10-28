@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 
 import torch
-
 from deepseek_v4_1_kernels.ops.engram_ops import EngramOps, HashParameters
 from deepseek_v4_1_kernels.paths import ROOT
 
@@ -165,7 +164,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--physical", type=int, default=6)
     parser.add_argument(
-        "--library", type=Path, default=ROOT / "build/native/libdsv41_engram_ops.so"
+        "--library", type=Path, default=ROOT / "build/native/libdsv41_kernels.so"
     )
     parser.add_argument(
         "--report", type=Path, default=ROOT / "runs/tests/engram_boundaries.json"

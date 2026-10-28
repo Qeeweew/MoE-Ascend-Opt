@@ -61,10 +61,18 @@ python -m deepseek_v4_1_kernels.build --components qli schedule \
 from deepseek_v4_1_kernels.ops.qli import QLIPlan
 
 # CPU metadata. The page table maps request-local pages to physical K pages.
-plan = QLIPlan([0, 6], [16384], pages_cpu, ratio=2, residual=[0],
-               candidate_mode="off", library_dir=".../build/native")
-indices, _ = plan.run(q_int8, paged_k_int8, weights_fp16,
-                      q_scale_fp16, paged_k_scale_fp16)
+plan = QLIPlan(
+    [0, 6],
+    [16384],
+    pages_cpu,
+    ratio=2,
+    residual=[0],
+    candidate_mode="off",
+    library_dir=".../build/native",
+)
+indices, _ = plan.run(
+    q_int8, paged_k_int8, weights_fp16, q_scale_fp16, paged_k_scale_fp16
+)
 ```
 
 `run(..., out=indices_out, candidate_out=candidates_out)` accepts contiguous
@@ -83,7 +91,7 @@ from an expired pinned buffer is exposed. Unchanged pages are not recopied.
 For Graph, warm the custom launch before capture, call only `run()` inside
 capture, and keep the plan plus all captured input/output tensors alive until
 the Graph is destroyed. Host tiling is copied by value to the kernel launch;
-the kernel does not retain a host `ctypes` pointer. Captured pointer arguments
+the extension accepts integer tiling fields, with no host pointer crossing Python. Captured tensor arguments
 stay fixed: update tensor contents in place. Later eager calls that overwrite
 the plan's last-input references do not extend the lifetime of earlier Graph
 inputs; the Graph owner must retain those inputs itself.

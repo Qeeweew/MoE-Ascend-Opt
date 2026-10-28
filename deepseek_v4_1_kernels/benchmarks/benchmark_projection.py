@@ -12,8 +12,6 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from ascendflow.runtime.torch import TorchRuntime
-
 from deepseek_v4_1_kernels.ops.compressor import CompressorState, ProjectedCompressor
 from deepseek_v4_1_kernels.ops.elementwise import ClippedSwiGLU
 from deepseek_v4_1_kernels.ops.projection import (
@@ -22,6 +20,7 @@ from deepseek_v4_1_kernels.ops.projection import (
     WoAProjection,
 )
 from deepseek_v4_1_kernels.paths import ROOT
+from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 
 
 def main():
@@ -41,7 +40,7 @@ def main():
     parser.add_argument(
         "--compressor-library",
         type=Path,
-        default=ROOT / "build/compressor-agent/libdsv41_compressor.so",
+        default=ROOT / "build/compressor-agent/libdsv41_kernels.so",
     )
     parser.add_argument(
         "--output", type=Path, default=ROOT / "runs/projection-agent/performance.json"
@@ -83,7 +82,7 @@ def main():
                     op = WoAProjection(runtime, path)
                     x = torch.randn((m, 8, 4096), device="npu", dtype=torch.bfloat16)
                     weight = torch.randn(
-                        (8, 4096, 1024), device="npu", dtype=torch.bfloat16
+                        (8, 1024, 4096), device="npu", dtype=torch.bfloat16
                     )
                     out = torch.empty((m, 8, 1024), device="npu", dtype=torch.bfloat16)
 

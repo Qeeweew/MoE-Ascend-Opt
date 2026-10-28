@@ -90,8 +90,16 @@ def attention_oracle(mode, args, *, token_indices=None):
             window,
             sinks,
         ) = args
-    selected = None if token_indices is None else {int(t): i for i, t in enumerate(token_indices)}
-    result = torch.empty_like(q) if selected is None else q.new_empty((len(selected), *q.shape[1:]))
+    selected = (
+        None
+        if token_indices is None
+        else {int(t): i for i, t in enumerate(token_indices)}
+    )
+    result = (
+        torch.empty_like(q)
+        if selected is None
+        else q.new_empty((len(selected), *q.shape[1:]))
+    )
     ratio = 1 if mode == "c1" else 2
     for b in range(len(lengths)):
         n = int(cu[b + 1] - cu[b])

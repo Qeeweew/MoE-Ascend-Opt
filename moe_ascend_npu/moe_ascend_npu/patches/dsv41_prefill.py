@@ -60,9 +60,21 @@ def validate_options(cfg):
 
     unsupported = (
         ("prefill graphs", cfg.cuda_graph_config.prefill.backend != Backend.DISABLED),
-        ("TP/EP/DP/CP/PP", any(getattr(cfg, k, 1) != 1 for k in (
-            "tp_size", "ep_size", "dp_size", "attn_cp_size", "dcp_size", "pp_size"
-        )) or cfg.enable_prefill_cp),
+        (
+            "TP/EP/DP/CP/PP",
+            any(
+                getattr(cfg, k, 1) != 1
+                for k in (
+                    "tp_size",
+                    "ep_size",
+                    "dp_size",
+                    "attn_cp_size",
+                    "dcp_size",
+                    "pp_size",
+                )
+            )
+            or cfg.enable_prefill_cp,
+        ),
         ("PD disaggregation", cfg.disaggregation_mode != "null"),
         ("mixed prefill/decode", cfg.enable_mixed_chunk),
         ("LoRA", cfg.enable_lora),
@@ -70,8 +82,11 @@ def validate_options(cfg):
         ("external cache linker", cfg.enable_unified_cache_external_linker),
         ("hierarchical cache", getattr(cfg, "enable_hierarchical_cache", False)),
         ("unified memory", cfg.enable_unified_memory),
-        ("full prompt hidden states", getattr(cfg, "enable_return_hidden_states", False)
-         or getattr(cfg, "return_hidden_states_mode", None) == "full"),
+        (
+            "full prompt hidden states",
+            getattr(cfg, "enable_return_hidden_states", False)
+            or getattr(cfg, "return_hidden_states_mode", None) == "full",
+        ),
     )
     for name, active in unsupported:
         if active:
@@ -131,8 +146,9 @@ class WindowCoverage:
         # Each candidate's whole window must be computed, including after a
         # tree split inside a long, sparsely computed CED extend.
         ends = torch.arange(page, len(full) + 1, page, device="cpu")
-        missing = torch.cat((torch.zeros(1, dtype=torch.int64, device="cpu"),
-                             (~valid).cumsum(0)))
+        missing = torch.cat(
+            (torch.zeros(1, dtype=torch.int64, device="cpu"), (~valid).cumsum(0))
+        )
         complete = missing[ends] == missing[(ends - window).clamp_min(0)]
         usable = ends[complete]
         return int(usable[-1]) if usable.numel() else 0
@@ -145,11 +161,13 @@ def apply():
         return
     from sglang.srt.arg_groups import deepseek_v4_hook as hooks
     from sglang.srt.arg_groups.overrides import model_config_of, resolving_view
+    from sglang.srt.model_executor.forward_batch_info import (
+        CaptureHiddenMode,
+        ForwardBatch,
+        get_server_return_hidden_states_mode,
+    )
     from sglang.srt.model_executor.forward_context import get_attn_backend
     from sglang.srt.models import deepseek_v4
-    from sglang.srt.model_executor.forward_batch_info import (
-        CaptureHiddenMode, ForwardBatch, get_server_return_hidden_states_mode,
-    )
     from sglang.srt.runtime_context import get_exec
 
     original_validate = hooks.validate_deepseek_v41_features
@@ -159,7 +177,10 @@ def apply():
     @wraps(original_validate)
     def validate(args):
         cfg = resolving_view(args)
-        if cfg.device == "npu" and model_config_of(args).hf_config.model_type == "deepseek_v41":
+        if (
+            cfg.device == "npu"
+            and model_config_of(args).hf_config.model_type == "deepseek_v41"
+        ):
             validate_options(cfg)
             if cfg.enable_decoder_swa_bounded_replay:
                 validate_ced_config(model_config_of(args).hf_config)
@@ -177,11 +198,16 @@ def apply():
             and not runner.is_draft_worker
             and runner.model_config.hf_config.model_type == "deepseek_v41"
             and batch.forward_mode.is_extend_without_speculative()
-            and max(batch.return_hidden_states_mode, get_server_return_hidden_states_mode()) == CaptureHiddenMode.FULL
+            and max(
+                batch.return_hidden_states_mode, get_server_return_hidden_states_mode()
+            )
+            == CaptureHiddenMode.FULL
         ):
             # DSpark's capture_hidden_mode=FULL override is internal. A user's
             # full-prompt request lives on ScheduleBatch and must still fail.
-            raise ValueError("910B CED cannot return hidden states of all prompt tokens")
+            raise ValueError(
+                "910B CED cannot return hidden states of all prompt tokens"
+            )
         return original_batch(cls, batch, runner, *args, **kwargs)
 
     def scatter_tail(tail, rows, num_tokens):
@@ -197,14 +223,18 @@ def apply():
             and get_exec().features.enable_decoder_swa_bounded_replay
             and forward_batch.forward_mode.is_extend_without_speculative()
         ):
-            return original_forward(model, input_ids, positions, forward_batch, *args, **kwargs)
+            return original_forward(
+                model, input_ids, positions, forward_batch, *args, **kwargs
+            )
         backend = get_attn_backend()
         # The upstream loop restores metadata on normal return. Enclose the
         # *whole* forward so failures in a layer, head or logits processor also
         # invalidate the request and restore every temporarily narrowed view.
         try:
             model.model._check_late_layer_tail_readers(forward_batch)
-            result = original_forward(model, input_ids, positions, forward_batch, *args, **kwargs)
+            result = original_forward(
+                model, input_ids, positions, forward_batch, *args, **kwargs
+            )
             if not model.capture_aux_hidden_states:
                 backend.publish_ced_prefill()
             return result

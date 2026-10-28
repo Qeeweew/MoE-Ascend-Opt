@@ -18,12 +18,11 @@ from pathlib import Path
 import torch
 import torch_npu  # noqa: F401
 import triton
+from deepseek_v4_1_kernels.paths import ROOT
 from sglang.kernels.ops.speculative.dspark.commit_swa import (
     _committed_swa_locations,
     committed_swa_locations,
 )
-
-from deepseek_v4_1_kernels.paths import ROOT
 
 CANARY = -174567891
 CASES = [(0, 6, torch.int32, torch.int32), (6, 0, torch.int32, torch.int32)]

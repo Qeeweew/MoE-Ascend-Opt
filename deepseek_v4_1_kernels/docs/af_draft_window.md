@@ -1,7 +1,7 @@
 # AscendFlow DSpark 窗口收集
 
-`ops.DraftWindow` 现在显式使用 AscendFlow；旧 Ascend C 实现仅通过
-`NativeDraftWindow` 作为独立比较对象调用，没有运行时自动切换后端。
+`ops.DraftWindow` 统一使用 AscendFlow。旧 Ascend C 实现和比较适配器已移除，
+独立测试直接对照CPU页选择及FP64 attention参考。下文保留已完成的历史对照数据。
 `DraftWindow(runtime, batch, capacity=256, library=...)` 启动前分配固定地址的
 `window[B,S,512]` BF16 和 `visible[B,8]` INT32，`gather(kv,table,cu,lengths)` 原地更新。
 库、runtime、页表和所有输入均由调用方显式提供；空 batch 不加载或启动 kernel。

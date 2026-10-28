@@ -7,38 +7,47 @@ reads paged KV; the draft entry consumes the explicitly gathered dense window.
 from __future__ import annotations
 
 from ascendflow import language as N
-from deepseek_v4_1_kernels.ascendflow_ops.sparse_attention import pv_tile, qk_tiles
+
 from deepseek_v4_1_kernels.ascendflow_ops.attention_gather import query_metadata
+from deepseek_v4_1_kernels.ascendflow_ops.sparse_attention import pv_tile, qk_tiles
 
 NEG_INF = float("-inf")
 # ruff: noqa: F821
 
 
 @N.inline
-def window_softmax(scores, probabilities, sinks, sums, buffers, sid, head, visible, S, SCALE):
+def window_softmax(
+    scores, probabilities, sinks, sums, buffers, sid, head, visible, S, SCALE
+):
     score, prob, bias, sink, maximum, denom, partial, broadcast = buffers
     N.fill(bias, 0.0)
     N.fill(bias, NEG_INF, mask=N.arange(S) >= visible)
     for block in N.serial(2):
         local = block * 16
         row = sid * 32 + local
-        N.copy(scores[row:row + 16, :], score)
-        N.copy(sinks[head + row:head + row + 16], sink)
+        N.copy(scores[row : row + 16, :], score)
+        N.copy(sinks[head + row : head + row + 16], sink)
         N.mul(score, SCALE, out=score)
         N.add(score, bias[None, :], out=score)
-        N.reduce_max(score, axis=1, out=maximum, scratch=partial,
-                     order="block8_then_packed_merge")
+        N.reduce_max(
+            score,
+            axis=1,
+            out=maximum,
+            scratch=partial,
+            order="block8_then_packed_merge",
+        )
         N.maximum(maximum, sink, out=maximum)
         N.sub(sink, maximum, out=sink)
         N.exp(sink, out=sink)
         N.sub(score, maximum[:, None], out=score, scratch=broadcast)
         N.exp(score, out=score)
         N.cast(score, out=prob)
-        N.reduce_sum(score, axis=1, out=denom, scratch=partial,
-                     order="block8_then_packed_merge")
+        N.reduce_sum(
+            score, axis=1, out=denom, scratch=partial, order="block8_then_packed_merge"
+        )
         N.add(denom, sink, out=denom)
-        N.copy(denom, sums[local:local + 16])
-        N.copy(prob, probabilities[row:row + 16, :])
+        N.copy(denom, sums[local : local + 16])
+        N.copy(prob, probabilities[row : row + 16, :])
 
 
 @N.inline
@@ -47,16 +56,16 @@ def window_finish(products, sums, destination, buffers, sid, REFINE):
     for block in N.serial(4):
         local = block * 8
         row = sid * 32 + local
-        N.copy(products[row:row + 8, :], pv)
-        N.div(ones, sums[local:local + 8], out=inverse)
+        N.copy(products[row : row + 8, :], pv)
+        N.div(ones, sums[local : local + 8], out=inverse)
         if REFINE:
-            N.mul(inverse, sums[local:local + 8], out=refine)
+            N.mul(inverse, sums[local : local + 8], out=refine)
             N.mul(refine, -1.0, out=refine)
             N.add(refine, 2.0, out=refine)
             N.mul(inverse, refine, out=inverse)
         N.mul(pv, inverse[:, None], out=pv, scratch=broadcast)
         N.cast(pv, out=output)
-        N.copy(output, destination[row:row + 8, :])
+        N.copy(output, destination[row : row + 8, :])
 
 
 @N.prim_func(disjoint_external=True)
@@ -132,25 +141,64 @@ def swa_mla(
                     cu_seqlens_q, seqused_kv, window_lengths, token, B, 128
                 )
                 N.copy(q[token, head : head + 64, :], q1)
-                qk_tiles(cache, (batch, right, visible), scores.at(task), l1, l0,
-                         S=128, PAGE=128, D=D, C=128, TABLE_PAGES=TABLE_PAGES,
-                         KEEP=1, CACHE_Q=True, WINDOW_RING=False, WINDOW_ROWS=visible)
+                qk_tiles(
+                    cache,
+                    (batch, right, visible),
+                    scores.at(task),
+                    l1,
+                    l0,
+                    S=128,
+                    PAGE=128,
+                    D=D,
+                    C=128,
+                    TABLE_PAGES=TABLE_PAGES,
+                    KEEP=1,
+                    CACHE_Q=True,
+                    WINDOW_RING=False,
+                    WINDOW_ROWS=visible,
+                )
             with N.Vector() as sid, N.Stage(1, name="softmax"):
                 batch, count, offset, right, visible = query_metadata(
                     cu_seqlens_q, seqused_kv, window_lengths, token, B, 128
                 )
-                window_softmax(scores.at(task), probabilities.at(task), sinks, final_l.at(task),
-                               (score, prob, bias, sink, maximum, denom, partial, broadcast),
-                               sid, head, visible, 128, SCALE)
+                window_softmax(
+                    scores.at(task),
+                    probabilities.at(task),
+                    sinks,
+                    final_l.at(task),
+                    (score, prob, bias, sink, maximum, denom, partial, broadcast),
+                    sid,
+                    head,
+                    visible,
+                    128,
+                    SCALE,
+                )
             with N.Cube(), N.Stage(1, name="pv"):
-                pv_tile(cache, (0, 0, 0), probabilities.at(task), products.at(task),
-                        l1, p1, l0, S=128, PAGE=128, D=D, C=128,
-                        TABLE_PAGES=TABLE_PAGES, KEEP=1)
+                pv_tile(
+                    cache,
+                    (0, 0, 0),
+                    probabilities.at(task),
+                    products.at(task),
+                    l1,
+                    p1,
+                    l0,
+                    S=128,
+                    PAGE=128,
+                    D=D,
+                    C=128,
+                    TABLE_PAGES=TABLE_PAGES,
+                    KEEP=1,
+                )
             with N.Vector() as sid, N.Stage(2, name="finish"):
                 # The refine handle is unused in the causal specialization.
-                window_finish(products.at(task), final_l.at(task),
-                              attention_out[token, head:head + 64, :],
-                              (pv, output, inverse, inverse, ones, update_broadcast), sid, False)
+                window_finish(
+                    products.at(task),
+                    final_l.at(task),
+                    attention_out[token, head : head + 64, :],
+                    (pv, output, inverse, inverse, ones, update_broadcast),
+                    sid,
+                    False,
+                )
 
 
 @N.inline
@@ -161,12 +209,12 @@ def draft_metadata(cu, counts, token, B):
         if span > 1:
             half = span // 2
             candidate = N.min(B - 1, batch + half)
-            start = N.load_index(cu[candidate:candidate + 1])
+            start = N.load_index(cu[candidate : candidate + 1])
             if start <= token:
                 batch = candidate
             span = span - half
-    begin = N.load_index(cu[batch:batch + 1])
-    end = N.load_index(cu[batch + 1:batch + 2])
+    begin = N.load_index(cu[batch : batch + 1])
+    end = N.load_index(cu[batch + 1 : batch + 2])
     count = N.load_index(counts[batch, :1])
     visible = N.max(0, count)
     if token < begin or token >= end:
@@ -177,20 +225,30 @@ def draft_metadata(cu, counts, token, B):
 @N.inline
 def draft_qk(q1, kv, score, a1, a0, b0, c0, batch, S, D):
     for part in N.unroll(D // 128):
-        N.copy(q1[:, part * 128:(part + 1) * 128], a0.slot(part))
+        N.copy(q1[:, part * 128 : (part + 1) * 128], a0.slot(part))
     for tile in N.serial(S // 128):
         for panel in N.Pipelined(D // 256, issue_order=("load", "operand", "dot")):
             d = panel * 256
             with N.Stage(0, name="load"):
-                loaded = N.copy(kv[batch, tile * 128:(tile + 1) * 128, d:d + 256], a1.at(panel))
+                loaded = N.copy(
+                    kv[batch, tile * 128 : (tile + 1) * 128, d : d + 256], a1.at(panel)
+                )
             with N.Stage(1, name="operand"):
                 for part in N.unroll(2):
-                    N.copy(loaded[:, part * 128:(part + 1) * 128], b0.slot(part), transpose=True)
+                    N.copy(
+                        loaded[:, part * 128 : (part + 1) * 128],
+                        b0.slot(part),
+                        transpose=True,
+                    )
             with N.Stage(2, name="dot"):
                 for part in N.unroll(2):
-                    N.matmul(a0.slot(panel * 2 + part), b0.slot(part), accum=c0[:, :128],
-                             initialize=panel == 0 if part == 0 else False)
-        N.copy(c0[:, :128], score[:, tile * 128:(tile + 1) * 128])
+                    N.matmul(
+                        a0.slot(panel * 2 + part),
+                        b0.slot(part),
+                        accum=c0[:, :128],
+                        initialize=panel == 0 if part == 0 else False,
+                    )
+        N.copy(c0[:, :128], score[:, tile * 128 : (tile + 1) * 128])
 
 
 @N.inline
@@ -199,17 +257,23 @@ def draft_pv(kv, p, products, p1, v1, a0, b0, c0, batch, S, D):
         d = column * 256
         for tile in N.Pipelined(S // 128, issue_order=("load", "operand", "dot")):
             with N.Stage(0, name="load"):
-                pp = N.copy(p[:, tile * 128:(tile + 1) * 128], p1.at(tile))
-                vv = N.copy(kv[batch, tile * 128:(tile + 1) * 128, d:d + 256], v1.at(tile))
+                pp = N.copy(p[:, tile * 128 : (tile + 1) * 128], p1.at(tile))
+                vv = N.copy(
+                    kv[batch, tile * 128 : (tile + 1) * 128, d : d + 256], v1.at(tile)
+                )
             with N.Stage(1, name="operand"):
                 N.copy(pp, a0.at(tile))
                 for part in N.unroll(2):
-                    N.copy(vv[:, part * 128:(part + 1) * 128], b0.slot(part))
+                    N.copy(vv[:, part * 128 : (part + 1) * 128], b0.slot(part))
             with N.Stage(2, name="dot"):
                 for part in N.unroll(2):
-                    N.matmul(a0.at(tile), b0.slot(part), accum=c0[:, part * 128:(part + 1) * 128],
-                             initialize=tile == 0)
-        N.copy(c0, products[:, d:d + 256])
+                    N.matmul(
+                        a0.at(tile),
+                        b0.slot(part),
+                        accum=c0[:, part * 128 : (part + 1) * 128],
+                        initialize=tile == 0,
+                    )
+        N.copy(c0, products[:, d : d + 256])
 
 
 @N.prim_func(disjoint_external=True)
@@ -226,7 +290,9 @@ def draft_swa(
     GROUPS: N.constexpr = 20,
 ):
     with N.Kernel(N.min(GROUPS, T), kind="mixed") as group:
-        assert B > 0 and T > 0 and S > 0 and S % 128 == 0, "complete DSpark window panels"
+        assert B > 0 and T > 0 and S > 0 and S % 128 == 0, (
+            "complete DSpark window panels"
+        )
         WORKERS = N.min(GROUPS, T)
         Score = N.alloc_workspace((WORKERS, 2, 64, S), N.f32, name="Score")
         P = N.alloc_workspace((WORKERS, 2, 64, S), N.bf16, name="P")
@@ -257,8 +323,10 @@ def draft_swa(
         update_broadcast = N.alloc_ub((8, 8), N.f32)
         with N.Vector():
             N.fill(ones, 1.0)
-        for task in N.Dataflow(N.ceildiv(T - group, WORKERS),
-                              issue_order={"cube": ("pv", "qk"), "vector": ("softmax", "finish")}):
+        for task in N.Dataflow(
+            N.ceildiv(T - group, WORKERS),
+            issue_order={"cube": ("pv", "qk"), "vector": ("softmax", "finish")},
+        ):
             token = group + task * WORKERS
             with N.Cube(), N.Stage(0, name="qk"):
                 batch, visible = draft_metadata(cu, visible_counts, token, B)
@@ -266,13 +334,39 @@ def draft_swa(
                 draft_qk(q1, window, scores.at(task), kv1, a0, b0, c0, batch, S, 512)
             with N.Vector() as sid, N.Stage(1, name="softmax"):
                 batch, visible = draft_metadata(cu, visible_counts, token, B)
-                window_softmax(scores.at(task), probabilities.at(task), sinks, final_l.at(task),
-                               (score, prob, bias, sink, maximum, denom, partial, broadcast),
-                               sid, 0, visible, S, 0.04419417382415922)
+                window_softmax(
+                    scores.at(task),
+                    probabilities.at(task),
+                    sinks,
+                    final_l.at(task),
+                    (score, prob, bias, sink, maximum, denom, partial, broadcast),
+                    sid,
+                    0,
+                    visible,
+                    S,
+                    0.04419417382415922,
+                )
             with N.Cube(), N.Stage(1, name="pv"):
                 batch, visible = draft_metadata(cu, visible_counts, token, B)
-                draft_pv(window, probabilities.at(task), products.at(task), p1, kv1,
-                         a0, b0, c0, batch, S, 512)
+                draft_pv(
+                    window,
+                    probabilities.at(task),
+                    products.at(task),
+                    p1,
+                    kv1,
+                    a0,
+                    b0,
+                    c0,
+                    batch,
+                    S,
+                    512,
+                )
             with N.Vector() as sid, N.Stage(2, name="finish"):
-                window_finish(products.at(task), final_l.at(task), out[token, :, :],
-                              (pv, output, inverse, refine, ones, update_broadcast), sid, True)
+                window_finish(
+                    products.at(task),
+                    final_l.at(task),
+                    out[token, :, :],
+                    (pv, output, inverse, refine, ones, update_broadcast),
+                    sid,
+                    True,
+                )

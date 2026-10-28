@@ -90,7 +90,16 @@ def _forward(
         image_mask = (
             (tokens.reshape(-1) == self.config.image_token_id).int().contiguous()
         )
-    ids, weights = self._dsv41_router(
+    method = self.experts.quant_method
+    prefill = (
+        getattr(method, "npu_prefill", None) is not None
+        and forward_batch is not None
+        and forward_batch.forward_mode.is_extend_without_speculative()
+        and hidden_states.shape[0] >= method.npu_prefill_min_tokens
+        and not torch.npu.is_current_stream_capturing()
+    )
+    router = self._dsv41_router.route if prefill else self._dsv41_router
+    routing = router(
         logits,
         self.gate.e_score_correction_bias,
         factor=self.routed_scaling_factor,
@@ -98,15 +107,10 @@ def _forward(
         alternate_bias=alternate if image_mask is not None else None,
         image_mask=image_mask,
     )
+    ids, weights = (routing.ids, routing.weights) if prefill else routing
     topk = StandardTopKOutput(weights, ids, logits)
-    method = self.experts.quant_method
-    prefill = (
-        getattr(method, "npu_prefill", None) is not None
-        and forward_batch is not None
-        and forward_batch.forward_mode.is_extend_without_speculative()
-    )
     ticket = (
-        method.start(hidden_states, topk, npu_prefill=True)
+        method.start(hidden_states, topk, npu_prefill=True, routing_plan=routing)
         if prefill
         else method.start(hidden_states, topk)
     )

@@ -7,6 +7,8 @@ The independent Python ranking does not call argsort, topk or scatter_add.
 
 from __future__ import annotations
 
+# Check the explicitly selected card before importing Torch.
+# ruff: noqa: E402
 import argparse
 import hashlib
 import json
@@ -32,7 +34,6 @@ _HEALTH_BEFORE = (
 
 import torch
 import torch_npu  # noqa: F401
-
 from deepseek_v4_1_kernels.paths import ROOT
 
 

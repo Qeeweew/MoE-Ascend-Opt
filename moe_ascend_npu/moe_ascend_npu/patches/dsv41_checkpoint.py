@@ -20,14 +20,22 @@ from pathlib import Path
 import torch
 
 logger = logging.getLogger(__name__)
-_EXPERT = re.compile(r"^((?:layers|mtp)\.\d+\.ffn\.experts\.(\d+))\.(w[123])\.(weight|scale)$")
-_PARTS = tuple(f"{projection}.{kind}" for projection in ("w1", "w3", "w2") for kind in ("weight", "scale"))
+_EXPERT = re.compile(
+    r"^((?:layers|mtp)\.\d+\.ffn\.experts\.(\d+))\.(w[123])\.(weight|scale)$"
+)
+_PARTS = tuple(
+    f"{projection}.{kind}"
+    for projection in ("w1", "w3", "w2")
+    for kind in ("weight", "scale")
+)
 
 
 class ExpertCheckpoint:
     def __init__(self, directory, *, draft=False):
         self.directory = Path(directory).resolve()
-        self.index = json.loads((self.directory / "model.safetensors.index.json").read_text())["weight_map"]
+        self.index = json.loads(
+            (self.directory / "model.safetensors.index.json").read_text()
+        )["weight_map"]
         self.headers = {}
         self.shards = {}
         self.groups = {}
@@ -42,14 +50,16 @@ class ExpertCheckpoint:
                 continue
             match = _EXPERT.fullmatch(name)
             if match:
-                self.groups.setdefault(match[1], set()).add(name[len(match[1]) + 1:])
+                self.groups.setdefault(match[1], set()).add(name[len(match[1]) + 1 :])
             elif ".experts." in name:
                 raise ValueError(f"unsupported V4.1 streaming expert tensor: {name}")
             else:
                 self.other.append(name)
         for prefix, parts in self.groups.items():
             if parts != set(_PARTS):
-                raise ValueError(f"incomplete V4.1 expert {prefix}: missing {set(_PARTS) - parts}")
+                raise ValueError(
+                    f"incomplete V4.1 expert {prefix}: missing {set(_PARTS) - parts}"
+                )
 
     def _read_expert_tensor(self, name):
         shard = self.index[name]
@@ -68,9 +78,11 @@ class ExpertCheckpoint:
         base, header = self.headers[path]
         meta = header[name]
         first, last = meta["data_offsets"]
-        if meta["dtype"] not in {"I8", "U8", "F8_E8M0"} or not (
-            0 <= first <= last <= path.stat().st_size - base
-        ) or last - first != math.prod(meta["shape"]):
+        if (
+            meta["dtype"] not in {"I8", "U8", "F8_E8M0"}
+            or not (0 <= first <= last <= path.stat().st_size - base)
+            or last - first != math.prod(meta["shape"])
+        ):
             raise ValueError(f"invalid byte-packed V4.1 tensor: {name}")
         # Uninitialized staging; final packed output is separately allocated
         # and first-touched by the existing NUMA repack workers.
@@ -89,8 +101,13 @@ class ExpertCheckpoint:
 
     def _read_expert(self, prefix):
         started = time.perf_counter()
-        values = [(f"{prefix}.{part}", self._read_expert_tensor(f"{prefix}.{part}")) for part in _PARTS]
-        self.peak_expert_bytes = max(self.peak_expert_bytes, sum(value.numel() for _, value in values))
+        values = [
+            (f"{prefix}.{part}", self._read_expert_tensor(f"{prefix}.{part}"))
+            for part in _PARTS
+        ]
+        self.peak_expert_bytes = max(
+            self.peak_expert_bytes, sum(value.numel() for _, value in values)
+        )
         self.read_seconds += time.perf_counter() - started
         return values
 
@@ -98,18 +115,31 @@ class ExpertCheckpoint:
         from safetensors import safe_open
 
         started = time.perf_counter()
+
         # Numerically ordered layers/experts, with all six pieces adjacent even
         # when the index is weights-first or splits scales across shards.
-        key = lambda name: tuple(int(part) if part.isdigit() else part for part in name.split("."))
+        def key(name):
+            return tuple(
+                int(part) if part.isdigit() else part for part in name.split(".")
+            )
+
         prefixes = iter(sorted(self.groups, key=key))
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="dsv41-input") as executor:
+        with ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="dsv41-input"
+        ) as executor:
             prefix = next(prefixes, None)
-            pending = None if prefix is None else executor.submit(self._read_expert, prefix)
+            pending = (
+                None if prefix is None else executor.submit(self._read_expert, prefix)
+            )
             try:
                 while pending is not None:
                     values = pending.result()
                     prefix = next(prefixes, None)
-                    pending = None if prefix is None else executor.submit(self._read_expert, prefix)
+                    pending = (
+                        None
+                        if prefix is None
+                        else executor.submit(self._read_expert, prefix)
+                    )
                     for name, value in values:
                         # Keep upstream expert consumption inline. Only this
                         # reader owns a bounded one-expert lookahead, and native
@@ -124,7 +154,9 @@ class ExpertCheckpoint:
         # Keep FP8 pairs adjacent for the BF16 converter as well. Engram source
         # mmap tensors are copied into registered storage by the original hook.
         for name in sorted(self.other, key=lambda name: (name.rsplit(".", 1)[0], name)):
-            with safe_open(self.directory / self.index[name], framework="pt", device="cpu") as source:
+            with safe_open(
+                self.directory / self.index[name], framework="pt", device="cpu"
+            ) as source:
                 value = source.get_tensor(name)
                 # There are two owned mmap Engram table pairs. They need no
                 # borrowed-buffer restriction: restore their parallel host
@@ -134,8 +166,12 @@ class ExpertCheckpoint:
                     value._sglang_runai_streamer_tensor = True
                 yield name, value
                 del value
-        logger.info("V4.1 checkpoint input: %d experts, %.2fs (expert reads %.2fs)",
-                    len(self.groups), time.perf_counter() - started, self.read_seconds)
+        logger.info(
+            "V4.1 checkpoint input: %d experts, %.2fs (expert reads %.2fs)",
+            len(self.groups),
+            time.perf_counter() - started,
+            self.read_seconds,
+        )
 
 
 def apply():
@@ -157,12 +193,22 @@ def apply():
             return original(self, source, **kwargs)
         resolved = kwargs.get("resolved_source")
         if resolved is None:
-            folder, _, safetensors = self._prepare_weights(source.model_or_path, source.revision,
-                source.fall_back_to_pt, source.allow_patterns_overrides)
+            folder, _, safetensors = self._prepare_weights(
+                source.model_or_path,
+                source.revision,
+                source.fall_back_to_pt,
+                source.allow_patterns_overrides,
+            )
         else:
             folder, safetensors = resolved.hf_folder, resolved.use_safetensors
-        if not safetensors or source.prefix or self.load_config.draft_model_idx is not None:
-            raise ValueError("V4.1 streaming requires native indexed safetensors without prefix/MTP remapping")
+        if (
+            not safetensors
+            or source.prefix
+            or self.load_config.draft_model_idx is not None
+        ):
+            raise ValueError(
+                "V4.1 streaming requires native indexed safetensors without prefix/MTP remapping"
+            )
         draft = "DeepseekV4ForCausalLMDSpark" in getattr(config, "architectures", ())
         reader = ExpertCheckpoint(folder, draft=draft)
         if not self.counter_before_loading_weights:

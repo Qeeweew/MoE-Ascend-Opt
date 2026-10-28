@@ -5,16 +5,18 @@ Build explicitly. No framework patching or inference-time compilation.
 
 from __future__ import annotations
 
-import ctypes as C
-import os
-from pathlib import Path
 from typing import NamedTuple
 
 import torch
 import torch_npu  # noqa: F401
 
-from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.native import NativeOperator, load_library, overlaps, record_inputs
+from deepseek_v4_1_kernels.paths import native_library_path
+from deepseek_v4_1_kernels.runtime.native import (
+    NativeOperator,
+    load_library,
+    overlaps,
+    record_inputs,
+)
 
 
 class RopeTables(NamedTuple):
@@ -27,24 +29,9 @@ class RopeTables(NamedTuple):
 class PositionQuant(NativeOperator):
     def __init__(self, *, device="npu:0", library_dir=None):
         super().__init__(device)
-        root = Path(
-            library_dir or os.environ.get("DSV41_NATIVE_DIR", ROOT / "build/native")
-        )
-        self._library = load_library((root / "libdsv41_position_quant.so").resolve())
-        self._run = self._library.dsv41_position_quant_launch
-        self._run.argtypes = (
-            [C.c_void_p, C.c_uint32]
-            + [C.c_void_p] * 6
-            + [C.c_int64, C.c_uint32, C.c_uint32, C.c_uint32, C.c_bool]
-        )
-        self._run.restype = None
-        self._scatter = self._library.dsv41_cache_scatter_launch
-        self._scatter.argtypes = (
-            [C.c_void_p, C.c_uint32]
-            + [C.c_void_p] * 5
-            + [C.c_int64, C.c_int64, C.c_uint32, C.c_uint32]
-        )
-        self._scatter.restype = None
+        self._library = load_library(native_library_path(directory=library_dir))
+        self._run = self._library.position_quant
+        self._scatter = self._library.cache_scatter
         offsets = torch.cat(
             (
                 ((torch.arange(64, dtype=torch.int32, device="cpu") ^ 1) * 4),
@@ -73,9 +60,8 @@ class PositionQuant(NativeOperator):
     def _enqueue(self, args, fn):
         stream = torch.npu.current_stream(self.device)
         record_inputs(self, (*args, self.tables), stream)
-        converted = [x.data_ptr() if isinstance(x, torch.Tensor) else x for x in args]
         with torch.npu.device(self.device):
-            fn(int(stream.npu_stream), self.cores, *converted)
+            fn(self.cores, *args)
 
     def rope(self, x, cos, sin, *, inverse=False, out=None):
         """Rotate only tail64 adjacent pairs; inverse negates sin (no /mscale).
@@ -96,7 +82,8 @@ class PositionQuant(NativeOperator):
             raise ValueError("out aliases trig")
         if m * h:
             self._enqueue(
-                (x, cos, sin, out, 0, self.tables, m * h, h, d, 0, inverse), self._run
+                (x, cos, sin, out, None, self.tables, m * h, h, d, 0, inverse),
+                self._run,
             )
         return out
 
@@ -144,15 +131,11 @@ class PositionQuant(NativeOperator):
         # original entry ABIs and fail here with an actionable rebuild message.
         if not hasattr(self, "_gather_trig"):
             try:
-                fn = self._library.dsv41_rope_cache_gather_launch
+                fn = self._library.rope_cache_gather
             except AttributeError:
                 raise RuntimeError(
                     "rebuild position_quant for gather_cos_sin support"
                 ) from None
-            fn.argtypes = (
-                [C.c_void_p, C.c_uint32] + [C.c_void_p] * 8 + [C.c_int64, C.c_int64]
-            )
-            fn.restype = None
             self._gather_trig = fn
         if rows:
             self._enqueue(
@@ -160,11 +143,11 @@ class PositionQuant(NativeOperator):
                     cos_cache,
                     sin_cache,
                     positions,
-                    slots if slots is not None else 0,
+                    slots,
                     out.cos,
                     out.sin,
                     out.valid,
-                    out.slots if out.slots is not None else 0,
+                    out.slots,
                     rows,
                     cos_cache.shape[0],
                 ),
@@ -197,8 +180,8 @@ class PositionQuant(NativeOperator):
             self._enqueue(
                 (
                     x,
-                    cos if cos is not None else 0,
-                    sin if sin is not None else 0,
+                    cos,
+                    sin,
                     out,
                     scale_out,
                     self.tables,
@@ -260,10 +243,10 @@ class PositionQuant(NativeOperator):
             self._enqueue(
                 (
                     values,
-                    scales if scales is not None else 0,
+                    scales,
                     slots,
                     cache,
-                    scale_cache if scale_cache is not None else 0,
+                    scale_cache,
                     m,
                     capacity,
                     d,

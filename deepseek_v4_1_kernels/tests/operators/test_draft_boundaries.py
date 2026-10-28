@@ -8,16 +8,12 @@ import os
 from pathlib import Path
 
 import torch
-from ascendflow.runtime.torch import TorchRuntime
-
-from deepseek_v4_1_kernels.ops.attention import DraftAttention
+from deepseek_v4_1_kernels.ops.attention import DraftAttention, DraftWindow
 from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.tests.support.native_draft_window import (
-    NativeDraftWindow as DraftWindow,
-)
+from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 
 
-def check_draft_accuracy(native, artifacts, records, large_artifact=None):
+def check_draft_accuracy(gather_root, artifacts, records, large_artifact=None):
     # Separate source-selected rows and an independent CPU FP64 softmax/PV.
     cases = [
         (1, 6, artifacts, [6], 256),
@@ -28,7 +24,14 @@ def check_draft_accuracy(native, artifacts, records, large_artifact=None):
     if large_artifact is not None:
         cases.append((1, 257, large_artifact, [257], 512))
     for batch, total, artifact, qlens, capacity in cases:
-        plan = DraftWindow(batch, capacity=capacity, library=native)
+        runtime = TorchRuntime()
+        plan = DraftWindow(
+            runtime,
+            batch,
+            capacity=capacity,
+            library=gather_root / f"b{batch}-s{capacity}/draft_window.so",
+        )
+
         q = torch.randn(total, 64, 512).bfloat16()
         kv = (torch.randn(batch * 8, 128, 1, 512) * 0.2).bfloat16()
         table = torch.randperm(batch * 8).int().reshape(batch, 8)
@@ -54,7 +57,7 @@ def check_draft_accuracy(native, artifacts, records, large_artifact=None):
             (total * 64 * 512 + 64,), 13.0, dtype=torch.bfloat16, device="npu"
         )
         output = guard_out[32:-32].view(total, 64, 512)
-        with TorchRuntime() as runtime:
+        with runtime:
             op = DraftAttention(runtime, artifact / "draft_swa.so")
 
             def launch(plan=plan, args=args, op=op, output=output):
@@ -128,9 +131,8 @@ def check_draft_accuracy(native, artifacts, records, large_artifact=None):
                 )
 
 
-def check_draft_guards(native, artifacts, records):
+def check_draft_guards(gather_root, artifacts, records):
     """Metadata rejection must not read invalid pages or publish nonzero output."""
-    plan = DraftWindow(1, library=native)
     kv = torch.randn(4, 128, 1, 512, device="npu", dtype=torch.bfloat16)
     table = torch.arange(4, dtype=torch.int32, device="npu").view(1, 4)
     cu = torch.tensor([0, 6], dtype=torch.int32, device="npu")
@@ -139,6 +141,7 @@ def check_draft_guards(native, artifacts, records):
     sinks = torch.randn(64, device="npu")
     output = torch.empty_like(q)
     with TorchRuntime() as runtime:
+        plan = DraftWindow(runtime, 1, library=gather_root / "b1-s256/draft_window.so")
         op = DraftAttention(runtime, artifacts / "draft_swa.so")
         for name, count, length, bad_page in (
             ("negative-page", 6, 134, -1),
@@ -190,7 +193,7 @@ def check_draft_guards(native, artifacts, records):
             raise AssertionError("invalid empty query layout accepted")
         records.append({"case": "draft/empty-no-launch-and-layout-guard"})
 
-    empty_plan = DraftWindow(0, library=native)
+    empty_plan = DraftWindow(None, 0)
     w, v = empty_plan.gather(
         kv, table[:0], torch.zeros(1, dtype=torch.int32, device="npu"), lengths[:0]
     )
@@ -202,7 +205,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--physical", type=int, default=6)
     parser.add_argument(
-        "--native", type=Path, default=ROOT / "build/native/libdsv41_draft_window.so"
+        "--gather-af-root", type=Path, default=ROOT / "build/tests/draft-window"
     )
     parser.add_argument(
         "--artifacts", type=Path, default=ROOT / "build/tests/draft-attention"
@@ -216,8 +219,10 @@ def main():
     torch.npu.set_device(0)
     torch.set_num_threads(4)
     records = []
-    check_draft_accuracy(args.native, args.artifacts, records, args.large_artifact)
-    check_draft_guards(args.native, args.artifacts, records)
+    check_draft_accuracy(
+        args.gather_af_root, args.artifacts, records, args.large_artifact
+    )
+    check_draft_guards(args.gather_af_root, args.artifacts, records)
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(
         json.dumps(

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import ctypes
-from functools import cache
+from threading import Lock
 
 import torch
 import torch_npu
+
+from deepseek_v4_1_kernels.paths import native_library_path
 
 
 def npu_device(device):
@@ -54,22 +55,39 @@ def require_disjoint(outputs, inputs=()):
 
 
 def record_inputs(owner, args, stream, *, attribute="_last"):
-    """Protect raw launches without retaining the last eager activation.
-
-    record_stream delays allocator reuse until the consumer stream completes.
-    Graph callers still own their inputs; retain the capture-time references
-    as before, while eager calls release their large temporary tensors.
-    """
+    """Retain capture-time tensors; the extension records eager stream use."""
     tensors = tuple(value for value in args if isinstance(value, torch.Tensor))
-    for tensor in tensors:
-        tensor.record_stream(stream)
-    setattr(owner, attribute, tensors if torch.npu.is_current_stream_capturing() else ())
+
+    setattr(
+        owner, attribute, tensors if torch.npu.is_current_stream_capturing() else ()
+    )
 
 
-@cache
-def load_library(path):
-    """Callers resolve version-selecting symlinks before entering this cache."""
-    return ctypes.CDLL(str(path))
+_loaded_path = None
+_load_lock = Lock()
+
+
+def load_library(path=None):
+    """Load one CMake-built dispatcher extension, without a Python FFI.
+
+    Torch registrations are process-global. Publication updates affect the next
+    process; reject a second version before it can duplicate registrations.
+    """
+    global _loaded_path
+    with _load_lock:
+        if path is None and _loaded_path is not None:
+            return torch.ops.dsv41
+        path = native_library_path(path)
+        if _loaded_path is None:
+            torch.ops.load_library(str(path))
+            if torch.ops.dsv41.abi() != 2:
+                raise RuntimeError(f"incompatible Torch-NPU extension: {path}; rebuild")
+            _loaded_path = path
+        elif path != _loaded_path:
+            raise RuntimeError(
+                f"extension already loaded from {_loaded_path}; restart to use {path}"
+            )
+    return torch.ops.dsv41
 
 
 class NativeOperator:
