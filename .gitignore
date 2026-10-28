@@ -4,6 +4,9 @@
 # independent AscendFlow Git worktree
 /AscendFlow/
 
+# Local reference sources (symlink).
+/reference
+
 docs/thesis/
 docs/bench_results/
 # Documentation contains contracts and conclusions; raw experiment output is local.
