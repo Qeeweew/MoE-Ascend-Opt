@@ -20,6 +20,10 @@ logger = logging.getLogger(__name__)
 def apply():
     if os.environ.get("MOE_DSV41_910B") != "1":
         return
+    # Host-free verify can return while target still reads request/cache state.
+    # Use the upstream device-stream WAR fence before scheduler-side release or
+    # mutation, including direct launches that do not use our startup script.
+    os.environ["SGLANG_ENABLE_WAR_BARRIER"] = "1"
     from sglang.srt.hardware_backend.npu.graph_runner.npu_graph_runner import (
         NPUGraphRunner,
     )

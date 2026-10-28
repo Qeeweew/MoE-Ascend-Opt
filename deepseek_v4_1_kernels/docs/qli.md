@@ -7,11 +7,12 @@ vllm-ascend arch22 implementation at commit
 original copyright/license notices are retained. SDK programming references are
 `reference/cann-source/asc-devkit-public-v9.1.0/include` and `impl`.
 
-The local launch wrapper corrects an upstream empty-work boundary: when all
-compressed K lengths are zero, it fills exactly `cu_q[requests]` TND rows and
-also initializes candidate output to `-1`. Upstream used `B*maxQ` and omitted
-candidate initialization, which can overrun a variable-length TND allocation.
-This is a device-metadata branch, so zero/nonzero transitions work during replay.
+The local wrapper derives query-tile ranges from `blockIdx` and live device
+Cu/length/residual tensors. It does not generate or upload a CPU scheduling
+table. An arithmetic estimate of causal K work balances contiguous tile ranges
+without scanning every query tile. Empty-K requests are indivisible clear
+tasks and use their actual TND row range, including candidate output, instead
+of the upstream all-empty `B*maxQ` fallback. These decisions run during replay.
 
 The port is independently callable. It does not modify SGLang, register ACLNN
 operators, import a vLLM extension, or compile during inference.
@@ -53,7 +54,7 @@ reachable; it does not convert those positions to `-1`.
 Build explicitly, then load the resulting directory:
 
 ```bash
-python -m deepseek_v4_1_kernels.build --components qli schedule \
+python -m deepseek_v4_1_kernels.build --components qli \
   --output deepseek_v4_1_kernels/build/native
 ```
 
@@ -83,10 +84,18 @@ input references and records the current stream for allocator safety.
 One plan cannot execute concurrently in independent streams because its
 workspace and outputs are shared. The caller must establish ordering when
 moving a plan across streams. `update()` runs only outside Graph capture and
-performs blocking CPU-to-NPU copies; all previous readers must have completed
+performs one packed blocking CPU-to-NPU copy; all previous readers must have completed
 before metadata is overwritten. It adds no implicit all-device synchronization.
-The CPU metadata tensors are ordinary owned temporaries; no asynchronous copy
-from an expired pinned buffer is exposed. Unchanged pages are not recopied.
+The plan owns pinned upload storage. Unchanged pages are not recopied.
+
+Serving backends can call `bind_metadata(cu, lengths, pages, residual=...,
+page_count=...)` before capture to borrow stable INT32 device views instead.
+The owner guarantees valid Cu, causal lengths, compression residuals and page
+IDs, and updates them in stream order. `page_count` is the allocator's physical
+K page capacity; `run()` still checks the K/scale storage capacity. Bound plans
+do not call `update()` and do not read device values on the host. SGLang uses
+this interface with its existing bucket buffers; serial Indexer layers reuse
+three plans keyed by ratio/candidate mode, including their scratch and outputs.
 
 For Graph, warm the custom launch before capture, call only `run()` inside
 capture, and keep the plan plus all captured input/output tensors alive until
@@ -125,21 +134,22 @@ are outside the device-kernel timing.
 
 ## Current performance and limitations
 
-Five timing rounds,30 Graph replays per round, median event time. One request,
-16384 compressed K positions, candidate off, H32/D128, page128; no other task
-used NPU0. Excludes INT8 quantization, CPU schedule generation and metadata
-transfers. Includes QK, ReLU, head reduction, key-scale application and topk.
+2026-10-28, physical NPU6 (910B3), one request, candidate off, H32/D128,
+page128 and20 Cube cores. Five timing rounds,30 Graph replays per round
+(five for8192 rows), median event time. Excludes INT8 quantization and metadata
+updates; includes QK, ReLU, head reduction, key-scale application and topk.
 
-| Query rows | ms |
-|---:|---:|
-|1|0.056926|
-|6|0.097554|
-|128|0.180458|
+| Query rows | Compressed K | Previous host-table kernel, ms | Direct device ranges, ms |
+|---:|---:|---:|---:|
+|1|16384|0.05893|0.05713|
+|6|16384|0.09871|0.09901|
+|128|16384|0.19469|0.18561|
+|8192|8192|3.01887|2.63798|
 
-The upstream arch22 schedule keeps `supportFd=false`: each four-query row group
+The arithmetic keeps the 910B `supportFd=false` contract: each four-query row group
 is assigned to one Cube. Small decode therefore uses only one/two active Cubes
 for1/6 rows despite launching20 blocks. Candidate consumer also computes full
 QK before masking candidates, so it is not sparse QK acceleration. Enabling
 split-K/flash-decode without adapting candidate reductions is unsafe and is
-not part of this port. These measurements are a baseline, not a claim of
-competitive attention performance.
+not part of this port. These measurements qualify the scheduling change;
+they do not establish competitive attention performance or end-to-end gains.

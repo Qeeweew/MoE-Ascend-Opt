@@ -21,12 +21,16 @@ class DraftReplayMetadataTest(unittest.TestCase):
 
         backend = object.__new__(DSV41DraftBackend)
         backend.capacity, backend.window_capacity, backend.max_seq = 8, 256, 1024
+        backend.device = torch.device("cpu")
+        backend.page_columns = torch.arange(0, 1024, 128)
         mapping = torch.arange(9 * 1024, dtype=torch.int32).reshape(9, 1024)
         backend.req_pool = SimpleNamespace(req_to_token=mapping)
         backend.pool = SimpleNamespace(translate_loc_from_full_to_swa=lambda loc: loc + 128)
         meta = SimpleNamespace(cu=torch.zeros(9, dtype=torch.int32),
             lengths=torch.zeros(8, dtype=torch.int32), table=torch.zeros((8, 8), dtype=torch.int32),
-            slots=torch.zeros(40, dtype=torch.int64), routed_rows=torch.zeros(1, dtype=torch.int32))
+            slots=torch.zeros(40, dtype=torch.int64), routed_rows=torch.zeros(1, dtype=torch.int32),
+            full_slots=torch.zeros(40, dtype=torch.int64), requests=torch.zeros(8, dtype=torch.int64),
+            prefix=torch.zeros(8, dtype=torch.int64))
         backend._bucket = lambda rows: meta if rows == 40 else self.fail("wrong padded query bucket")
         addresses = [tensor.data_ptr() for tensor in vars(meta).values()]
         for raw in (8, 1, 6, 0):
@@ -42,21 +46,23 @@ class DraftReplayMetadataTest(unittest.TestCase):
                     # Mirror the real replay ABI: device tensors padded to eight
                     # requests; the CPU mirror and original cache slots stay raw.
                     buffers = SimpleNamespace(input_ids=torch.zeros(40, dtype=torch.int64),
-                        positions=torch.zeros(40, dtype=torch.int64),
+                        positions=torch.cat(((prefix[:, None] + torch.arange(5)).flatten(),
+                                             torch.zeros((8 - raw) * 5, dtype=torch.int64))),
                         req_pool_indices=torch.cat((original.req_pool_indices, torch.zeros(8 - raw, dtype=torch.int32))),
                         seq_lens=torch.cat((prefix, torch.full((8 - raw,), 5, dtype=torch.int64))),
                         seq_lens_cpu=prefix + 5, mamba_track_indices=None)
                     view = build_replay_fb_view(original, buffers, 8, raw, 40, None, 5,
                                                 ForwardMode.TARGET_VERIFY, False)
                     self.assertEqual(view.out_cache_loc.numel(), raw * 5)
-                    backend.init_forward_metadata_out_graph(view)
+                    backend.init_forward_metadata(view)
                     torch.testing.assert_close(meta.lengths[:raw], (prefix + 5).int())
                     torch.testing.assert_close(meta.lengths[raw:], torch.zeros(8 - raw, dtype=torch.int32))
                     torch.testing.assert_close(meta.slots[:raw * 5], locations + 128)
                     torch.testing.assert_close(meta.slots[raw * 5:], torch.full((40 - raw * 5,), -1, dtype=torch.int64))
                     torch.testing.assert_close(meta.table[raw:], torch.zeros((8 - raw, 8), dtype=torch.int32))
                     torch.testing.assert_close(meta.cu, torch.arange(9, dtype=torch.int32) * 5)
-                    self.assertEqual(addresses, [tensor.data_ptr() for tensor in vars(meta).values()])
+                    self.assertEqual(addresses, [tensor.data_ptr() for tensor in vars(meta).values()
+                                                 if isinstance(tensor, torch.Tensor)])
                     self.assertEqual(int(meta.routed_rows[0]), raw * 5)
 
         # Capture-time request zero is synthetic even when the geometry has no
@@ -66,6 +72,7 @@ class DraftReplayMetadataTest(unittest.TestCase):
         view.seq_lens_cpu = torch.full((8,), 5, dtype=torch.int64)
         view.out_cache_loc = torch.zeros(40, dtype=torch.int64)
         backend.init_forward_metadata_out_graph(view, in_capture=True)
+        backend.init_forward_metadata_in_graph(view)
         self.assertTrue((meta.slots == -1).all())
         self.assertTrue((meta.lengths == 0).all())
         self.assertTrue((meta.table == 0).all())
@@ -137,6 +144,7 @@ class DSparkDraftTest(unittest.TestCase):
                 runner.token_to_kv_pool.caches[0].view(-1, 512)[fb.out_cache_loc[4]].fill_(2)
 
                 def execute():
+                    backend.init_forward_metadata_in_graph(fb)
                     return backend.forward(q, q, q, layer, fb, attn_sink=sinks)
 
                 def verify(result):
@@ -183,6 +191,7 @@ class DSparkDraftTest(unittest.TestCase):
         layer = SimpleNamespace(layer_id=0)
 
         def execute():
+            backend.init_forward_metadata_in_graph(capture_fb)
             backend.store_cache(layer_id=0, swa_k=kv, forward_batch=capture_fb)
             return backend.forward(q, kv, kv, layer, capture_fb, attn_sink=sinks)
 
@@ -354,7 +363,7 @@ class DSparkDraftTest(unittest.TestCase):
             torch.npu.synchronize()
             dummy_graph = torch.npu.NPUGraph()
             with torch.npu.graph(dummy_graph, stream=stream):
-                dummy = execute()
+                _dummy = execute()  # Keep captured output storage alive.
             dummy_graph.replay()
             torch.npu.synchronize()
 

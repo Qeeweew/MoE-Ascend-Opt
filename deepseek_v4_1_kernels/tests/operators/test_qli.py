@@ -30,13 +30,17 @@ def graph_case(library_dir, mode):
     with torch.npu.graph(graph):
         output, _ = plan.run(*inputs, candidates=candidate)
     before = output.cpu().clone()
+    metadata_names = ("cu_q", "lengths", "residual", "pages")
+    addresses = [getattr(plan, name).data_ptr() for name in metadata_names]
     for generation in (1, 2):
         inputs[0].copy_(
             torch.randint(-127, 128, inputs[0].shape, dtype=torch.int8).npu()
         )
         # Schedule/length update outside capture, keeping all device addresses.
         length = 4097 - generation * 123
-        plan.update([0, 6], [length], residual=[generation % 2])
+        pages = plan._pages_cpu.roll(1, dims=1) if generation == 1 else None
+        plan.update([0, 6], [length], residual=[generation % 2], pages=pages)
+        assert addresses == [getattr(plan, name).data_ptr() for name in metadata_names]
         if candidate is not None:
             candidate.fill_(-1)
             candidate[:, :17].copy_(
@@ -60,6 +64,46 @@ def graph_case(library_dir, mode):
                     expected_candidates[row].tolist()
                 )
     assert not torch.equal(before, output.cpu()), "Graph did not observe updated inputs"
+
+
+def device_metadata_graph(library_dir):
+    """Change device Cu, pages and lengths without any host plan update."""
+    for mode in ("off", "source", "consumer"):
+        plan, inputs, candidate = make_case(
+            [3, 0, 6, 2], [105, 0, 4097, 1], ratio=2, residual=[1, 0, 1, 0],
+            mode=mode, library_dir=library_dir, seed=103,
+        )
+        cu, lengths, residual, pages = (
+            value.clone() for value in (plan.cu_q, plan.lengths, plan.residual, plan.pages)
+        )
+        plan.bind_metadata(cu, lengths, pages, residual=residual, page_count=inputs[1].shape[0])
+        plan._config.s1Size = plan._config.maxSeqlenQ = plan.rows
+        plan.run(*inputs, candidates=candidate)
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            output, candidate_output = plan.run(*inputs, candidates=candidate)
+        for counts, kl, rs in (
+            ([0, 6, 3, 2], [0, 257, 4097, 1], [0, 1, 0, 0]),
+            ([6, 1, 2, 2], [129, 0, 1025, 1], [0, 1, 1, 0]),
+        ):
+            partition = [0]
+            for count in counts:
+                partition.append(partition[-1] + count)
+            host_pages = pages.cpu().roll(1, dims=1)
+            cu.copy_(torch.tensor(partition, dtype=torch.int32))
+            lengths.copy_(torch.tensor(kl, dtype=torch.int32))
+            residual.copy_(torch.tensor(rs, dtype=torch.int32))
+            pages.copy_(host_pages)
+            graph.replay()
+            score, valid, expected_candidates = oracle(
+                *(x.cpu() for x in inputs), host_pages, partition, kl, rs, 2, mode,
+                candidate.cpu() if candidate is not None else None,
+            )
+            compare(output, score, valid)
+            if mode == "source":
+                torch.testing.assert_close(candidate_output.cpu(), expected_candidates)
+        print(json.dumps({"graph": "device-metadata/" + mode, "status": "pass"}), flush=True)
 
 
 def chained_graph(library_dir):
@@ -421,6 +465,7 @@ def main():
         graph_case(root, mode)
         print(json.dumps({"graph": mode, "status": "pass"}), flush=True)
     chained_graph(root)
+    device_metadata_graph(root)
     empty_transition_graph(root)
     edge_contracts(root)
     print(json.dumps({"cases": cases, "graph_modes": 3, "status": "pass"}), flush=True)

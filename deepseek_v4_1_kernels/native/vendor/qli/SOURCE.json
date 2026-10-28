@@ -37,16 +37,6 @@
       "upstream": "csrc/attention/quant_lightning_indexer_v2/op_kernel/quant_lightning_indexer_v2_metadata.h",
       "sha256": "f3043643f0ec20a17cda6f0a72a7e1c3dce4470b8cddbc06e56b7a035d5bdd56",
       "modified": false
-    },
-    {
-      "upstream": "csrc/attention/quant_lightning_indexer_v2_metadata/op_kernel_aicpu/quant_lightning_indexer_v2_metadata_aicpu.cpp",
-      "sha256": "0a5d159d32d46d04c28f4de67c26933afb5cd8ce706808ba2ea5e05063e893e8",
-      "derived_destination": "../../qli_schedule.cpp"
-    },
-    {
-      "upstream": "csrc/attention/quant_lightning_indexer_v2_metadata/op_kernel_aicpu/quant_lightning_indexer_v2_metadata_aicpu.h",
-      "sha256": "2c4e222e027c2157f02533cf05cf9cca6459eeea0a242c17e4cada53e072c6c7",
-      "derived_destination": "../../qli_schedule.h"
     }
   ]
 }

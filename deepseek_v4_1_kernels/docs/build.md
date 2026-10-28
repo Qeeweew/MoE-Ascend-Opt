@@ -36,7 +36,7 @@ cmake --build deepseek_v4_1_kernels/build/cmake --parallel 2
 编译、链接或源码一致性检查失败时，保持原发布。历史版本不自动删除。
 升级CANN或Torch工具链后使用`--force`完整重建。
 
-扩展直接链接 Engram、QLI/host schedule、RoPE/quant/cache scatter、Compressor、
+扩展直接链接 Engram、QLI、RoPE/quant/cache scatter、Compressor、
 mHC Sinkhorn、Router、CED、FP8 解码、DSpark schedule 与 MXFP4 prefill。
 MoE 的 gather/GEMM/activate/GEMM/scatter 整专家提交也在扩展内部，直接调用链接的 kernel。
 已移除 Ascend C draft-window，保留 AscendFlow 实现与独立 CPU 参考。

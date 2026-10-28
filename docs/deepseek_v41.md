@@ -12,6 +12,39 @@
 - 默认 prefill chunk=32768，Radix 开启；DSpark target/draft NPU Graph 捕获 batch 1..8。
 - CED 默认在启动脚本中开启；encoder replay 尚未实现，显式请求会在加载前拒绝。
 
+DSpark 的 QLI 按 `blockIdx` 和设备上的实时 Cu/长度划分 query 块，不再生成或上传
+CPU 分核表。串行 Indexer 层按压缩比例/candidate 模式复用3个计划，并直接绑定
+backend 的稳定设备元数据。Target/draft 的固定形状元数据在 Graph 内生成，
+图外仅更新设备输入；页表直接收集所需 request/page，避免整表跨步切片拷贝。
+两个 backend 均声明无需 decode 的 CPU 长度镜像，复用上游 FutureMap 的设备中继；
+CPU 保留的预留长度只用作 KV 分配上界，不作为实际 attention 长度。
+静态 greedy verify 复用上游 epilogue，将接受判断、C1/C2 accepted-prefix 提交及
+draft KV 注入捕获进 target Graph。采样或 grammar 不符合折叠条件时保留上游语义，
+C1/C2 提交使用设备接受长度和独立小 Graph，不阻塞回读 CPU。
+Padding 不提交，bonus 不计入已验证前缀；设备输入的提交错误由 compressor status 返回。
+启动脚本和独立补丁均开启上游 `SGLANG_ENABLE_WAR_BARRIER`，使 schedule stream 上的
+请求释放/状态清理等待 forward stream 的共享状态读取；该等待不阻塞主机线程。
+上述元数据、C1/C2 与三层 draft KV 写入已通过独立更新输入 Graph 验证。
+CED 入场匹配不再保留 FULL-only 命中的旧 SWA 分支边界：私有窗口在请求结束时
+按完整前缀插入，避免截到已经没有 SWA 窗口的内部节点。
+
+2026-10-28，单 NPU0、CPU NUMA TP4×20、DSpark block=5、32K chunk、Graph/CED/Radix
+开启，固定短文本、greedy、`ignore_eos=true`、生成64 token，三次中值与当天已有基线对照：
+
+| 客户端指标 | 已有基线 | 本轮 |
+|---|---:|---:|
+| TTFT | 648.44 ms | 519.47 ms |
+| 完整请求耗时 | 3.17864 s | 2.87173 s |
+| Decode 吞吐 | 24.8863 token/s | 26.6206 token/s（+6.97%） |
+
+三次输出 token ID、16次 verify、平均接受长度4.0均与基线一致；没有重启基线服务做A/B。
+40个HTTP请求通过，包括6/8并发、16个交错完成/slot复用请求、正常EOS、采样、
+2048-token重复prompt，以及2176-token请求命中2048-token前缀。
+缓存冷/热输出token一致，selected logprob差值小于0.02。
+这仍是有限请求回归，不代表任务质量或一般跨batch数值一致性验收；本轮未重新采集完整profiling，
+不能将旧trace的耗时占比当作当前版本数据。原始日志与结果保存在忽略的
+`deepseek_v4_1_kernels/runs/decode_overlap_20261028/`。
+
 ## 安装与离线准备
 
 Python 环境需要已有 Torch-NPU、SGLang、CANN 9.1，以及本地 AscendFlow worktree。

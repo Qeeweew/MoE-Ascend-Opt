@@ -1,8 +1,9 @@
 """910B INT8 query/key lightning indexer. No registration or implicit build.
 
-The plan owns page tables, schedule, scratch and fixed-address outputs. CPU
-sequence metadata is updated explicitly outside capture; only ``run`` belongs
-inside a Graph. Keep the plan and captured input tensors alive with the Graph.
+The plan owns scratch and fixed-address outputs. It can upload CPU sequence
+metadata or borrow the serving backend's live device tensors. Query ranges
+are derived inside the kernel; there is no host scheduling table. Keep the
+plan and captured input tensors alive with the Graph.
 """
 
 from __future__ import annotations
@@ -95,7 +96,6 @@ class QLIPlan:
             raise ValueError(f"cores must be in 1..{min(available, 36)}")
         self._library = load_library(native_library_path(directory=library_dir))
         self._launch = self._library.qli
-        self._metadata = self._library.qli_metadata
         self._pages_shape = tuple(_cpu_i32(pages, "pages").shape)
         if len(self._pages_shape) != 2 or self._pages_shape[1] == 0:
             raise ValueError("pages must have shape [requests, positive page capacity]")
@@ -106,15 +106,33 @@ class QLIPlan:
         self.rows = int(initial_cu[-1])
         if self.rows < 0:
             raise ValueError("negative query rows")
-        self.cu_q = torch.empty(
-            (self.batch + 1,), dtype=torch.int32, device=self.device
-        )
-        self.lengths = torch.empty((self.batch,), dtype=torch.int32, device=self.device)
-        self.residual = torch.empty_like(self.lengths)
-        self.pages = torch.empty(
-            self._pages_shape, dtype=torch.int32, device=self.device
-        )
-        self.metadata = torch.empty((1024,), dtype=torch.int32, device=self.device)
+        # Keep captured addresses fixed while uploading all sequence metadata
+        # in one transfer. Align each view to 128 bytes for the native ABI.
+        shapes = {
+            "cu_q": (self.batch + 1,),
+            "lengths": (self.batch,),
+            "residual": (self.batch,),
+            "pages": self._pages_shape,
+        }
+        offsets, size = {}, 0
+        for name, shape in shapes.items():
+            size = (size + 31) // 32 * 32
+            count = 1
+            for dimension in shape:
+                count *= dimension
+            offsets[name] = (size, count)
+            size += count
+        self._upload_cpu = torch.zeros(size, dtype=torch.int32, pin_memory=True)
+        self._upload_npu = torch.empty(size, dtype=torch.int32, device=self.device)
+        self._host_metadata = {}
+        for name, shape in shapes.items():
+            begin, count = offsets[name]
+            self._host_metadata[name] = self._upload_cpu[
+                begin : begin + count
+            ].view(shape)
+            setattr(self, name, self._upload_npu[begin : begin + count].view(shape))
+        self._control_size = offsets["pages"][0]
+        self._bound_metadata = False
         self.indices = torch.empty(
             (self.rows, 512), dtype=torch.int32, device=self.device
         )
@@ -157,14 +175,16 @@ class QLIPlan:
     def update(self, cu_q, lengths, *, residual=None, pages=None):
         """Copy CPU metadata to stable NPU storage, outside capture.
 
-        Copies are blocking on the calling stream. No temporary pinned-buffer
-        lifetime is exposed. All previous runs/replays reading this metadata
+        One packed copy is blocking on the calling stream. The plan owns its
+        pinned staging buffer. All previous runs/replays reading this metadata
         must have completed before this call. Synchronization between
         independent streams is the caller's job; no global sync is inserted.
         ``rows`` and request count stay fixed; request row partitions may change.
         """
         if torch.npu.is_current_stream_capturing():
             raise RuntimeError("update metadata outside Graph capture")
+        if self._bound_metadata:
+            raise RuntimeError("bound device metadata must be updated by its owner")
         cu = _cpu_i32(cu_q, "cu_q")
         kl = _cpu_i32(lengths, "lengths")
         rs = (
@@ -201,9 +221,6 @@ class QLIPlan:
             if bool((row < 0).any()):
                 raise ValueError("negative physical page ID in used table")
             used.extend(row.tolist())
-        md = torch.zeros((1024,), dtype=torch.int32)
-        if self.batch and self.rows:
-            self._metadata(self.batch, self.cores, cu, kl, rs, self.ratio, md)
         self._max_page = max(used, default=-1)
         self._pages_cpu = pg.clone()
         self._lengths_cpu, self._cu_cpu, self._residual_cpu = (
@@ -214,16 +231,43 @@ class QLIPlan:
         self._config.s2Size = int(kl.max()) if self.batch else 0
         self._config.s1Size = int((cu[1:] - cu[:-1]).max()) if self.batch else 0
         self._config.maxSeqlenQ = self._config.s1Size
-        copies = [
-            (self.cu_q, cu),
-            (self.lengths, kl),
-            (self.residual, rs),
-            (self.metadata, md),
-        ]
+        for name, value in (("cu_q", cu), ("lengths", kl), ("residual", rs)):
+            self._host_metadata[name].copy_(value)
         if pages is not None:
-            copies.append((self.pages, pg))
-        for dst, src in copies:
-            dst.copy_(src, non_blocking=False)
+            self._host_metadata["pages"].copy_(pg)
+        count = self._upload_cpu.numel() if pages is not None else self._control_size
+        self._upload_npu[:count].copy_(self._upload_cpu[:count], non_blocking=False)
+
+    def bind_metadata(self, cu_q, lengths, pages, *, residual, page_count):
+        """Use caller-owned device metadata, without host reads or a schedule.
+
+        Bind before capture and keep these tensors alive with the plan. The
+        owner updates them in stream order and guarantees valid Cu, causal
+        lengths, residuals and page IDs in [0, page_count). No data-dependent
+        host validation is performed; the serving allocator owns those bounds.
+        """
+        if torch.npu.is_current_stream_capturing() or self._last_inputs:
+            raise RuntimeError("bind device metadata before Graph capture")
+        if type(page_count) is not int or page_count < 1:
+            raise ValueError("page_count must be positive")
+        for value, shape, name in (
+            (cu_q, (self.batch + 1,), "cu_q"),
+            (lengths, (self.batch,), "lengths"),
+            (residual, (self.batch,), "residual"),
+            (pages, self._pages_shape, "pages"),
+        ):
+            if (
+                value.device != self.device
+                or value.dtype != torch.int32
+                or tuple(value.shape) != shape
+                or not value.is_contiguous()
+            ):
+                raise ValueError(
+                    f"{name} must be contiguous INT32 {shape} on {self.device}"
+                )
+        self.cu_q, self.lengths, self.residual, self.pages = cu_q, lengths, residual, pages
+        self._max_page = page_count - 1
+        self._bound_metadata = True
 
     def run(
         self,
@@ -321,7 +365,6 @@ class QLIPlan:
             self.lengths,
             self.residual,
             self.pages,
-            self.metadata,
             candidates,
             self.workspace,
         )
@@ -348,7 +391,6 @@ class QLIPlan:
             self.lengths,
             self.residual,
             self.pages,
-            self.metadata,
             candidates,
             output,
             candidate_output,

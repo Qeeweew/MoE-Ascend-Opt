@@ -23,7 +23,7 @@ class DSV41DraftBackend(AttentionBackend):
 
     data_type = kv_cache_dtype = torch.bfloat16
     supports_ragged_verify_graph = False
-    needs_cpu_seq_lens = True
+    needs_cpu_seq_lens = False
     attn_backend_list = None
     forward_metadata = None
     kv_index_translator = None
@@ -56,6 +56,7 @@ class DSV41DraftBackend(AttentionBackend):
             )
         )
         self.max_seq = ((runner.model_config.context_len + 127) // 128) * 128
+        self.page_columns = torch.arange(0, self.max_seq, 128, device=self.device)
         self.buckets = {}
 
     def init_cuda_graph_state(self, max_bs, max_num_tokens):
@@ -71,9 +72,36 @@ class DSV41DraftBackend(AttentionBackend):
 
     def init_forward_metadata(self, fb):
         self.init_forward_metadata_out_graph(fb)
+        self.init_forward_metadata_in_graph(fb)
 
     def init_forward_metadata_in_graph(self, fb):
-        pass
+        if fb.forward_mode.is_idle():
+            return
+        meta = self.forward_metadata
+        batch, block = meta.batch, meta.block
+        requests = meta.requests[:batch]
+        live = requests > 0
+        cu = torch.arange(batch + 1, device=self.device, dtype=torch.int32) * block
+        meta.cu[: batch + 1].copy_(cu)
+        meta.cu[batch + 1 :].fill_(meta.rows)
+        meta.lengths.zero_()
+        meta.lengths[:batch].copy_((meta.prefix[:batch] + block).int() * live.int())
+        meta.routed_rows.copy_((live.int().sum() * block).reshape(1))
+        token_table = self.req_pool.req_to_token
+        page_indices = (
+            requests[:, None] * token_table.shape[1] + self.page_columns[None, :]
+        )
+        full = (
+            token_table.view(-1).index_select(0, page_indices.flatten()).view(batch, -1)
+        )
+        pages = (self.pool.translate_loc_from_full_to_swa(full.long()) // 128).int()
+        meta.table.zero_()
+        meta.table[:batch].copy_(torch.where(live[:, None], pages, 0))
+        valid = (meta.full_slots >= 0) & live.repeat_interleave(block)
+        translated = self.pool.translate_loc_from_full_to_swa(
+            meta.full_slots.clamp_min(0)
+        )
+        meta.slots.copy_(torch.where(valid, translated, -1))
 
     def _bucket(self, rows):
         from deepseek_v4_1_kernels.ops import DraftAttention, DraftWindow
@@ -93,6 +121,9 @@ class DSV41DraftBackend(AttentionBackend):
                 lengths=empty((self.capacity,), torch.int32),
                 table=empty((self.capacity, self.max_seq // 128), torch.int32),
                 slots=empty((rows,), torch.int64),
+                full_slots=empty((rows,), torch.int64),
+                requests=empty((self.capacity,), torch.int64),
+                prefix=empty((self.capacity,), torch.int64),
                 routed_rows=empty((1,), torch.int32),
                 gather=DraftWindow(
                     self.runtime,
@@ -133,39 +164,16 @@ class DSV41DraftBackend(AttentionBackend):
                 "DSpark draft cache locations do not cover real query rows"
             )
         meta = self._bucket(rows)
-        cu = torch.arange(batch + 1, dtype=torch.int32, device="cpu") * block
-        meta.cu.copy_(torch.cat((cu, cu[-1:].expand(self.capacity - batch))))
-        # DSpark supplies prefix-only device seq_lens, but seq_lens_cpu already
-        # includes every query row. The gather must see the complete draft block.
-        meta.lengths.zero_()
-        meta.table.zero_()
-        meta.slots.fill_(-1)
-        meta.routed_rows.zero_()
+        meta.batch, meta.block, meta.rows = batch, block, rows
+        meta.requests.zero_()
+        meta.prefix.zero_()
+        meta.full_slots.fill_(-1)
         if raw_batch:
-            if fb.seq_lens_cpu is not None:
-                if fb.seq_lens_cpu.numel() < raw_batch:
-                    raise ValueError(
-                        "DSpark draft CPU lengths do not cover real requests"
-                    )
-                lengths = fb.seq_lens_cpu[:raw_batch].to(dtype=torch.int32)
-            else:
-                lengths = fb.seq_lens[:raw_batch].to(dtype=torch.int32) + block
-            requests = fb.req_pool_indices[:raw_batch].long()
-            # Request row zero is reserved for Graph capture/padding. Never
-            # scatter its synthetic queries into physical cache slot zero.
-            live = requests > 0
-            meta.routed_rows.copy_((live.int().sum() * block).reshape(1))
-            meta.lengths[:raw_batch].copy_(lengths)
-            meta.lengths[:raw_batch].mul_(live.int())
-            full = self.req_pool.req_to_token[
-                requests.clamp_min(0), : self.max_seq : 128
-            ]
-            pages = (self.pool.translate_loc_from_full_to_swa(full.long()) // 128).int()
-            meta.table[:raw_batch].copy_(torch.where(live[:, None], pages, 0))
-            slots = fb.out_cache_loc[:real_rows].long()
-            translated = self.pool.translate_loc_from_full_to_swa(slots.clamp_min(0))
-            valid = (slots >= 0) & live.repeat_interleave(block)
-            meta.slots[:real_rows].copy_(torch.where(valid, translated, -1))
+            meta.requests[:raw_batch].copy_(fb.req_pool_indices[:raw_batch])
+            meta.prefix[:raw_batch].copy_(
+                fb.positions.view(batch, block)[:raw_batch, 0]
+            )
+            meta.full_slots[:real_rows].copy_(fb.out_cache_loc[:real_rows])
         self.forward_metadata = meta
 
     def get_swa_out_cache_loc(self, forward_batch):

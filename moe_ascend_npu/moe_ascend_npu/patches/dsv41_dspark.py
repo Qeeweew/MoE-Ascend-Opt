@@ -30,12 +30,75 @@ def _schedule(device, stream, rows, gamma, maximum):
     return operator, survival, output
 
 
-def _target_state_commit(backend, lengths):
+def _target_state_commit(backend, lengths, *, folded=False):
     commit = getattr(backend, "commit_after_verify", None)
     if commit is not None:
-        commit(lengths.to(torch.int32).contiguous())
+        if folded:
+            commit(lengths, folded=True)
+        else:
+            commit(lengths.to(torch.int32).contiguous())
         return
     raise RuntimeError("910B V4.1 target backend is missing commit_after_verify")
+
+
+def _install_verify_epilogue(worker):
+    """Use SGLang's static epilogue and its ordinary eligibility/fallback rules."""
+    from sglang.srt.runtime_context import get_exec, get_parallel
+    from sglang.srt.speculative.dspark_components.dspark_verify import (
+        CommitInjectCtx,
+        DsparkVerifyEpilogue,
+    )
+
+    if (
+        not worker._hosts_draft
+        or torch.device(worker.device).type != "npu"
+        or not worker._verify_executor._target_is_dsv41
+        or worker._verify_epilogue is not None
+        or worker._verify_planner.mode_value != "static"
+        or not worker._decode_graph_allowed
+        or not worker._draft_is_moe
+        or get_parallel().attn_dp_enabled
+        or get_parallel().pp_size != 1
+    ):
+        return
+
+    class VerifyEpilogue(DsparkVerifyEpilogue):
+        commits_target_state = True
+
+        def _accept(self, **kwargs):
+            from moe_ascend_npu.patches.dsv41_verify import _commit_sources
+
+            commit_lens = super()._accept(**kwargs)
+            meta = worker.model_runner.attn_backend.forward_metadata
+            # The upstream gate disables graph side effects for eager sampling
+            # and grammar steps. Dummy requests must not commit any payload.
+            commit_lens.mul_((meta.verify_requests != 0).int())
+            meta.verify_commit_lens.copy_(commit_lens * self.inject_gate_buf)
+            _commit_sources(meta)
+            return commit_lens
+
+    epilogue = VerifyEpilogue(
+        max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
+        verify_num_draft_tokens=worker.verify_num_draft_tokens,
+        device=worker.device,
+        tp_sync=worker._tp_sync,
+        fused_argmax=True,
+        simulated_correct_len=worker._simulated_correct_len,
+        commit_ctx=CommitInjectCtx(
+            draft_model=worker.draft_model,
+            block_pos_offsets=worker._block_pos_offsets,
+            resolve_pool=lambda: worker.draft_model_runner.token_to_kv_pool,
+            resolve_req_to_token=lambda: (
+                worker.model_runner.req_to_token_pool.req_to_token
+            ),
+            kv_injector=worker._kv_injector,
+        ),
+    )
+    worker._verify_epilogue = worker._verify_executor.verify_epilogue = epilogue
+    worker.model_runner.capture_tail_hooks.append(epilogue.capture_hook)
+    logger.info(
+        "V4.1 DSpark: capture accept, C1/C2 commit and draft KV injection in target Graph"
+    )
 
 
 def apply():
@@ -51,6 +114,7 @@ def apply():
     from sglang.srt.speculative.dspark_components.dspark_verify import (
         TargetVerifyExecutor,
     )
+    from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 
     if getattr(TargetVerifyExecutor.accept_and_finalize, "_dsv41_commits", False):
         return
@@ -58,6 +122,7 @@ def apply():
     original_accept = TargetVerifyExecutor.accept_and_finalize
     original_markov = MarkovSampleStep.execute
     original_greedy = MarkovGreedyStep.execute
+    original_worker_init = DSparkWorkerV2.__init__
 
     def markov(cls, **kwargs):
         if kwargs["base_logits"].device.type == "npu":
@@ -101,14 +166,25 @@ def apply():
             # Includes the verified anchor and accepted draft prefix (1..6),
             # excludes the sampled bonus. SGLang commits Engram history using
             # exactly this tensor immediately after this method returns.
-            _target_state_commit(self.model_runner.attn_backend, result.commit_lens)
+            _target_state_commit(
+                self.model_runner.attn_backend,
+                result.commit_lens,
+                folded=kwargs.get("folded_accept", False)
+                and getattr(self.verify_epilogue, "commits_target_state", False),
+            )
         return result
+
+    @wraps(original_worker_init)
+    def worker_init(self, *args, **kwargs):
+        original_worker_init(self, *args, **kwargs)
+        _install_verify_epilogue(self)
 
     accept._dsv41_commits = True
     MarkovSampleStep.execute = classmethod(markov)
     MarkovGreedyStep.execute = classmethod(greedy)
     ScheduleVerifyLensTopk.execute = classmethod(schedule)
     TargetVerifyExecutor.accept_and_finalize = accept
+    DSparkWorkerV2.__init__ = worker_init
     logger.info(
         "V4.1 DSpark: Torch-NPU Markov sampling, native budget scheduling and target-state commit"
     )

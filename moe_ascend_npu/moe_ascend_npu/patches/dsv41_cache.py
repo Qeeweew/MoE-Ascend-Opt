@@ -380,7 +380,12 @@ def _patch_radix_components():
             + initial
             - result.device_prefix_len
         )
-        return result
+        # A FULL-only hit can advertise a repair boundary beyond its reusable
+        # SWA prefix. CED recomputes only the prompt's trailing window and keeps
+        # it private until finish; it cannot repair that earlier boundary.
+        # Let final insertion use the complete owned prefix instead of
+        # truncating it to an internal node with no live SWA window.
+        return result._replace(swa_branching_seqlen=None)
 
     def fast(self):
         pool = self.token_to_kv_pool_allocator.get_kvcache()
@@ -390,6 +395,8 @@ def _patch_radix_components():
 
     def checkpoint(self, req, *, up_to, **kwargs):
         pool = self.token_to_kv_pool_allocator.get_kvcache()
+        if getattr(pool, "_dsv41_ced_coverage", None) is not None:
+            req.swa_branching_seqlen = None
         if (
             getattr(pool, "_dsv41_ced_coverage", None) is not None
             and not req.finished()

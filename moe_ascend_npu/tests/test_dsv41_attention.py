@@ -42,6 +42,11 @@ def workspace_case(config):
     pool = SimpleNamespace(
         register_request_state_owner=lambda owner: None,
         get_swa_buffer=lambda layer: cache,
+        index_pools={
+            r: SimpleNamespace(index_k_buffer=[
+                torch.empty((2, 128 // r, 128), dtype=torch.int8, device="npu")
+            ]) for r in (1, 2)
+        },
     )
     backend = DSV41AttentionBackend(
         SimpleNamespace(
@@ -256,6 +261,7 @@ def main():
     mqa_errors = []
     cpu_state = {}
     actual_index = {}
+    actual_indices = {}
     layers = (
         []
         if options.actual_mqa
@@ -277,7 +283,12 @@ def main():
         attn_tp_rank=0,
         attn_tp_group=None,
     ):
-        for number in (0, 2, 20, 24) if options.actual_mqa else (2, 20, 24):
+        layer_ids = (
+            (0, 2, 8, 20, 24, 28)
+            if options.verify
+            else (0, 2, 20, 24) if options.actual_mqa else (2, 20, 24)
+        )
+        for number in layer_ids:
             ratio = config.compress_ratios[number]
             if options.actual_mqa:
                 from sglang.srt.model_loader.utils import set_default_torch_dtype
@@ -386,6 +397,7 @@ def main():
     sinks = torch.randn(64).npu()
 
     def run(fb, values):
+        backend.init_forward_metadata_in_graph(fb)
         x, ql, q, main_k = values
         outputs = []
         with (
@@ -423,6 +435,12 @@ def main():
                             compress_ratio=layer.compress_ratio,
                             attn_sink=sinks,
                         )
+                    )
+                if layer.indexer is not None:
+                    # Later layers reuse the same QLI output/workspace. Keep
+                    # a per-layer snapshot for the independent CPU oracle.
+                    actual_indices[layer.layer_id] = (
+                        backend.forward_metadata.plans[layer.layer_id].indices.clone()
                     )
         return outputs
 
@@ -644,7 +662,7 @@ def main():
                 mode=mode,
                 candidates=candidates,
             )
-            qli_compare(plan.indices, scores, valid)
+            qli_compare(actual_indices[number], scores, valid)
             if mode == "source":
                 candidates = plan.candidate_out.cpu()
                 torch.testing.assert_close(candidates, expected_candidates)
@@ -652,7 +670,7 @@ def main():
                 q,
                 pool.get_swa_buffer(number).cpu(),
                 pool.get_key_buffer(number).cpu(),
-                plan.indices.cpu().unsqueeze(1),
+                actual_indices[number].cpu().unsqueeze(1),
                 meta.table[: fb.batch_size].cpu(),
                 meta.compressed_table[: fb.batch_size].cpu(),
                 cu,
@@ -700,7 +718,7 @@ def main():
             )
 
             def update_verify():
-                fb.seq_lens_cpu.copy_((prefix + 6).int())
+                fb.seq_lens_cpu = (prefix + 6).int()
                 fb.seq_lens.copy_(fb.seq_lens_cpu)
                 fb.positions.copy_(
                     (prefix[:, None] + torch.arange(6)[None, :]).flatten()
@@ -720,6 +738,9 @@ def main():
                 backend.init_forward_metadata(fb)
 
             update_verify()
+            assert backend.forward_metadata.plans[2] is backend.forward_metadata.plans[8]
+            assert backend.forward_metadata.plans[24] is backend.forward_metadata.plans[28]
+            assert backend.forward_metadata.plans[20] is not backend.forward_metadata.plans[24]
             value = inputs(48)
             stream = torch.npu.Stream()
 
@@ -758,11 +779,17 @@ def main():
                 [6, 6, 6, 6, 6, 6, 6, 0],
                 [1, 2, 3, 4, 5, 6, 1, 0],
                 [6, 5, 4, 3, 2, 1, 6, 0],
+                [0, 1, 2, 3, 4, 5, 6, 0],
             )
+            commit_graph = None
             for turn, counts in enumerate(accept_cases):
                 for dst, src in zip(value, inputs(48)):
                     dst.copy_(src)
                 update_verify()
+                if turn % 2:
+                    fb.seq_lens_cpu = None
+                    info.live_seq_lens_cpu = None
+                    backend.init_forward_metadata(fb)
                 before = snapshot()
                 torch.npu.synchronize()
                 graph.replay()
@@ -770,6 +797,9 @@ def main():
                 unchanged(before)
                 accepted = torch.tensor(counts, dtype=torch.int32, device="npu")
                 statuses = backend.commit_after_verify(accepted, requests)
+                if commit_graph is None:
+                    commit_graph = backend.forward_metadata.commit_graph
+                assert backend.forward_metadata.commit_graph is commit_graph
                 torch.npu.synchronize()
                 assert all(
                     bool((status.cpu() == 0).all()) for status in statuses.values()
@@ -810,7 +840,7 @@ def main():
             unchanged(before)
             try:
                 backend.commit_after_verify(
-                    torch.full((7,), 7, dtype=torch.int32, device="npu")
+                    torch.full((7,), 7, dtype=torch.int32, device="cpu")
                 )
                 raise AssertionError(
                     "sampled bonus was accepted as a seventh verified input"
@@ -832,7 +862,7 @@ def main():
                         "rows": 48,
                         "accepted_inputs": accept_cases,
                         "phases": phases,
-                        "layers": [0, 2, 20, 24],
+                        "layers": list(layer_ids),
                         "max_relative_l2": max(v["relative_l2"] for v in mqa_errors),
                     }
                 )

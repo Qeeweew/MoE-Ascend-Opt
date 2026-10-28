@@ -8,16 +8,12 @@ included because its root license differs from these files' explicit notices.
 
 No kernel arithmetic changes have been made. The standalone `../../qli.asc`
 imports the upstream tiling name and supplies EVENT_ID4/5 only to CANN's host
-compilation shim. The device event IDs and arithmetic are unchanged. It also
-intercepts the all-empty-K path: upstream ProcessInvalid() sizes TND output as
-B*maxQ and leaves candidate output uninitialized. The standalone wrapper fills
-exactly cu_q[B] rows of indices/candidates, avoiding an overflow for variable
-query lengths. The branch reads device metadata so Graph0/nonzero transitions
-remain correct. No vendor header needs a patch for this fix.
+compilation shim. The device event IDs and arithmetic are unchanged.
 
-`../../qli_schedule.{h,cpp}` derives the upstream AICPU metadata scheduler into
-a plain host C++ function. Changes are removal of framework contexts/attribute
-parsing and the thin Tensor stub; Generate() supplies 910B/TND/paged-K/H32/D128,
-causal mask, ratio1/2 and supportFd=false directly. The original scheduling
-methods remain. No A5 kernel, general layout dispatcher or ACLNN registration
-is copied. Provenance for the derived scheduler is in SOURCE.json.
+The local `DirectQli` adapter sets protected query-tile ranges from blockIdx
+and live device Cu/lengths/residuals before invoking the upstream Init with a
+null metadata pointer. No CPU scheduling table is built or uploaded. 910B
+keeps supportFd=false, so complete K reductions remain local to a Cube group.
+Empty-K requests use the per-request clear path, which fills their actual TND
+rows and candidate output; it avoids the all-empty B*maxQ fallback. No vendor
+header is modified, and no A5 dispatcher or ACLNN registration is copied.

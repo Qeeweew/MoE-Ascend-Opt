@@ -36,41 +36,48 @@ def _metadata(self, fb, in_capture=False):
         meta.verify_commit_lens = torch.empty(
             batch, dtype=torch.int32, device=self.device
         )
+        meta.verify_requests = torch.empty(batch, dtype=torch.int64, device=self.device)
         meta.verify_generation = 0
         meta.verify_committed_generation = -1
     meta.verify_generation += 1
-    # DFlashVerifyInput.live_seq_lens_cpu is the committed prefix. With the
-    # ordinary backend interface, DSpark expands fb.seq_lens_cpu by verify_w
-    # before ForwardBatch.init_new. Captured dummy requests use prefix zero.
-    live = getattr(info, "live_seq_lens_cpu", None)
-    lengths = fb.seq_lens_cpu[:batch].to(device="cpu", dtype=torch.int32)
-    prefix = (
-        live[:batch].to(device="cpu", dtype=torch.int64).clone()
-        if live is not None
-        else (lengths.long() - width).clamp_min(0)
-    )
-    if prefix.numel() < batch:
-        prefix = torch.cat((prefix, prefix.new_zeros(batch - prefix.numel())))
-    requests = fb.req_pool_indices[:batch].to(device="cpu", dtype=torch.int64)
-    if self.invalid_requests.intersection(requests.tolist()):
-        raise RuntimeError(
-            "V4.1 request state is invalid after a failed CED forward; release the request slot"
-        )
-    dummy = requests == 0
-    prefix[dummy] = 0
-    if bool((prefix < 0).any()) or bool((prefix + width > self.max_seq).any()):
-        raise ValueError("DSpark verify window exceeds deployment page-table capacity")
-    for request, start in zip(requests.tolist(), prefix.tolist()):
-        if request and start % 2 and self.request_prefixes.get(request) != start:
-            raise ValueError(
-                "odd target-verify prefix requires the committed C2 pending row"
+    if self.invalid_requests:
+        requests = fb.req_pool_indices[:batch].cpu().tolist()
+        if self.invalid_requests.intersection(requests):
+            raise RuntimeError(
+                "release V4.1 request slots invalidated by a failed CED forward"
             )
+    # Replay's view retains the unpadded locations. Stage only this input;
+    # requests and positions already live in the runner's static buffers.
+    meta.full_slots.zero_()
+    slots = fb.out_cache_loc[:rows]
+    meta.full_slots[: slots.numel()].copy_(slots)
+    meta.verify_requests.copy_(fb.req_pool_indices[:batch])
+    meta.starts.copy_(fb.positions.view(batch, width)[:, 0])
+    meta.verify_width = width
+    self.forward_metadata = self._dsv41_verify_meta = meta
+    if self.ced_enabled:
+        self.tail_forward_metadata = None
+        self._ced_pending = None
+        # Allocator free/remap already invalidates CED coverage. Verify only
+        # writes the reserved suffix, whose coverage has never been published.
+
+
+def _metadata_in_graph(self, fb):
+    meta = self.forward_metadata
+    batch, width = meta.batch, meta.verify_width
+    requests = meta.verify_requests
+    live = requests != 0
+    # Positions are authoritative for both upstream prefix-only seq_lens and
+    # standalone expanded-length batches. They also avoid a CPU length mirror.
+    prefix = torch.where(live, meta.starts, 0)
     total = (prefix + width).int()
-    cu = torch.arange(batch + 1, dtype=torch.int32, device="cpu") * width
-    full_pages = self.req_pool.req_to_token[:, : self.max_seq : 128][
-        fb.req_pool_indices[:batch].long()
-    ]
-    pages = (full_pages // 128).to(device="cpu", dtype=torch.int32).contiguous()
+    cu = torch.arange(batch + 1, dtype=torch.int32, device=self.device) * width
+    token_table = self.req_pool.req_to_token
+    page_indices = requests[:, None] * token_table.shape[1] + self.page_columns[None, :]
+    full_pages = (
+        token_table.view(-1).index_select(0, page_indices.flatten()).view(batch, -1)
+    )
+    pages = (full_pages // 128).int()
     swa_pages = (
         self.pool.translate_loc_from_full_to_swa(full_pages.long()) // 128
     ).int()
@@ -81,36 +88,20 @@ def _metadata(self, fb, in_capture=False):
     meta.cu.copy_(torch.cat((cu, cu[-1:].expand(meta.b - batch))))
     meta.lengths.copy_(pad(total))
     state_ids = torch.where(
-        dummy, self.pool.num_req_slots + torch.arange(batch, device="cpu"), requests
+        live,
+        requests,
+        self.pool.num_req_slots + torch.arange(batch, device=self.device),
     )
     meta.requests.copy_(state_ids.int())
-    meta.accepted.copy_(torch.where(dummy, 0, width).int())
+    meta.accepted.copy_(live.int() * width)
     meta.starts.copy_(prefix)
     meta.table.copy_(pad(swa_pages))
     meta.compressed_table.copy_(pad(pages))
-    # NPU replay_fb_view pads requests/input rows but retains the original
-    # live out_cache_loc. Copy into the bucket's stable full-width storage.
-    live_slots = fb.out_cache_loc[:rows].long()
-    meta.full_slots.zero_()
-    meta.full_slots[: live_slots.numel()].copy_(live_slots)
     meta.swa_slots.copy_(self.pool.translate_loc_from_full_to_swa(meta.full_slots))
-    meta.verify_token_mask.copy_((~dummy).repeat_interleave(width))
-    meta.verify_prefix_cpu = prefix
-    meta.verify_requests_cpu = requests
-    meta.verify_width = width
+    meta.verify_token_mask.copy_(live.repeat_interleave(width))
     for ratio in (1, 2):
         meta.cmp_lengths[ratio].copy_(pad(total // ratio))
         meta.residual[ratio].copy_(pad(total % ratio))
-    for layer, plan in meta.plans.items():
-        ratio = self.config.compress_ratios[layer]
-        plan.update(cu, total // ratio, pages=pages, residual=total % ratio)
-        plan._config.s2Size = self.max_seq // ratio
-        plan._config.s1Size = plan._config.maxSeqlenQ = rows
-    self.forward_metadata = self._dsv41_verify_meta = meta
-    if self.ced_enabled:
-        self.tail_forward_metadata = None
-        self._ced_pending = None
-        self.pool._dsv41_ced_coverage.invalidate(meta.full_slots)
 
 
 def _record(self, layer, source):
@@ -223,12 +214,50 @@ def _sources(self, *, layer, x, q_lora, positions, forward_batch):
         meta.indices[ratio][: meta.rows, 0].copy_(indices)
 
 
-def _commit(self, commit_lens, req_pool_indices=None):
+def _commit_sources(meta):
+    requests = meta.requests.long()
+    for record in meta.verify_sources.values():
+        record.source.state.committed_lengths[requests] = meta.starts
+        record.source.commit(
+            record.provisional,
+            meta.verify_commit_lens,
+            positions=record.committed_positions,
+            rope_positions=record.committed_rope,
+            status=record.status,
+        )
+
+
+def _commit_graph(meta, device):
+    """Capture once per verify bucket, using a zero-length warmup commit.
+
+    Zero accepts leave pending payloads untouched. Prefix lengths are seeded
+    exactly as in an ordinary commit; live accepts are uploaded after capture.
+    Provisional objects are replaced on each forward, but all their tensors
+    and every source state have bucket-owned stable addresses.
+    """
+    sources = tuple(meta.verify_sources)
+    if getattr(meta, "commit_graph_sources", None) != sources:
+        meta.verify_commit_lens.zero_()
+        stream = torch.npu.Stream(device=device)
+        stream.wait_stream(torch.npu.current_stream(device))
+        with torch.npu.stream(stream):
+            _commit_sources(meta)
+        stream.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=stream):
+            _commit_sources(meta)
+        stream.synchronize()
+        meta.commit_graph, meta.commit_graph_sources = graph, sources
+    return meta.commit_graph
+
+
+def _commit(self, commit_lens, req_pool_indices=None, *, folded=False):
     """Publish verified input prefix, including anchor and excluding bonus.
 
-    Called after sampling and before the next model forward, outside capture.
-    The sampler may pass only its live requests; captured padding gets zero.
-    Returned status tensors can be checked at the scheduling boundary.
+    Device accepts never round-trip through the host. Device value/order errors
+    are reported in the compressor status, checked at a result boundary; CPU
+    inputs can be validated immediately. ``folded`` accounts for a commit
+    already recorded in the target epilogue, without submitting it twice.
     """
     if torch.npu.is_current_stream_capturing():
         raise RuntimeError("DSpark acceptance commit runs outside target Graph capture")
@@ -237,45 +266,31 @@ def _commit(self, commit_lens, req_pool_indices=None):
         raise RuntimeError("no target-verify metadata is available to commit")
     if meta.verify_committed_generation == meta.verify_generation:
         raise RuntimeError("target-verify state was already committed")
-    counts = commit_lens.detach().to(device="cpu", dtype=torch.int32).flatten()
-    if counts.numel() > meta.batch or bool(
-        ((counts < 0) | (counts > meta.verify_width)).any()
+    counts = commit_lens.detach().flatten()
+    if counts.numel() > meta.batch or (
+        counts.device.type == "cpu"
+        and bool(((counts < 0) | (counts > meta.verify_width)).any())
     ):
         raise ValueError(
             "commit_lens must count 0..6 verified inputs, never the sampled bonus"
         )
-    accepted = torch.zeros(meta.batch, dtype=torch.int32, device="cpu")
-    accepted[: counts.numel()] = counts
-    accepted[meta.verify_requests_cpu == 0] = 0
-    if req_pool_indices is not None:
-        request_ids = (
-            req_pool_indices.detach().to(device="cpu", dtype=torch.int64).flatten()
-        )
-        if not torch.equal(
-            request_ids, meta.verify_requests_cpu[: request_ids.numel()]
-        ):
-            raise ValueError(
-                "verify commit request order differs from the target forward"
+    if not folded and meta.verify_sources:
+        graph = _commit_graph(meta, self.device)
+        accepted = meta.verify_commit_lens
+        accepted.zero_()
+        accepted[: counts.numel()].copy_(counts, non_blocking=True)
+        if req_pool_indices is not None:
+            if req_pool_indices.numel() != counts.numel():
+                raise ValueError(
+                    "verify commit requests and lengths have different sizes"
+                )
+            request_ids = req_pool_indices.to(self.device, non_blocking=True).flatten()
+            accepted[: counts.numel()].masked_fill_(
+                request_ids != meta.verify_requests[: counts.numel()], -1
             )
-    meta.verify_commit_lens.copy_(accepted)
-    statuses = {}
-    for number, record in meta.verify_sources.items():
-        record.source.state.committed_lengths[meta.requests.long()] = meta.starts
-        _, _, status = record.source.commit(
-            record.provisional,
-            meta.verify_commit_lens,
-            positions=record.committed_positions,
-            rope_positions=record.committed_rope,
-            status=record.status,
-        )
-        statuses[number] = status
-    for request, prefix, count in zip(
-        meta.verify_requests_cpu.tolist(),
-        meta.verify_prefix_cpu.tolist(),
-        accepted.tolist(),
-    ):
-        if request:
-            self.request_prefixes[request] = prefix + count
+        accepted.masked_fill_(meta.verify_requests == 0, 0)
+        graph.replay()
+    statuses = {number: record.status for number, record in meta.verify_sources.items()}
     meta.verify_committed_generation = meta.verify_generation
     return statuses
 
@@ -287,6 +302,7 @@ def apply():
     if getattr(original_meta, "_dsv41_target_verify", False):
         return
     original_sources = DSV41AttentionBackend.forward_low_ratio_sources
+    original_in_graph = DSV41AttentionBackend.init_forward_metadata_in_graph
 
     @wraps(original_meta)
     def metadata(self, fb, in_capture=False):
@@ -314,8 +330,14 @@ def apply():
             forward_batch=forward_batch,
         )
 
+    def metadata_in_graph(self, fb):
+        if fb.forward_mode.is_target_verify():
+            return _metadata_in_graph(self, fb)
+        return original_in_graph(self, fb)
+
     metadata._dsv41_target_verify = True
     DSV41AttentionBackend.init_forward_metadata_out_graph = metadata
+    DSV41AttentionBackend.init_forward_metadata_in_graph = metadata_in_graph
     DSV41AttentionBackend.forward_low_ratio_sources = sources
     DSV41AttentionBackend.commit_after_verify = _commit
     logger.info(

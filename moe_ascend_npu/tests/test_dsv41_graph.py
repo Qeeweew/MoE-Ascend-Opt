@@ -256,6 +256,15 @@ def main():
         runner.backend.fail = False
     assert failed.forward_metadata_ready
 
+    # With GPU-owned metadata, no CPU mirror is needed by load_batch either.
+    gpu_only = make_batch(3, 23)
+    gpu_only.seq_lens_cpu = gpu_only.seq_lens_sum = None
+    result = runner.execute(gpu_only)
+    torch.npu.synchronize()
+    assert attention.view.seq_lens_cpu is None
+    torch.testing.assert_close(result.next_token_logits[:, 3].cpu(),
+                               gpu_only.seq_lens.cpu().repeat_interleave(width).float())
+
     # Already-unplanned batches retain their marker and use the usual path.
     unplanned = make_batch(4, 21, ready=False)
     runner.execute(unplanned)
@@ -274,8 +283,57 @@ def main():
         runner.execute(untouched)
         assert attention.calls == before and untouched.forward_metadata_ready
     torch.npu.synchronize()
+    # The asynchronous worker can return before shared reads finish. Exercise
+    # the actual scheduler's NPU stream fence before request-state cleanup.
+    from sglang.srt.environ import envs
+    from sglang.srt.managers.scheduler import Scheduler
+
+    assert envs.SGLANG_ENABLE_WAR_BARRIER.get()
+    shared = torch.ones(512, device=device)
+    forward_stream = torch.npu.Stream()
+    schedule_stream = torch.npu.current_stream()
+    forward_stream.wait_stream(schedule_stream)
+    read_graph = torch.npu.NPUGraph()
+    with torch.npu.graph(read_graph, stream=forward_stream):
+        read = shared.clone()
+    scheduler = SimpleNamespace(
+        _war_barrier_enabled=True, schedule_stream=schedule_stream,
+        forward_stream=forward_stream,
+        model_worker=SimpleNamespace(last_shared_read_runner=SimpleNamespace(shared_read_done_event=None)),
+    )
+    for turn in range(1, 6):
+        with torch.npu.stream(forward_stream):
+            shared.fill_(turn)
+            read_graph.replay()
+        Scheduler._apply_war_barrier(scheduler)
+        shared.zero_()
+        torch.npu.synchronize()
+        torch.testing.assert_close(read.cpu(), torch.full((512,), float(turn)))
+        assert not shared.cpu().any()
+
+    from unittest.mock import patch
+    from moe_ascend_npu.patches.dsv41_attention import DSV41AttentionBackend
+    from moe_ascend_npu.patches.dsv41_draft import DSV41DraftBackend
+    from sglang.srt.managers.overlap_utils import FutureMap, decide_needs_cpu_seq_lens
+
+    assert not decide_needs_cpu_seq_lens((object.__new__(DSV41AttentionBackend),
+                                        object.__new__(DSV41DraftBackend)))
+    relay = object.__new__(FutureMap)
+    relay.new_seq_lens_buf = torch.arange(9, device=device, dtype=torch.int64) + 100
+    relay.needs_cpu_seq_lens = False
+    relay.publish_ready = torch.npu.Event()
+    relay.publish_ready.record()
+    relay._publish_fresh = True
+    next_batch = SimpleNamespace(spec_info=SimpleNamespace(future_indices=torch.tensor([1, 4, 7], device=device)),
+                                 seq_lens_cpu=torch.zeros(3, dtype=torch.int64), seq_lens_sum=0)
+    with patch.object(torch.Tensor, "cpu", side_effect=AssertionError("unexpected length D2H")):
+        relay.resolve_seq_lens_cpu(next_batch)
+    assert next_batch.seq_lens_cpu is next_batch.seq_lens_sum is None
+    torch.testing.assert_close(next_batch.seq_lens.cpu(), torch.tensor([101, 104, 107]))
     print(json.dumps({"status": "PASS", "graph_replays": records,
                       "marker_restored_on_exception": True,
+                      "scheduler_war_fence": True,
+                      "gpu_only_length_relay": True,
                       "unrelated_paths_preserved": True}))
 
 

@@ -490,10 +490,27 @@ class CEDNPU(unittest.TestCase):
             seed.lock = None
             self.requests.free(seed)
 
+            # Admission excludes the last prompt token. Its FULL-only hit can
+            # end at 384, whose SWA was evicted. CED must not advertise that
+            # boundary as a repair checkpoint for the private recomputed tail.
+            full_only = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", range(511)))))
+            self.assertEqual(full_only.device_prefix_len, 0)
+            self.assertIsNone(full_only.swa_branching_seqlen)
+            repeated, repeated_slots = request("repeated", list(range(512)))
+            repeated.swa_branching_seqlen = full_only.swa_branching_seqlen
+            cache.checkpoint(repeated, up_to=512)
+            repeated.finished_reason = FINISH_LENGTH(8)
+            cache.checkpoint(repeated, up_to=512)
+            self.assertEqual(repeated.kv.cache_protected_len, 512)
+            cache.unlock(repeated.lock)
+            repeated.lock = None
+            self.requests.free(repeated)
+
             ids = list(range(128)) + list(range(10000, 10008))
             miss = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", ids))))
             self.assertEqual(miss.device_prefix_len, 0)
             branch, own = request("branch", ids)
+            branch.swa_branching_seqlen = miss.swa_branching_seqlen
             private = self.pool.translate_loc_from_full_to_swa(own).clone()
             cache.checkpoint(branch, up_to=len(ids))
             self.assertEqual(branch.kv.cache_protected_len, 0)

@@ -1,7 +1,7 @@
 """Single-NPU V4.1 attention adapter over the independently built 910B ops.
 
-Scheduler metadata is prepared outside capture. Its tensors and QLI schedules
-are refreshed in place before replay; forward never compiles or reads the host.
+Prefill uses scheduler metadata; verify materializes device metadata in Graph.
+Buffers retain their addresses across replay; forward never reads the host.
 """
 
 from __future__ import annotations
@@ -20,6 +20,10 @@ logger = logging.getLogger(__name__)
 
 
 class DSV41AttentionBackend(AttentionBackend):
+    # Scheduler CPU lengths remain available for prefill. DSpark verify uses
+    # device positions, so FutureMap must not pull a per-round CPU mirror.
+    needs_cpu_seq_lens = False
+
     def __init__(self, runner):
         from deepseek_v4_1_kernels.ops import PositionQuant
         from deepseek_v4_1_kernels.runtime.ascendflow import default_runtime
@@ -37,6 +41,7 @@ class DSV41AttentionBackend(AttentionBackend):
         self.position = PositionQuant(device=self.device)
         self.context_len = runner.model_config.context_len
         self.max_seq = ((self.context_len + 127) // 128) * 128
+        self.page_columns = torch.arange(0, self.max_seq, 128, device=self.device)
         self.root = Path(
             os.environ.get(
                 "DSV41_ATTENTION_DIR", ROOT / "build/sglang_dynamic_attention"
@@ -171,6 +176,7 @@ class DSV41AttentionBackend(AttentionBackend):
             swa=operators.swa,
             sparse=operators.sparse,
             plans={},
+            qli_plans={},
             candidates=None,
             late_layer_tail=None,
         )
@@ -193,16 +199,32 @@ class DSV41AttentionBackend(AttentionBackend):
                 if layer > self.config.candidate_source_layer_id >= 0
                 else "off"
             )
-            plan = QLIPlan(
-                cu,
-                lengths // r,
-                pages,
-                ratio=r,
-                residual=lengths % r,
-                page_size=128 // r,
-                candidate_mode=mode,
-                device=self.device,
-            )
+            # Indexer layers execute serially and already share meta.indices.
+            # Their sequence metadata, schedule and scratch depend on ratio
+            # and candidate mode, not the layer's weights or K cache.
+            if (r, mode) not in meta.qli_plans:
+                meta.qli_plans[r, mode] = QLIPlan(
+                    cu,
+                    lengths // r,
+                    pages,
+                    ratio=r,
+                    residual=lengths % r,
+                    page_size=128 // r,
+                    candidate_mode=mode,
+                    device=self.device,
+                )
+                plan = meta.qli_plans[r, mode]
+                key_storage = self.pool.index_pools[r].index_k_buffer[0]
+                plan.bind_metadata(
+                    meta.cu[: batch + 1],
+                    meta.cmp_lengths[r][:batch],
+                    meta.compressed_table[:batch],
+                    residual=meta.residual[r][:batch],
+                    page_count=key_storage.numel() // ((128 // r) * 128),
+                )
+                plan._config.s2Size = self.max_seq // r
+                plan._config.s1Size = plan._config.maxSeqlenQ = rows
+            plan = meta.qli_plans[r, mode]
             meta.plans[layer] = plan
             if mode == "source":
                 meta.candidates = plan.candidate_out
@@ -239,10 +261,15 @@ class DSV41AttentionBackend(AttentionBackend):
             raise ValueError(
                 "V4.1 attention query rows disagree with scheduler metadata"
             )
-        full_pages = self.req_pool.req_to_token[:, : self.max_seq : 128][
-            fb.req_pool_indices[:batch].long()
-        ]
-        pages = (full_pages // 128).to(device="cpu", dtype=torch.int32).contiguous()
+        token_table = self.req_pool.req_to_token
+        page_indices = (
+            fb.req_pool_indices[:batch].long()[:, None] * token_table.shape[1]
+            + self.page_columns[None, :]
+        )
+        full_pages = (
+            token_table.view(-1).index_select(0, page_indices.flatten()).view(batch, -1)
+        )
+        pages = (full_pages // 128).int()
         # FULL and compressed pools share page IDs. SWA pages have a separate
         # allocator, so translate the first token of every FULL page.
         swa_pages = (
@@ -269,9 +296,16 @@ class DSV41AttentionBackend(AttentionBackend):
                 continue
             start = length - count
             if start % 2 and self.request_prefixes.get(request) != start:
-                raise ValueError(
-                    "an odd V4.1 continuation requires its committed C2 pending pair"
-                )
+                # Speculative commits are device-only. An eager continuation
+                # can inspect the existing source state at this rare boundary.
+                pair_sources = [s for s in self.sources.values() if s.ratio == 2]
+                if not pair_sources or any(
+                    int(s.state.committed_lengths[request].item()) != start
+                    for s in pair_sources
+                ):
+                    raise ValueError(
+                        "an odd V4.1 continuation requires its committed C2 pending pair"
+                    )
             self.request_prefixes[request] = length
         state_ids = torch.where(
             dummy, self.pool.num_req_slots + torch.arange(batch, device="cpu"), requests
@@ -292,14 +326,6 @@ class DSV41AttentionBackend(AttentionBackend):
         for r in (1, 2):
             meta.cmp_lengths[r].copy_(pad(lengths // r, meta.b))
             meta.residual[r].copy_(pad(lengths % r, meta.b))
-        for layer, plan in meta.plans.items():
-            r = self.config.compress_ratios[layer]
-            plan.update(cu, lengths // r, pages=pages, residual=lengths % r)
-            # Capture immutable capacity bounds, with live lengths/schedules in
-            # device tensors. TND addressing uses the live Cu metadata.
-            plan._config.s2Size = self.max_seq // r
-            plan._config.s1Size = rows
-            plan._config.maxSeqlenQ = rows
         self.forward_metadata = meta
         if self.ced_enabled:
             # CPU coverage bookkeeping happens outside decode/verify capture.
@@ -307,9 +333,9 @@ class DSV41AttentionBackend(AttentionBackend):
             full_cpu = meta.full_slots.cpu()
             coverage.invalidate(full_cpu)
             if not fb.forward_mode.is_decode():
-                self._init_tail_metadata(fb, meta, cu, counts, lengths, pages)
+                self._init_tail_metadata(fb, meta, cu, counts, lengths)
 
-    def _init_tail_metadata(self, fb, full, cu, counts, lengths, pages):
+    def _init_tail_metadata(self, fb, full, cu, counts, lengths):
         from deepseek_v4_1_kernels.ops.ced import tail_capacity
         from moe_ascend_npu.patches.dsv41_prefill import TailRows
 
@@ -346,14 +372,6 @@ class DSV41AttentionBackend(AttentionBackend):
             ]
         )
         tail.window[:rows, 0].copy_(floor_lengths)
-        for layer, plan in tail.plans.items():
-            r = self.config.compress_ratios[layer]
-            # Only Q rows shrink: Indexer K and compressed causal lengths still
-            # describe the full source history, including the real prefix.
-            plan.update(tail_cu, lengths // r, pages=pages, residual=lengths % r)
-            plan._config.s2Size = self.max_seq // r
-            plan._config.s1Size = rows
-            plan._config.maxSeqlenQ = rows
         tail.late_layer_tail = TailRows(
             token_indices=mapping.row_map.long(),
             positions=self.ced.gather(

@@ -30,16 +30,12 @@ find_library(TORCH_NPU_LIBRARY torch_npu PATHS "${torch_npu_root}/lib" REQUIRED 
 find_library(FFI_LIBRARY ffi REQUIRED)
 find_library(NUMA_LIBRARY numa REQUIRED)
 
-set(DSV41_COMPONENTS "engram;qli;schedule;engram_ops;position_quant;compressor;mhc;router;ced;fp8_weight;dspark_schedule;mxfp4_prefill" CACHE STRING "Native components")
+set(DSV41_COMPONENTS "engram;qli;engram_ops;position_quant;compressor;mhc;router;ced;fp8_weight;dspark_schedule;mxfp4_prefill" CACHE STRING "Native components")
 set(device_sources)
 set(host_sources native/library.cpp extension/native_ops.cpp extension/ascendflow.cpp
   extension/host_memory.cpp extension/prefill.cpp)
 foreach(component IN LISTS DSV41_COMPONENTS)
-  if(component STREQUAL "schedule")
-    list(APPEND host_sources native/qli_schedule.cpp)
-  else()
-    list(APPEND device_sources "native/${component}.asc")
-  endif()
+  list(APPEND device_sources "native/${component}.asc")
 endforeach()
 
 ascendc_library(dsv41_device STATIC ${device_sources})

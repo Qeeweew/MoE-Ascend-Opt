@@ -366,7 +366,7 @@ void rope_cache_gather(int64_t blocks, const at::Tensor &cos_cache, const at::Te
 void qli(int64_t blocks, const std::vector<int64_t> &config, const at::Tensor &q,
          const at::Tensor &k, const at::Tensor &w, const at::Tensor &qs, const at::Tensor &ks,
          const at::Tensor &cu, const at::Tensor &lengths, const at::Tensor &residual,
-         const at::Tensor &pages, const at::Tensor &metadata,
+         const at::Tensor &pages,
          const std::optional<at::Tensor> &candidates, const at::Tensor &indices,
          const std::optional<at::Tensor> &candidate_out, const at::Tensor &workspace) {
     c10_npu::NPUGuard guard(q.device());
@@ -380,7 +380,6 @@ void qli(int64_t blocks, const std::vector<int64_t> &config, const at::Tensor &q
     track(lengths, stream);
     track(residual, stream);
     track(pages, stream);
-    track(metadata, stream);
     track(candidates, stream);
     track(indices, stream);
     track(candidate_out, stream);
@@ -392,7 +391,7 @@ void qli(int64_t blocks, const std::vector<int64_t> &config, const at::Tensor &q
     optiling::detail::QLIV2TilingData tiling;
     memcpy(&tiling, values.data(), sizeof(tiling));
     dsv41_qli_launch(stream.stream(), u32(blocks), &tiling, ptr(q), ptr(k), ptr(w), ptr(qs),
-                     ptr(ks), ptr(cu), ptr(lengths), ptr(residual), ptr(pages), ptr(metadata),
+                     ptr(ks), ptr(cu), ptr(lengths), ptr(residual), ptr(pages),
                      ptr(candidates), ptr(indices), ptr(candidate_out), ptr(workspace));
 }
 #endif
@@ -454,22 +453,6 @@ void router_plan(int64_t b, const at::Tensor &x, const std::optional<at::Tensor>
     dsv41_router_plan_launch(stream.stream(), u32(b), ptr(x), ptr(bias), ptr(ids), ptr(w),
                              ptr(live), m, u32(e), f32(factor), ptr(alt), ptr(images), ptr(hist),
                              ptr(ranks), ptr(fragments), ptr(counts), ptr(offsets), ptr(order));
-}
-#endif
-#ifdef DSV41_SCHEDULE
-void qli_metadata(int64_t batch, int64_t cores, const at::Tensor &cu, const at::Tensor &lengths,
-                  const at::Tensor &residual, int64_t ratio, const at::Tensor &out) {
-    for (const auto &t : {cu, lengths, residual, out})
-        TORCH_CHECK(t.device().is_cpu() && t.scalar_type() == at::kInt && t.is_contiguous(),
-                    "QLI metadata requires CPU INT32 tensors");
-    TORCH_CHECK(batch >= 0 && batch <= INT32_MAX && cores > 0 && cores <= 36 &&
-                    cu.numel() == batch + 1 && lengths.numel() == batch &&
-                    residual.numel() == batch && out.numel() == 1024 && (ratio == 1 || ratio == 2),
-                "invalid QLI metadata shape");
-    int rc = dsv41_qli_metadata(batch, cores, cu.data_ptr<int32_t>(), lengths.data_ptr<int32_t>(),
-                                residual.data_ptr<int32_t>(), ratio,
-                                reinterpret_cast<uint32_t *>(out.data_ptr<int32_t>()));
-    TORCH_CHECK(rc == 0, "QLI schedule failed: ", rc);
 }
 #endif
 } // namespace
@@ -581,7 +564,7 @@ void register_native(torch::Library &m) {
 #endif
 #ifdef DSV41_QLI
     m.def("qli(int blocks, int[] config, Tensor q, Tensor k, Tensor w, Tensor qs, Tensor ks, "
-          "Tensor cu, Tensor lengths, Tensor residual, Tensor pages, Tensor metadata, Tensor? "
+          "Tensor cu, Tensor lengths, Tensor residual, Tensor pages, Tensor? "
           "candidates, Tensor(a!) indices, Tensor(a!)? candidate_out, Tensor(a!) workspace) -> ()",
           &qli);
 #endif
@@ -601,11 +584,6 @@ void register_native(torch::Library &m) {
           "ranks, Tensor(a!) fragments, Tensor(a!) counts, Tensor(a!) offsets, Tensor(a!) order) "
           "-> ()",
           &router_plan);
-#endif
-#ifdef DSV41_SCHEDULE
-    m.def("qli_metadata(int batch, int cores, Tensor cu, Tensor lengths, Tensor residual, int "
-          "ratio, Tensor(a!) out) -> ()",
-          &qli_metadata);
 #endif
 }
 } // namespace dsv41

@@ -23,7 +23,6 @@ LIBRARY = "libdsv41_kernels.so"
 COMPONENTS = (
     "engram",
     "qli",
-    "schedule",
     "engram_ops",
     "position_quant",
     "compressor",
@@ -62,8 +61,6 @@ def build_native(output=ROOT / "build/native", *, components=None, jobs=2, force
         names = sorted(
             set(names) | (set(previous.get("components", ())) & set(COMPONENTS))
         )
-        if "qli" in names and "schedule" not in names:
-            names.append("schedule")
         sources = _sources()
         workspace = output / "cmake"
         started = time.monotonic()
