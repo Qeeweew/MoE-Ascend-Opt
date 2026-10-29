@@ -20,6 +20,7 @@
 | `ops.fp8_weight.FP8Weight` | Ascend C，checkpoint 32×32 E8M0 block scale → BF16、有界加载 |
 | `ops.router.Router / ced.CED` | Ascend C，sqrtsoftplus router、CED metadata / typed row movement |
 | `ops.dspark_schedule.DSparkSchedule` | Ascend C，FP32 survival与verify预算排序，替代AiCPU链 |
+| `ops.MXFP4GroupedGemm / MXFP4LocalExperts` | AscendFlow FP16 routed GMM/融合FP32 SwiGLU；router直接metadata，up/down共用；[合同](docs/mxfp4_grouped_gemm.md) |
 
 CMake通过CANN原生ASC目标增量构建，并统一发布Torch-NPU扩展
 `build/native/libdsv41_kernels.so`。Python调用`torch.ops.dsv41`；AscendFlow

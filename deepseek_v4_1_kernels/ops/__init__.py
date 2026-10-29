@@ -34,6 +34,9 @@ _EXPORTS = {
     "TailMetadata": "ced",
     "tail_capacity": "ced",
     "DSparkSchedule": "dspark_schedule",
+    "MXFP4GroupedGemm": "mxfp4_grouped_gemm",
+    "MXFP4LocalExperts": "mxfp4_grouped_gemm",
+    "MXFP4SwiGLU": "mxfp4_grouped_gemm",
 }
 __all__ = list(_EXPORTS)
 

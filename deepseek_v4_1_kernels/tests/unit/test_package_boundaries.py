@@ -14,9 +14,17 @@ def test_public_import_does_not_load_device_or_compiler():
             "-c",
             """
 import sys
+def forbid_compiler_examples(event, arguments):
+    if event == 'open' and '/AscendFlow/examples/' in str(arguments[0]):
+        raise AssertionError('MXFP4 must not read compiler examples')
+sys.addaudithook(forbid_compiler_examples)
 import deepseek_v4_1_kernels.ops
 import deepseek_v4_1_kernels.builders.native
 import deepseek_v4_1_kernels.builders.ascendflow
+from deepseek_v4_1_kernels.builders.mxfp4_grouped import pack_experts
+import numpy as np
+pack_experts([(np.zeros((16,16), dtype=np.uint8),
+               np.full((16,1), 127, dtype=np.uint8))], n=16, k=32, count=1)
 assert 'torch' not in sys.modules
 assert 'torch_npu' not in sys.modules
 assert 'ascendflow' not in sys.modules

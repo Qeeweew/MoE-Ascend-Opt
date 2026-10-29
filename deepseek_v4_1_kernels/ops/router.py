@@ -31,6 +31,15 @@ class RoutingWorkspace(NamedTuple):
     fragments: torch.Tensor
 
 
+class GroupedRouting(NamedTuple):
+    ids: torch.Tensor
+    weights: torch.Tensor
+    counts: torch.Tensor
+    offsets: torch.Tensor
+    order: torch.Tensor
+    metadata: torch.Tensor
+
+
 class Router(NativeOperator):
     def __init__(self, *, device="npu:0", library_dir=None):
         super().__init__(device)
@@ -54,6 +63,7 @@ class Router(NativeOperator):
         counts_out=None,
         offsets_out=None,
         order_out=None,
+        metadata_out=None,
     ):
         """Return (INT32 expert IDs, FP32 weights), ordered by rank descending.
 
@@ -103,6 +113,10 @@ class Router(NativeOperator):
                     raise ValueError("router output aliases input")
         if overlaps(ids_out, weights_out):
             raise ValueError("router outputs overlap")
+        if metadata_out is not None:
+            if not plan:
+                raise ValueError("use Router.grouped for grouped GEMM metadata")
+            self._check(metadata_out, torch.int64, (4 * (e + 1),), "metadata")
         if plan:
             from deepseek_v4_1_kernels.runtime.native import require_disjoint
 
@@ -134,7 +148,15 @@ class Router(NativeOperator):
             self._check(offsets_out, torch.int64, (e + 1,), "offsets")
             self._check(order_out, torch.int64, (m * k,), "order")
             require_disjoint(
-                (ids_out, weights_out, counts_out, offsets_out, order_out, *workspace),
+                (
+                    ids_out,
+                    weights_out,
+                    counts_out,
+                    offsets_out,
+                    order_out,
+                    metadata_out,
+                    *workspace,
+                ),
                 (logits, correction_bias, valid_rows, alternate_bias, image_mask),
             )
             launch = self._library.router_plan
@@ -151,6 +173,7 @@ class Router(NativeOperator):
                 counts_out,
                 offsets_out,
                 order_out,
+                metadata_out,
             )
             record_inputs(self, args, stream)
 
@@ -171,6 +194,7 @@ class Router(NativeOperator):
                     counts_out,
                     offsets_out,
                     order_out,
+                    *((metadata_out,) if metadata_out is not None else ()),
                 )
             return RoutingPlan(ids_out, weights_out, counts_out, offsets_out, order_out)
         stream = torch.npu.current_stream(self.device)
@@ -222,3 +246,22 @@ class Router(NativeOperator):
     def route(self, logits, correction_bias=None, **kwargs):
         """Top-k, normalized weights, counts and stable expert buckets; no sort."""
         return self(logits, correction_bias, plan=True, **kwargs)
+
+    def grouped(self, logits, correction_bias=None, *, metadata_out=None, **kwargs):
+        """Top-k + stable buckets + GEMM metadata, without an AICPU task.
+
+        Rows here are the tokens routed by this call. With EP communication,
+        the receive-side dispatcher must produce metadata for its actual rows;
+        pre-dispatch counts must not be reused after receiving remote tokens.
+        """
+        self._check(logits, torch.float32, name="logits")
+        if logits.ndim != 2 or logits.shape[1] not in (128, 384):
+            raise ValueError("logits must be [M,384] or [M,128]")
+        if metadata_out is None:
+            metadata_out = logits.new_empty(
+                (4 * (logits.shape[1] + 1),), dtype=torch.int64
+            )
+        result = self.route(
+            logits, correction_bias, metadata_out=metadata_out, **kwargs
+        )
+        return GroupedRouting(*result, metadata_out)

@@ -44,3 +44,8 @@ def test_projection_keeps_grouped_gemm_dependency():
         af_cache.ROOT / "ascendflow_ops/projection.py",
         af_cache.COMPILER / "examples/moe/grouped_gemm.py",
     }
+
+
+def test_mxfp4_device_source_is_self_contained():
+    source = af_cache.ROOT / "ascendflow_ops/mxfp4.py"
+    assert af_cache._dsl_dependencies(source) == {source}

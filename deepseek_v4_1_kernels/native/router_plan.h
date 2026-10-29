@@ -1,6 +1,90 @@
 // Linear expert bucketing. Kernel boundaries publish cross-core data; no host waits.
 #pragma once
 
+// The table is the grouped GEMM's shape-independent int64 ABI. Count prefixes
+// already exist in routing: emit the compact records while producing offsets.
+template <uint32_t E>
+__aicore__ inline uint32_t RouteMetadata(LocalTensor<int32_t> counts,
+                                        LocalTensor<int64_t> offsets,
+                                        LocalTensor<int64_t> metadata) {
+    int64_t prefix = 0;
+    uint32_t active = 0;
+    for (uint32_t e = 0; e < E; ++e) {
+        int32_t rows = counts.GetValue(e);
+        offsets.SetValue(e, prefix);
+        if (rows) {
+            uint32_t at = 4 * (++active);
+            metadata.SetValue(at, e);
+            metadata.SetValue(at + 1, prefix);
+            metadata.SetValue(at + 2, rows);
+            metadata.SetValue(at + 3, 0);
+        }
+        prefix += rows;
+    }
+    offsets.SetValue(E, prefix);
+    metadata.SetValue(0, active);
+    metadata.SetValue(1, prefix);
+    metadata.SetValue(2, 0);
+    metadata.SetValue(3, 1);
+    return active;
+}
+
+template <uint32_t E, uint32_t K, uint32_t R>
+__aicore__ inline void RouteLocal(TPipe &p, LocalTensor<int32_t> counts, GM_ADDR ids,
+                                  GM_ADDR ranks, GM_ADDR counts_out, GM_ADDR offsets_out,
+                                  GM_ADDR order_out, GM_ADDR metadata_out, int64_t rows) {
+    // All token rows belong to this one AIV. There is no cross-core rendezvous.
+    TBuf<TPosition::VECCALC> off_, meta_, ids_, ranks_, order_;
+    p.InitBuffer(off_, (E + 4) * 8);
+    p.InitBuffer(meta_, (E + 1) * 32);
+    p.InitBuffer(ids_, ((R * K + 7) / 8 * 8) * 4);
+    p.InitBuffer(ranks_, ((R * K + 7) / 8 * 8) * 4);
+    p.InitBuffer(order_, ((R * K + 3) / 4 * 4) * 8);
+    auto off = off_.Get<int64_t>(), meta = meta_.Get<int64_t>();
+    auto id = ids_.Get<int32_t>(), rank = ranks_.Get<int32_t>();
+    auto order = order_.Get<int64_t>();
+    // Also orders the zero histogram when rows == 0 (no top-k reduction ran).
+    auto counts_ready = p.FetchEventID(HardEvent::V_S);
+    SetFlag<HardEvent::V_S>(counts_ready);
+    WaitFlag<HardEvent::V_S>(counts_ready);
+    auto active = RouteMetadata<E>(counts, off, meta);
+    GlobalTensor<int32_t> gi, gr, gc;
+    GlobalTensor<int64_t> go, gy, gm;
+    gi.SetGlobalBuffer((__gm__ int32_t *)ids);
+    gr.SetGlobalBuffer((__gm__ int32_t *)ranks);
+    gc.SetGlobalBuffer((__gm__ int32_t *)counts_out);
+    go.SetGlobalBuffer((__gm__ int64_t *)offsets_out);
+    gy.SetGlobalBuffer((__gm__ int64_t *)order_out);
+    gm.SetGlobalBuffer((__gm__ int64_t *)metadata_out);
+    if (rows) {
+        // IDs/local ranks were DMA-written earlier in this same kernel.
+        auto published = p.FetchEventID(HardEvent::MTE3_MTE2);
+        SetFlag<HardEvent::MTE3_MTE2>(published);
+        WaitFlag<HardEvent::MTE3_MTE2>(published);
+        DataCopyPad(id, gi, {1, static_cast<uint32_t>(rows * K * 4), 0, 0, 0},
+                    {false, 0, 0, 0});
+        DataCopyPad(rank, gr, {1, static_cast<uint32_t>(rows * K * 4), 0, 0, 0},
+                    {false, 0, 0, 0});
+        auto load = p.FetchEventID(HardEvent::MTE2_S);
+        SetFlag<HardEvent::MTE2_S>(load);
+        WaitFlag<HardEvent::MTE2_S>(load);
+        for (uint32_t i = 0; i < rows * K; ++i) {
+            int32_t e = id.GetValue(i);
+            if (e >= 0)
+                order.SetValue(off.GetValue(e) + rank.GetValue(i), i);
+        }
+    }
+    auto ready = p.FetchEventID(HardEvent::S_MTE3);
+    SetFlag<HardEvent::S_MTE3>(ready);
+    WaitFlag<HardEvent::S_MTE3>(ready);
+    DataCopy(gc, counts, E);
+    DataCopyPad(go, off, {1, (E + 1) * 8, 0, 0, 0});
+    DataCopy(gm, meta, (active + 1) * 4);
+    uint32_t valid = off.GetValue(E);
+    if (valid)
+        DataCopyPad(gy, order, {1, valid * 8, 0, 0, 0});
+}
+
 template <uint32_t E> struct RouteHistogram {
     TBuf<TPosition::VECCALC> h_, sum_, pad_, own_, tmp_, base_;
     LocalTensor<int32_t> h, sum, pad, own, tmp, base;
@@ -57,7 +141,7 @@ template <uint32_t E> struct RouteHistogram {
 template <uint32_t E, uint32_t K, uint32_t R>
 __global__ __aicore__ void route_fragments(GM_ADDR ids, GM_ADDR ranks, GM_ADDR hist,
                                            GM_ADDR fragments, GM_ADDR counts, GM_ADDR offsets,
-                                           int64_t rows) {
+                                           int64_t rows, GM_ADDR metadata = nullptr) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     TPipe p;
     RouteHistogram<E> h;
@@ -75,12 +159,27 @@ __global__ __aicore__ void route_fragments(GM_ADDR ids, GM_ADDR ranks, GM_ADDR h
     gf.SetGlobalBuffer((__gm__ int64_t *)fragments);
     go.SetGlobalBuffer((__gm__ int64_t *)offsets);
     if (GetBlockIdx() == 0) {
-        int64_t prefix = 0;
-        for (uint32_t e = 0; e < E; ++e) {
-            go.SetValue(e, prefix);
-            prefix += h.sum.GetValue(e);
+        if (metadata != nullptr) {
+            TBuf<TPosition::VECCALC> off_, meta_;
+            p.InitBuffer(off_, (E + 4) * 8);
+            p.InitBuffer(meta_, (E + 1) * 32);
+            auto off = off_.Get<int64_t>(), meta = meta_.Get<int64_t>();
+            auto active = RouteMetadata<E>(h.sum, off, meta);
+            auto ready = p.FetchEventID(HardEvent::S_MTE3);
+            SetFlag<HardEvent::S_MTE3>(ready);
+            WaitFlag<HardEvent::S_MTE3>(ready);
+            GlobalTensor<int64_t> gm;
+            gm.SetGlobalBuffer((__gm__ int64_t *)metadata);
+            DataCopyPad(go, off, {1, (E + 1) * 8, 0, 0, 0});
+            DataCopy(gm, meta, (active + 1) * 4);
+        } else {
+            int64_t prefix = 0;
+            for (uint32_t e = 0; e < E; ++e) {
+                go.SetValue(e, prefix);
+                prefix += h.sum.GetValue(e);
+            }
+            go.SetValue(E, prefix);
         }
-        go.SetValue(E, prefix);
         auto sv = p.FetchEventID(HardEvent::S_V);
         SetFlag<HardEvent::S_V>(sv);
         WaitFlag<HardEvent::S_V>(sv);
@@ -155,18 +254,30 @@ extern "C" void dsv41_router_plan_launch(void *s, uint32_t b, uint8_t *x, uint8_
                                          uint8_t *ids, uint8_t *w, uint8_t *live, int64_t m,
                                          uint32_t e, float factor, uint8_t *alt, uint8_t *images,
                                          uint8_t *hist, uint8_t *ranks, uint8_t *fragments,
-                                         uint8_t *counts, uint8_t *offsets, uint8_t *order) {
+                                         uint8_t *counts, uint8_t *offsets, uint8_t *order,
+                                         uint8_t *metadata) {
+    if (metadata != nullptr && m <= 8) {
+        if (e == 384)
+            router_kernel<384, 6, 8, true, true><<<1, nullptr, s>>>(
+                x, bias, ids, w, live, m, factor, alt, images, hist, ranks,
+                counts, offsets, order, metadata);
+        else
+            router_kernel<128, 3, 8, true, true><<<1, nullptr, s>>>(
+                x, bias, ids, w, live, m, factor, alt, images, hist, ranks,
+                counts, offsets, order, metadata);
+        return;
+    }
     if (e == 384) {
         router_kernel<384, 6, 4, true>
             <<<b, nullptr, s>>>(x, bias, ids, w, live, m, factor, alt, images, hist, ranks);
         route_fragments<384, 6, 4>
-            <<<b, nullptr, s>>>(ids, ranks, hist, fragments, counts, offsets, m);
+            <<<b, nullptr, s>>>(ids, ranks, hist, fragments, counts, offsets, m, metadata);
         route_compact<384><<<b, nullptr, s>>>(hist, fragments, offsets, order);
     } else {
         router_kernel<128, 3, 8, true>
             <<<b, nullptr, s>>>(x, bias, ids, w, live, m, factor, alt, images, hist, ranks);
         route_fragments<128, 3, 8>
-            <<<b, nullptr, s>>>(ids, ranks, hist, fragments, counts, offsets, m);
+            <<<b, nullptr, s>>>(ids, ranks, hist, fragments, counts, offsets, m, metadata);
         route_compact<128><<<b, nullptr, s>>>(hist, fragments, offsets, order);
     }
 }

@@ -153,3 +153,72 @@ decode退化曾来自冗余准备：M1的draft仍在40个AIV上各复制8行bias
 改动前32K profile的路由准备加top-k约0.760 s/13.793 s（5.5%），不能将上述区间
 加速比外推为整模型收益。原始日志和JSON只保留在忽略的 `runs/router_fused_20261028/`
 及 `runs/router_decode_20261028/`。
+
+## 直接供 MXFP4 grouped GEMM 消费
+
+`Router.grouped(...)` 在 top-k/稳定分桶过程中直接输出 GEMM metadata，返回
+`ids/weights/counts/offsets/order/metadata`。已有普通 top-k 和 `.route` 的返回接口不变。
+新增 `metadata_out` 可固定输出地址；同样可复用既有输出与workspace，不做host读回。
+metadata 为 int64 `[4*(E+1)]`：header `[active,total_rows,0,1]`，随后为
+`active` 条 `[expert,begin,rows,0]`，未使用记录不读。gate/up和down共用此表。
+
+- M≤8时，单AIV以R8处理top-k，随后在同一kernel输出计数、自然offsets、稳定order和metadata。
+  这是一种小batch政策；M>8照常支持，没有将8作为接口上限。
+- M>8时，沿用top-k/计数、fragments、compact三个kernel；在已有计数规约和prefix阶段
+  直接写metadata，没有第四个准备kernel，也不启动AICPU。
+- 同kernel内DMA写出的IDs/local ranks在重新读取前用MTE3→MTE2事件发布；
+  空M的零histogram在scalar读取前用V→S事件排序。metadata由UB整块DMA写出。
+
+```python
+routing = router.grouped(logits_fp32, correction_bias, valid_rows=live)
+# 沿用dispatch/gather，将token按routing.order排列为FP16 [capacity,H]。
+# order中只有metadata[1]描述的有效前缀有定义；padding不能作为无界索引读取。
+y = local_experts(sorted_fp16, metadata=routing.metadata)
+```
+
+GMM须使用`--metadata`构建；传`metadata=`时直接消费该表，不调用旧AICPU准备入口。
+SGLang局部runner可显式调用`core.run(runner_input, metadata=metadata)`，BF16↔FP16仅在
+整个专家MLP入口/出口转换，中间gate/up、融合SwiGLU输出及down均保持FP16存储。
+
+**EP边界**：本接口描述本次router实际路由的token。在TP/单卡本地排序后可以直接使用；
+EP all-to-all后必须按接收端实际行序和local expert编号生成metadata，发送端的计数不能替代
+远端到达后的计数。本轮没有修改官方通信kernel或宣称已完成真实多卡EP；既有GMM的
+本地EP/TP接口和GroupList兼容入口保留。
+
+### CUDA实现参考与选择
+
+核对了本机SGLang的实际CUDA实现，不依赖或导入这些文件：
+
+| CUDA做法 | 源文件 | 这里的取舍 |
+|---|---|---|
+| M=1，single-warp直接排列top-k专家 | `kernels/jit/csrc/moe/align_single_token.cuh` | 小batch减少launch，单AIV完成所需输出 |
+| 小路由数单CTA、P×P比较并统计rank | `kernels/ops/moe/moe_align_small_numel.py` | 参考规模分层；没有把SIMT pairwise实现机械搬到AIV |
+| shared histogram + prefix scan，再atomic分配桶内位置 | `kernels/jit/csrc/moe/moe_align_kernel.cu` | 较大M复用已有每核histogram规约与稳定分桶，避免全局原子争用 |
+| sort后lower_bound生成expert offsets/src2dst | `kernels/jit/csrc/moe/moe_permute_prepare.cu` | 专家编号范围小，已有counts可直接生成，省去通用排序 |
+| CUTLASS分别接收两种problem sizes，共用expert offsets | `srt/layers/moe/cutlass_moe_params.py` | K/N已离线特化，只输出两次投影共用的expert/begin/rows |
+
+文件位于本机`/sgl-workspace/sglang/python/sglang/`；本轮独立实现Ascend C代码，
+不改SGLang源码、不复制CUDA kernel，也不扩展AscendFlow编译器。
+参考身份与原始计时保留在本地忽略的`runs/mxfp4_grouped/router-*`。
+
+2026-10-29，物理NPU1/910B3，Graph每次含16次路由调用，三轮各20次，
+后端顺序逐次反转；对照使用相同输入/输出地址：
+
+| 专家数 | token数 | 原分桶 + AICPU metadata µs | 融合metadata µs |
+|---:|---:|---:|---:|
+| 128 | 1 | 46.585 | 6.029 |
+| 128 | 6 | 48.047 | 8.458 |
+| 128 | 32768 | 556.906 | 539.756 |
+| 384 | 1 | 78.921 | 10.753 |
+| 384 | 6 | 82.337 | 16.371 |
+| 384 | 33 | 83.041 | 59.752 |
+| 384 | 32768 | 1188.030 | 1167.294 |
+
+18组配置的全部54轮均快于分桶+AICPU对照。M6的profiler为1个AIV任务，M33为3个AIV任务，
+都没有AICPU。融合入口额外68项独立参考/Graph/canary检查通过，覆盖主模型与draft、
+M0/1/6/8/9/33/129/8K/32K；旧route130项、普通top-k60项及原Graph/视觉bias回归通过。
+完整router→两次GMM→融合FP32激活→SGLang BF16边界36项通过；trace核对
+一次router、三次AF（两GMM和一激活）、零AICPU和仅两次dtype转换。
+旧本地EP/TP调用加融合激活另23项通过；没有由此推断真实EP通信验收完成。
+最终native、raw task CSV和全部event样本在
+`build/tests/router_grouped/native-final/`与`runs/mxfp4_grouped/router-metadata-perf-final/`。

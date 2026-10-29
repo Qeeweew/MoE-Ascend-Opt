@@ -434,7 +434,8 @@ void router_plan(int64_t b, const at::Tensor &x, const std::optional<at::Tensor>
                  int64_t m, int64_t e, double factor, const std::optional<at::Tensor> &alt,
                  const std::optional<at::Tensor> &images, const at::Tensor &hist,
                  const at::Tensor &ranks, const at::Tensor &fragments, const at::Tensor &counts,
-                 const at::Tensor &offsets, const at::Tensor &order) {
+                 const at::Tensor &offsets, const at::Tensor &order,
+                 const std::optional<at::Tensor> &metadata) {
     c10_npu::NPUGuard guard(x.device());
     auto stream = c10_npu::getCurrentNPUStream(x.get_device());
     track(x, stream);
@@ -450,9 +451,11 @@ void router_plan(int64_t b, const at::Tensor &x, const std::optional<at::Tensor>
     track(counts, stream);
     track(offsets, stream);
     track(order, stream);
+    track(metadata, stream);
     dsv41_router_plan_launch(stream.stream(), u32(b), ptr(x), ptr(bias), ptr(ids), ptr(w),
                              ptr(live), m, u32(e), f32(factor), ptr(alt), ptr(images), ptr(hist),
-                             ptr(ranks), ptr(fragments), ptr(counts), ptr(offsets), ptr(order));
+                             ptr(ranks), ptr(fragments), ptr(counts), ptr(offsets), ptr(order),
+                             ptr(metadata));
 }
 #endif
 } // namespace
@@ -581,7 +584,8 @@ void register_native(torch::Library &m) {
 #ifdef DSV41_ROUTER
     m.def("router_plan(int b, Tensor x, Tensor? bias, Tensor(a!) ids, Tensor(a!) w, Tensor? live, "
           "int m, int e, float factor, Tensor? alt, Tensor? images, Tensor(a!) hist, Tensor(a!) "
-          "ranks, Tensor(a!) fragments, Tensor(a!) counts, Tensor(a!) offsets, Tensor(a!) order) "
+          "ranks, Tensor(a!) fragments, Tensor(a!) counts, Tensor(a!) offsets, Tensor(a!) order, "
+          "Tensor(a!)? metadata=None) "
           "-> ()",
           &router_plan);
 #endif

@@ -69,6 +69,25 @@ PYTHONPATH=Int8-gemm/build/lib:moe_ascend_npu:.:"${PYTHONPATH:-}" \
 后者对大矩阵的旋转区间抽样129个token，单卡临时使用约4GiB输入/输出，不加载模型。
 两项都使用已构建的 `position_quant` 组件，性能对照单独运行 `benchmarks.rope`。
 
+`operators:mxfp4_metadata` 检查真实 AICPU 的 GroupList 读取、AICore 消费、64位行数、
+非法边界、非默认 stream 和更新路由的 Graph replay，需要 native `mxfp4_metadata` 组件。
+`operators:mxfp4_grouped_gemm` 使用显式离线构建的 FP16 GMM 产物，检查独立 E2M1
+参考、空组/尾部、输出canary、非默认stream和更新输入/权重/分组的Graph。
+`integration:mxfp4_grouped_parallel` 检查本地EP/TP1/2/4/8组合及实际SGLang runner输入；
+后者需要 `PYTHONPATH=moe_ascend_npu:.`。两者的 `--metadata` 使用 AICPU 模式，串联同时核对
+每次完整调用只生成一次表。参数、真实checkpoint开关、性能边界与多卡
+未部署范围见[Grouped GEMM](../docs/mxfp4_grouped_gemm.md)。
+
 原 `repros/mhc_nested_raw.py` 已纳入 `probes/mhc_nested_raw.py` 和
 `compiler/test_nested_raw.py`。CPU 反例与同步回归属于 AscendFlow 自身的
 `tests/sync/test_nested_cell_channels.py`；不再保留一个无验收入口的悬置复现。
+
+`operators:router_grouped` 验证top-k直接输出GMM metadata、稳定分桶、主/draft形状与Graph；
+`operators:mxfp4_swiglu` 验证独立FP16输入输出、FP32核内计算，含真实TP维度和32K；
+直接模块入口的`--padded`检查TP2/4/8存储宽度、padding隔离和输出补零，`--dims`
+可指定已离线构建的紧凑维度。TP分片完整本地链路对照入口为`benchmarks.mxfp4_tp`，
+包含router metadata与BF16边界，比较原grouped、存储宽度直连和逐专家投影。
+`integration:router_grouped_moe` 串联router、GMM1、融合激活、GMM2和SGLang BF16边界，
+覆盖TP1/2/4/8本地分片；trace断言零AICPU、两次dtype转换及三次AF调用。
+相应性能入口是 `benchmarks.router_grouped` 和 `benchmarks.mxfp4_swiglu`；
+原始数据保存在本地忽略的 `runs/mxfp4_grouped/`。

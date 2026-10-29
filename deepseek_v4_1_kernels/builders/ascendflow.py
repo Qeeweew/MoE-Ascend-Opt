@@ -20,6 +20,7 @@ COMPILER = ROOT.parent / "AscendFlow"
 LOCAL_OPERATORS = {
     "rms_norm": ("elementwise.py", "rms_norm"),
     "clipped_swiglu": ("elementwise.py", "clipped_swiglu"),
+    "mxfp4_swiglu": ("elementwise.py", "mxfp4_swiglu"),
     "swa": ("swa.py", "swa_mla"),
     "draft_swa": ("swa.py", "draft_swa"),
     "draft_window": ("draft_window.py", "draft_window"),
@@ -29,6 +30,9 @@ LOCAL_OPERATORS = {
     "mhc_collapse": ("mhc.py", "mhc_collapse"),
     "dense_projection": ("projection.py", "dense_projection"),
     "wo_a_projection": ("projection.py", "wo_a_projection"),
+    "mxfp4_gemm": ("mxfp4.py", "mxfp4_gemm"),
+    "mxfp4_grouped_gemm": ("mxfp4.py", "mxfp4_grouped_gemm"),
+    "mxfp4_grouped_gemm_metadata": ("mxfp4.py", "mxfp4_grouped_gemm_metadata"),
 }
 
 

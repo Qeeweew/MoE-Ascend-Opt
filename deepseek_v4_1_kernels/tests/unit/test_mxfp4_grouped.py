@@ -1,0 +1,112 @@
+"""Packing and TP/EP checkpoint semantics, independently of device arithmetic."""
+
+import numpy as np
+import pytest
+from deepseek_v4_1_kernels.builders.mxfp4_grouped import pack_experts, shard_expert
+from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import fixture, weight
+
+
+def unpack(words, scales, n, k, pk):
+    # Decode the public address formula and signed ranks with an independent LUT.
+    decoded = np.empty((n, k), dtype=np.float16)
+    rank_lut = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=np.float32)
+    for panel in range((k + pk - 1) // pk):
+        rows = min(pk, k - panel * pk)
+        for col in range(0, n, 128):
+            width = min(128, n - col)
+            offset, soffset = (
+                (panel * n + col) * (pk // 8),
+                (panel * n + col) * (pk // 32),
+            )
+            w = (
+                words[offset : offset + pk * width // 8]
+                .view(np.uint32)
+                .reshape(pk, width // 8)
+            )
+            s = (
+                scales[soffset : soffset + pk * width // 32]
+                .reshape(pk // 32, width)
+                .repeat(32, axis=0)
+            )
+            ranks = (
+                ((w[:, :, None] >> (4 * np.arange(8, dtype=np.uint32))) & 15)
+                .reshape(pk, width)
+                .astype(np.int8)
+            )
+            ranks = np.where(ranks >= 8, ranks - 16, ranks)
+            assert not np.any(ranks == -8)
+            values = (
+                rank_lut[np.abs(ranks)]
+                * np.where(ranks < 0, -1, 1)
+                * (s.astype(np.float32) * 2)
+            )
+            decoded[col : col + width, panel * pk : panel * pk + rows] = values[:rows].T
+    return decoded
+
+
+@pytest.mark.parametrize("pk", (256, 512))
+@pytest.mark.parametrize("n,k", ((16, 32), (144, 288), (256, 512)))
+def test_rank_payload_preserves_all_nibbles_and_tail_layout(n, k, pk):
+    codes, scales = fixture(3, n, k)
+    p, s = pack_experts(zip(codes, scales), n=n, k=k, count=3, panel_k=pk)
+    for e in range(3):
+        np.testing.assert_array_equal(
+            unpack(p[e], s[e], n, k, pk), weight(codes[e], scales[e], k)
+        )
+
+
+@pytest.mark.parametrize("tp", (1, 2, 4, 8))
+def test_ep_selection_and_tp_gate_up_and_down_shards(tp):
+    e, h, i = 3, 128, 256
+    c13, s13 = fixture(e, 2 * i, h)
+    c2, s2 = fixture(e, h, i, seed=27)
+    for expert in (2, 0):  # EP's local order may differ from global expert IDs.
+        w13, w2 = weight(c13[expert], s13[expert], h), weight(c2[expert], s2[expert], i)
+        for rank in range(tp):
+            a, b = shard_expert(
+                c13[expert],
+                s13[expert],
+                c2[expert],
+                s2[expert],
+                tp_rank=rank,
+                tp_size=tp,
+            )
+            width = i // tp
+            p, q = pack_experts([a], n=2 * width, k=h, count=1)
+            np.testing.assert_array_equal(
+                unpack(p[0], q[0], 2 * width, h, 256),
+                np.concatenate(
+                    (
+                        w13[rank * width : (rank + 1) * width],
+                        w13[i + rank * width : i + (rank + 1) * width],
+                    )
+                ),
+            )
+            p, q = pack_experts([b], n=h, k=width, count=1)
+            np.testing.assert_array_equal(
+                unpack(p[0], q[0], h, width, 256),
+                w2[:, rank * width : (rank + 1) * width],
+            )
+
+
+@pytest.mark.parametrize("exponent", (0, 103, 144, 255))
+def test_inexact_scale_is_rejected_instead_of_silently_clamped(exponent):
+    codes = np.zeros((16, 16), dtype=np.uint8)
+    scales = np.full((16, 1), exponent, dtype=np.uint8)
+    with pytest.raises(ValueError, match="FP16 S/2"):
+        pack_experts([(codes, scales)], n=16, k=32, count=1)
+
+
+def test_expert_count_mismatch_cannot_publish_partial_payload():
+    with pytest.raises(ValueError, match="ended"):
+        pack_experts([], n=16, k=32, count=2)
+
+
+def test_compressed_padding_for_small_tp_shards():
+    c, s = fixture(2, 576, 288)
+    p, q = pack_experts(zip(c, s), n=576, k=288, count=2, storage_n=640)
+    for e in range(2):
+        decoded = unpack(p[e], q[e], 640, 512, 256)
+        np.testing.assert_array_equal(decoded[:576, :288], weight(c[e], s[e], 288))
+        np.testing.assert_array_equal(decoded[576:], 0)
+        np.testing.assert_array_equal(decoded[:, 288:], 0)
