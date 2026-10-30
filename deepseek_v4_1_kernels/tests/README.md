@@ -84,10 +84,46 @@ PYTHONPATH=Int8-gemm/build/lib:moe_ascend_npu:.:"${PYTHONPATH:-}" \
 
 `operators:router_grouped` 验证top-k直接输出GMM metadata、稳定分桶、主/draft形状与Graph；
 `operators:mxfp4_swiglu` 验证独立FP16输入输出、FP32核内计算，含真实TP维度和32K；
-直接模块入口的`--padded`检查TP2/4/8存储宽度、padding隔离和输出补零，`--dims`
+直接模块入口的`--dims`检查原生FP16输入/输出尺寸，
 可指定已离线构建的紧凑维度。TP分片完整本地链路对照入口为`benchmarks.mxfp4_tp`，
-包含router metadata与BF16边界，比较原grouped、存储宽度直连和逐专家投影。
+包含router metadata与BF16边界，比较原生shape grouped和逐专家投影。
+`benchmarks.mxfp4_native_tp8`独立比较真实上下投影，覆盖小batch、大batch、独立参考及Graph换counts。
 `integration:router_grouped_moe` 串联router、GMM1、融合激活、GMM2和SGLang BF16边界，
 覆盖TP1/2/4/8本地分片；trace断言零AICPU、两次dtype转换及三次AF调用。
 相应性能入口是 `benchmarks.router_grouped` 和 `benchmarks.mxfp4_swiglu`；
 原始数据保存在本地忽略的 `runs/mxfp4_grouped/`。
+
+W8A8 group128/256独立资格（先用`builders.w8a8 --group-size 128/256`
+显式选择分组并构建对应shape与ND/NZ布局）：
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=5 ASCEND_DEVICE_ID=0 python -m \
+  deepseek_v4_1_kernels.tests.operators.test_w8a8 --physical 5 \
+  --directory deepseek_v4_1_kernels/build/w8a8/my-immutable-version
+```
+
+覆盖直接INT8 RNE、FP16最小scale与unit scale、非默认stream、更新输入Graph、
+输出canary、完整signed INT8负极值；K8192额外检查对应分组的精确FP32累加反例。
+group256使用FIX 2^-7，补偿scale乘128。FP16 coefficient的合法范围、
+舍入与下溢合同见[W8A8](../docs/w8a8.md)。
+性能入口单独为`benchmarks.w8a8`，不在该数值资格中计时。
+构建器自动选择通用、完整tile或四槽macro路径，已删除实验调参开关。
+跨方法扫描使用`benchmarks.torch_npu_dense_int8 --group-builds ...`，
+统一`--weight-copies`、`--calls`和`--samples`，命令见[W8A8](../docs/w8a8.md)。
+`benchmarks.w8a8 --profile`同时记录单权重eager与八权重
+Graph内task；普通event区间与profiling内的event/wall/task必须分别报告。
+
+AscendFlow公共JIT接入验收（同一cache第二次禁止任何编译）：
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=5 ASCEND_DEVICE_ID=0 python -m \
+  deepseek_v4_1_kernels.tests.integration.test_ascendflow_jit --physical 5 \
+  --cache runs/jit/cache --output runs/jit/cold.json
+ASCEND_RT_VISIBLE_DEVICES=5 ASCEND_DEVICE_ID=0 python -m \
+  deepseek_v4_1_kernels.tests.integration.test_ascendflow_jit --physical 5 \
+  --cache runs/jit/cache --cache-only --output runs/jit/cached.json
+```
+
+覆盖构造/绑定时JIT、真实磁盘缓存复用、预绑定调用、非默认stream、更新输入Graph、
+捕获时拒绝新特化，以及prepared MoE的两次GEMM和一次FP32计算SwiGLU。
+Profiler从设备kernel详情检查launch数，不依赖已删除的`dsv41::af_run`封装。

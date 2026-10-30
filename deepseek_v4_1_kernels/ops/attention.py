@@ -5,7 +5,9 @@ from __future__ import annotations
 import torch
 import torch_npu  # noqa: F401
 
-from deepseek_v4_1_kernels.runtime.ascendflow import load_kernel
+from deepseek_v4_1_kernels.ascendflow_ops.draft_window import draft_window
+from deepseek_v4_1_kernels.ascendflow_ops.sparse_attention import sparse_mla
+from deepseek_v4_1_kernels.ascendflow_ops.swa import draft_swa, swa_mla
 from deepseek_v4_1_kernels.runtime.native import (
     check_tensor as _tensor,
 )
@@ -32,8 +34,38 @@ def _empty_attention(kernel, q, out):
 class WindowAttention:
     """BF16 causal C0/SWA128, FP32 sink/statistics, shared KV, TND queries."""
 
-    def __init__(self, runtime, library):
-        self.kernel = load_kernel(runtime, library, "swa_mla")
+    def __init__(self, runtime=None, *, batch=1, tokens=6):
+        self.kernel = swa_mla.compile(runtime=runtime, B=batch, T=tokens)
+
+    def bind(
+        self,
+        q,
+        kv,
+        block_table,
+        cu_seqlens_q,
+        lengths,
+        sinks,
+        window_lengths,
+        *,
+        out,
+    ):
+        if q.shape[0] == 0:
+            _empty_attention(self.kernel, q, out)
+            return lambda: None
+        if block_table.ndim != 2 or block_table.shape[1] < 1:
+            raise ValueError(
+                "nonempty attention requires a positive page-table capacity"
+            )
+        return self.kernel.bind(
+            q=q,
+            kv=kv,
+            block_table=block_table,
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_kv=lengths,
+            window_lengths=window_lengths,
+            sinks=sinks,
+            attention_out=out,
+        )
 
     def __call__(
         self,
@@ -47,24 +79,10 @@ class WindowAttention:
         *,
         out=None,
     ):
-        if out is None:
-            out = q.new_empty(q.shape)
-        if q.shape[0] == 0:
-            return _empty_attention(self.kernel, q, out)
-        if block_table.ndim != 2 or block_table.shape[1] < 1:
-            raise ValueError(
-                "nonempty attention requires a positive page-table capacity"
-            )
-        self.kernel(
-            q=q,
-            kv=kv,
-            block_table=block_table,
-            cu_seqlens_q=cu_seqlens_q,
-            seqused_kv=lengths,
-            window_lengths=window_lengths,
-            sinks=sinks,
-            attention_out=out,
-        )
+        out = q.new_empty(q.shape) if out is None else out
+        self.bind(
+            q, kv, block_table, cu_seqlens_q, lengths, sinks, window_lengths, out=out
+        )()
         return out
 
 
@@ -75,8 +93,55 @@ class SparseAttention:
     compressed inputs; all thirteen source tensors remain explicit.
     """
 
-    def __init__(self, runtime, library):
-        self.kernel = load_kernel(runtime, library, "sparse_mla")
+    def __init__(self, runtime=None, *, batch=1, tokens=6, ratio=1):
+        if ratio not in {1, 2}:
+            raise ValueError("compressed attention ratio must be 1 or 2")
+        self.kernel = sparse_mla.compile(
+            runtime=runtime, B=batch, T=tokens, RATIO=ratio, DTYPE="bf16"
+        )
+
+    def bind(
+        self,
+        q,
+        kv,
+        compressed_kv,
+        indices,
+        block_table,
+        compressed_table,
+        cu_seqlens_q,
+        lengths,
+        compressed_lengths,
+        residual,
+        window_lengths,
+        sinks,
+        *,
+        out,
+    ):
+        if q.shape[0] == 0:
+            _empty_attention(self.kernel, q, out)
+            return lambda: None
+        if any(
+            table.ndim != 2 or table.shape[1] < 1
+            for table in (block_table, compressed_table)
+        ):
+            raise ValueError(
+                "nonempty attention requires positive original/compressed page-table capacities"
+            )
+        return self.kernel.bind(
+            q=q,
+            ori_kv=kv,
+            cmp_kv=compressed_kv,
+            cmp_sparse_indices=indices,
+            ori_block_table=block_table,
+            cmp_block_table=compressed_table,
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_ori_kv=lengths,
+            seqused_cmp_kv=compressed_lengths,
+            cmp_residual_kv=residual,
+            ori_topk_length=window_lengths,
+            sinks=sinks,
+            attention_out=out,
+        )
 
     def __call__(
         self,
@@ -95,47 +160,36 @@ class SparseAttention:
         *,
         out=None,
     ):
-        if out is None:
-            out = q.new_empty(q.shape)
-        if q.shape[0] == 0:
-            return _empty_attention(self.kernel, q, out)
-        if any(
-            table.ndim != 2 or table.shape[1] < 1
-            for table in (block_table, compressed_table)
-        ):
-            raise ValueError(
-                "nonempty attention requires positive original/compressed page-table capacities"
-            )
-        self.kernel(
-            q=q,
-            ori_kv=kv,
-            cmp_kv=compressed_kv,
-            cmp_sparse_indices=indices,
-            ori_block_table=block_table,
-            cmp_block_table=compressed_table,
-            cu_seqlens_q=cu_seqlens_q,
-            seqused_ori_kv=lengths,
-            seqused_cmp_kv=compressed_lengths,
-            cmp_residual_kv=residual,
-            ori_topk_length=window_lengths,
-            sinks=sinks,
-            attention_out=out,
-        )
+        out = q.new_empty(q.shape) if out is None else out
+        self.bind(
+            q,
+            kv,
+            compressed_kv,
+            indices,
+            block_table,
+            compressed_table,
+            cu_seqlens_q,
+            lengths,
+            compressed_lengths,
+            residual,
+            window_lengths,
+            sinks,
+            out=out,
+        )()
         return out
 
 
 class DraftAttention:
     """BF16 noncausal DSpark window; sink counts once, zero output for padding."""
 
-    def __init__(self, runtime, library):
-        self.kernel = load_kernel(runtime, library, "draft_swa")
+    def __init__(self, runtime=None, *, batch=1, tokens=6, capacity=256):
+        self.kernel = draft_swa.compile(runtime=runtime, B=batch, T=tokens, S=capacity)
 
-    def __call__(self, q, window, cu, visible_counts, sinks, *, out=None):
-        if out is None:
-            out = torch.empty_like(q)
+    def bind(self, q, window, cu, visible_counts, sinks, *, out):
         if q.shape[0] == 0:
-            return _empty_attention(self.kernel, q, out)
-        self.kernel(
+            _empty_attention(self.kernel, q, out)
+            return lambda: None
+        return self.kernel.bind(
             q=q,
             window=window,
             cu=cu,
@@ -143,17 +197,17 @@ class DraftAttention:
             sinks=sinks,
             out=out,
         )
+
+    def __call__(self, q, window, cu, visible_counts, sinks, *, out=None):
+        out = torch.empty_like(q) if out is None else out
+        self.bind(q, window, cu, visible_counts, sinks, out=out)()
         return out
 
 
 class DraftWindow:
-    """Drop-in gather contract with explicit precompiled AF library.
+    """BF16 window gather with persistent outputs, prepared before capture."""
 
-    Empty batch returns persistent empty tensors without loading or launching a
-    kernel. Nonempty shapes are checked against the compiled artifact by AF.
-    """
-
-    def __init__(self, runtime, batch, *, capacity=256, library=None, device="npu:0"):
+    def __init__(self, runtime=None, batch=1, *, capacity=256, device="npu:0"):
         if batch < 0 or capacity < 128 or capacity % 128:
             raise ValueError("nonnegative batch and128-aligned capacity required")
         self.device = torch.device(device)
@@ -167,11 +221,9 @@ class DraftWindow:
         )
         self.visible = torch.empty((batch, 8), dtype=torch.int32, device=self.device)
         if batch:
-            if library is None:
-                raise ValueError("explicit precompiled AF gather library required")
-            self.kernel = load_kernel(runtime, library, "draft_window")
+            self.kernel = draft_window.compile(runtime=runtime, B=batch, S=capacity)
 
-    def gather(self, kv, table, cu, lengths):
+    def bind(self, kv, table, cu, lengths):
         if kv.ndim != 4 or tuple(kv.shape[1:]) != (128, 1, 512):
             raise ValueError("KV must be BF16[pages,128,1,512]")
         _tensor(kv, torch.bfloat16, kv.shape, self.device, "kv")
@@ -182,7 +234,7 @@ class DraftWindow:
         _tensor(lengths, torch.int32, (self.batch,), self.device, "lengths")
         _disjoint((self.window, self.visible), (kv, table, cu, lengths))
         if self.batch:
-            self.kernel(
+            return self.kernel.bind(
                 kv=kv,
                 table=table,
                 cu=cu,
@@ -190,4 +242,8 @@ class DraftWindow:
                 window=self.window,
                 visible=self.visible,
             )
+        return lambda: None
+
+    def gather(self, kv, table, cu, lengths):
+        self.bind(kv, table, cu, lengths)()
         return self.window, self.visible

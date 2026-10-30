@@ -9,10 +9,10 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
+from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.builders.ascendflow import build_operator
 from deepseek_v4_1_kernels.ops.attention import DraftAttention, DraftWindow
 from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.references.draft import oracle_attention, oracle_window
 
 
@@ -34,9 +34,8 @@ def run_case(
         runtime,
         batch,
         capacity=capacity,
-        library=gather_root / f"b{batch}-s{capacity}/draft_window.so",
     )
-    op = DraftAttention(runtime, artifact / "draft_swa.so")
+    op = DraftAttention(runtime, batch=batch, tokens=total, capacity=capacity)
     q = torch.randn(total, 64, 512).bfloat16()
     kv = (torch.randn(blocks, 128, 1, 512) * 0.2).bfloat16()
     table = torch.randperm(blocks).int().reshape(batch, 8)

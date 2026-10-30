@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from ascendflow import jit
 from ascendflow import language as N
 
 # ruff: noqa: F821
 
 
-@N.prim_func(disjoint_external=True)
+@jit(disjoint_external=True)
 def draft_window(
     kv: N.Tensor((PAGES, 128, 1, 512), N.bf16),
     table: N.Tensor((B, COLUMNS), N.i32),

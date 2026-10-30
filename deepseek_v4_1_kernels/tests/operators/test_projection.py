@@ -11,6 +11,7 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
+from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.builders.ascendflow import build_operator
 from deepseek_v4_1_kernels.ops.elementwise import ClippedSwiGLU
 from deepseek_v4_1_kernels.ops.projection import (
@@ -21,7 +22,6 @@ from deepseek_v4_1_kernels.ops.projection import (
     repack_wo_a,
 )
 from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.references.projection import (
     compare,
     output_canary,
@@ -45,7 +45,9 @@ def dense(runtime, base, records):
     for case in ("dense-small", "dense-c2", "dense-up", "dense-down"):
         _, params = CASES[case]
         k, n = params["K"], params["COLUMNS"]
-        op = DenseProjection(runtime, base / case / "dense_projection.so")
+        op = DenseProjection(
+            runtime, k=k, columns=n, out_dtype=params.get("OUT_DTYPE", "bf16")
+        )
         fp32 = params.get("OUT_DTYPE") == "f32"
         weight = (torch.randn(n, k) * 0.1).bfloat16()
         packed = repack_linear(weight).npu()
@@ -88,7 +90,7 @@ def wo_a(runtime, base, records):
     for case in ("wo-a-small", "wo-a-real"):
         _, params = CASES[case]
         g, k, n = params["GROUP_COUNT"], params["K"], params["RANK"]
-        op = WoAProjection(runtime, base / case / "wo_a_projection.so")
+        op = WoAProjection(runtime, k=k, groups=g, rank=n)
         weight = (torch.randn(g, n, k) * 0.1).bfloat16()
         viewed = repack_wo_a(weight)
         assert (
@@ -174,10 +176,10 @@ def wo_a(runtime, base, records):
 
 
 def shared_mlp(runtime, base, swiglu_library, records):
-    gate_op = DenseProjection(runtime, base / "dense-up/dense_projection.so")
-    up_op = DenseProjection(runtime, base / "dense-up/dense_projection.so")
-    down_op = DenseProjection(runtime, base / "dense-down/dense_projection.so")
-    swiglu = ClippedSwiGLU(runtime, swiglu_library)
+    gate_op = DenseProjection(runtime, k=5120, columns=2304)
+    up_op = DenseProjection(runtime, k=5120, columns=2304)
+    down_op = DenseProjection(runtime, k=2304, columns=5120)
+    swiglu = ClippedSwiGLU(runtime)
     wg = (torch.randn(2304, 5120) * 0.03).bfloat16()
     wu = (torch.randn(2304, 5120) * 0.03).bfloat16()
     wd = (torch.randn(5120, 2304) * 0.03).bfloat16()

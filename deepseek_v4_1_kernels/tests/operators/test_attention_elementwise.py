@@ -14,11 +14,11 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
+from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.builders.ascendflow import build_operator
 from deepseek_v4_1_kernels.ops.attention import SparseAttention, WindowAttention
 from deepseek_v4_1_kernels.ops.elementwise import ClippedSwiGLU, RMSNorm
 from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.references.attention import (
     attention_data,
     attention_oracle,
@@ -40,8 +40,8 @@ def compare(actual, expected, label, *, atol=0.005, rtol=0.02):
 
 
 def elementwise(runtime, directory, records):
-    norm = RMSNorm(runtime, directory / "rms_norm/rms_norm.so")
-    swiglu = ClippedSwiGLU(runtime, directory / "clipped_swiglu/clipped_swiglu.so")
+    norm = RMSNorm(runtime)
+    swiglu = ClippedSwiGLU(runtime)
     for mode, op, d in (("rms", norm, 5120), ("swiglu", swiglu, 2304)):
         for m in (0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 257):
             x = torch.randn(m, d).bfloat16()
@@ -120,7 +120,7 @@ def task_queue_order(runtime, directory, records):
     readback would drain the Torch-NPU host task queue and hide stale reads.
     The deterministic host queue model lives in AF's tensor-runtime tests.
     """
-    swiglu = ClippedSwiGLU(runtime, directory / "clipped_swiglu/clipped_swiglu.so")
+    swiglu = ClippedSwiGLU(runtime)
     gate = torch.ones((128, 2304), device="npu", dtype=torch.bfloat16)
     up, output = torch.zeros_like(gate), torch.empty_like(gate)
     expected = (torch.nn.functional.silu(torch.ones((128, 2304))) * 8).bfloat16()
@@ -160,10 +160,13 @@ def attention(
         else [[0, 2, 0, 14], [1, 2, 6, 7], [3, 4, 5, 4], [8, 0, 8, 0], [6, 6, 4, 0]]
     )
     for mode in ("swa", "c1", "c2"):
-        artifact = directory / (mode + ("-var" if variant else ""))
-        entry = "swa_mla" if mode == "swa" else "sparse_mla"
         cls = WindowAttention if mode == "swa" else SparseAttention
-        op = cls(runtime, artifact / (entry + ".so"))
+        op = cls(
+            runtime,
+            batch=b,
+            tokens=t,
+            **({"ratio": int(mode[1])} if mode != "swa" else {}),
+        )
         for qlens in qlens_cases:
             for case in (
                 "empty",
@@ -352,7 +355,6 @@ def prefill_attention(runtime, directory, records, *, tokens, capacity):
     All device output rows are written and checked for finite values, and the
     trailing canary catches writes beyond the 8192-query allocation.
     """
-    artifact_root = directory / f"b{capacity}_t{tokens}"
     for batch in sorted({1, capacity}):
         counts = [tokens] if batch == 1 else [1] * (batch - 1) + [tokens - batch + 1]
         cu = [0] + list(torch.tensor(counts).cumsum(0).tolist())
@@ -373,9 +375,13 @@ def prefill_attention(runtime, directory, records, *, tokens, capacity):
         )
         samples = [t for t in samples if 0 <= t < tokens]
         for mode in ("swa", "c1", "c2"):
-            entry = "swa_mla" if mode == "swa" else "sparse_mla"
             cls = WindowAttention if mode == "swa" else SparseAttention
-            op = cls(runtime, artifact_root / mode / (entry + ".so"))
+            op = cls(
+                runtime,
+                batch=capacity,
+                tokens=tokens,
+                **({"ratio": int(mode[1])} if mode != "swa" else {}),
+            )
             storage = torch.full(
                 (tokens * 64 * 512 + 256,), 123, dtype=torch.bfloat16, device="npu"
             )
@@ -476,17 +482,10 @@ def main():
             params = {}
             suffix = ""
             if args.large_tokens and name in {"swa", "c1", "c2"}:
-                params = {"B": 1, "T": args.large_tokens, "MAX_SEQ": 4096}
+                params = {"B": 1, "T": args.large_tokens}
             if args.variant and name in {"swa", "c1", "c2"}:
                 suffix = "-var"
-                params = {"B": 4, "T": 16, "MAX_SEQ": 1024}
-                params.update(
-                    {"BLOCKS": 32}
-                    if name == "swa"
-                    else {"ORI_BLOCKS": 32, "CMP_BLOCKS": 32}
-                )
-            if args.max_seq and name in {"swa", "c1", "c2"}:
-                params["MAX_SEQ"] = args.max_seq
+                params = {"B": 4, "T": 16}
             print("BUILD", name, params, flush=True)
             build_operator(name, args.output / (name + suffix), **params)
     health = subprocess.check_output(["npu-smi", "info"], text=True)

@@ -29,8 +29,8 @@ SGLang，而不维护 SGLang 或 `sgl-kernel-npu` 的源码分叉。
   Ascend 型号支持该算子，就推断 910B 可用。
 - DeepSeek V4.1 新增的 910B kernel 先独立存放在仓库根目录
   `deepseek_v4_1_kernels/`，包括按需添加的 Ascend C、Python / Triton 和
-  host launch / tiling 代码。当前使用显式离线按组件/shape增量构建和预编译动态库，
-  产物以不可覆盖路径与原子symlink发布；wheel、算子注册与SGLang接入方式待定，
+  host launch / tiling 代码。AscendFlow算子接口统一使用工具链JIT，热循环预绑定、Graph捕获前预热；显式离线构建仅供独立验收，
+  native算子仍显式按组件增量构建。产物以不可覆盖路径原子发布；wheel与SGLang接入方式待定，
   不预先并入 `moe_ascend_npu/`。算子资格见该目录 `OPERATOR_STATUS.md`。
   调用接口统一在 `ops/`，共享运行逻辑在 `runtime/`，离线构建在 `builders/`；
   测试组与运行入口见 `deepseek_v4_1_kernels/tests/README.md`。

@@ -13,10 +13,10 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
+from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.ops.attention import SparseAttention
 from deepseek_v4_1_kernels.ops.qli import QLIPlan
 from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.references.attention import (
     attention_data,
     attention_oracle,
@@ -74,7 +74,7 @@ def run(mode, native, artifacts, records):
     output = torch.empty_like(device_args[0])
     stream = torch.npu.Stream()
     with TorchRuntime() as runtime:
-        attention = SparseAttention(runtime, artifacts / mode / "sparse_mla.so")
+        attention = SparseAttention(runtime, ratio=ratio)
 
         def chain():
             indexer.run(*index_inputs)

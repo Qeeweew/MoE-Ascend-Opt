@@ -9,9 +9,9 @@ import statistics
 from pathlib import Path
 
 import torch
+from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.ops.attention import DraftWindow
 from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.support.draft_inputs import data
 
 GEOMETRIES = ((1, 256), (4, 256), (43, 256), (1, 512))
@@ -25,9 +25,7 @@ def benchmark(runtime, root, records, graph_calls, samples, selected):
     for batch, capacity in GEOMETRIES:
         if selected and selected != f"{batch}:{capacity}":
             continue
-        op = DraftWindow(
-            runtime, batch, capacity=capacity, library=artifact(root, batch, capacity)
-        )
+        op = DraftWindow(runtime, batch, capacity=capacity)
         inputs = [x.npu() for x in data(batch, capacity)]
         stream = torch.npu.Stream()
         with torch.npu.stream(stream):

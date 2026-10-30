@@ -14,10 +14,10 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
+from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.ops.elementwise import RMSNorm
 from deepseek_v4_1_kernels.ops.projection import DenseProjection, repack_linear
 from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.references.fp8_weight import (
     reference as decode_reference,
 )
@@ -114,7 +114,7 @@ def dense(runtime, base, checkpoint, records):
     for label, (key, k, n, _) in DENSE.items():
         weight = checkpoint.bf16(key)
         assert tuple(weight.shape) == (n, k) and torch.isfinite(weight).all()
-        op = DenseProjection(runtime, base / label / "dense_projection.so")
+        op = DenseProjection(runtime, k=k, columns=n)
         packed = repack_linear(weight).npu()
         checkpoint_weight = weight
         for m in (1, 6, 33):
@@ -165,7 +165,7 @@ def norms(runtime, base, checkpoint, records):
     for d, key in NORMS.items():
         checkpoint_weight = checkpoint.bf16(key)
         assert tuple(checkpoint_weight.shape) == (d,)
-        op = RMSNorm(runtime, base / f"rms-{d}" / "rms_norm.so")
+        op = RMSNorm(runtime, dimension=d)
         gamma = checkpoint_weight.npu()
         for m in (0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 257):
             weight = checkpoint_weight

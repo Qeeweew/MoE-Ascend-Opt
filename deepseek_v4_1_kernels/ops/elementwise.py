@@ -1,11 +1,15 @@
 """BF16 RMSNorm and clipped SwiGLU."""
 
-from deepseek_v4_1_kernels.runtime.ascendflow import load_kernel
+from deepseek_v4_1_kernels.ascendflow_ops.elementwise import clipped_swiglu, rms_norm
+from deepseek_v4_1_kernels.config import V41
 
 
 class RMSNorm:
-    def __init__(self, runtime, library):
-        self.kernel = load_kernel(runtime, library, "rms_norm")
+    def __init__(self, runtime=None, *, dimension=V41.hidden, epsilon=1e-20):
+        self.kernel = rms_norm.compile(runtime=runtime, D=dimension, EPS=epsilon)
+
+    def bind(self, x, weight, *, out):
+        return self.kernel.bind(X=x, Weight=weight, Y=out)
 
     def __call__(self, x, weight, *, out=None):
         if out is None:
@@ -15,8 +19,11 @@ class RMSNorm:
 
 
 class ClippedSwiGLU:
-    def __init__(self, runtime, library):
-        self.kernel = load_kernel(runtime, library, "clipped_swiglu")
+    def __init__(self, runtime=None, *, dimension=V41.intermediate, limit=10.0):
+        self.kernel = clipped_swiglu.compile(runtime=runtime, D=dimension, CLAMP=limit)
+
+    def bind(self, gate, up, *, out):
+        return self.kernel.bind(Gate=gate, Up=up, Y=out)
 
     def __call__(self, gate, up, *, out=None):
         if out is None:

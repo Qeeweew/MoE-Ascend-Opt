@@ -355,14 +355,12 @@ class Chain:
             library=args.native / "libdsv41_kernels.so",
         )
         self.position = PositionQuant(device="npu:0", library_dir=args.native)
-        self.projection = DenseProjection(runtime, args.index_projection)
+        self.projection = DenseProjection(runtime, k=512, columns=128)
         assert (
             self.projection.columns == 128 and self.projection.dtype == torch.bfloat16
         )
-        self.norm = RMSNorm(runtime, args.index_norm)
-        self.attention = SparseAttention(
-            runtime, args.artifacts / f"c{ratio}" / "sparse_mla.so"
-        )
+        self.norm = RMSNorm(runtime, dimension=128)
+        self.attention = SparseAttention(runtime, batch=1, tokens=T, ratio=ratio)
         self.indexer = QLIPlan(
             [0, T],
             c["cmplen"],
@@ -616,7 +614,7 @@ def check(chain, c, label, records, *, full):
 
 
 def device_checks(args, records):
-    from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
+    from ascendflow import TorchRuntime
 
     assert os.environ.get("ASCEND_RT_VISIBLE_DEVICES") == str(args.physical)
     torch.npu.set_device(0)

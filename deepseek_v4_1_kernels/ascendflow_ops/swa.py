@@ -6,6 +6,7 @@ reads paged KV; the draft entry consumes the explicitly gathered dense window.
 
 from __future__ import annotations
 
+from ascendflow import jit
 from ascendflow import language as N
 
 from deepseek_v4_1_kernels.ascendflow_ops.attention_gather import query_metadata
@@ -68,7 +69,7 @@ def window_finish(products, sums, destination, buffers, sid, REFINE):
         N.copy(output, destination[row : row + 8, :])
 
 
-@N.prim_func(disjoint_external=True)
+@jit(disjoint_external=True)
 def swa_mla(
     q: N.Tensor((T, H, D), N.bf16),
     kv: N.Tensor((BLOCKS, 128, 1, D), N.bf16),
@@ -276,7 +277,7 @@ def draft_pv(kv, p, products, p1, v1, a0, b0, c0, batch, S, D):
         N.copy(c0, products[:, d : d + 256])
 
 
-@N.prim_func(disjoint_external=True)
+@jit(disjoint_external=True)
 def draft_swa(
     q: N.Tensor((T, 64, 512), N.bf16),
     window: N.Tensor((B, S, 512), N.bf16),

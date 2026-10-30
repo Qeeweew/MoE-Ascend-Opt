@@ -6,6 +6,7 @@ QK and PV keep explicit L1/L0 rings, with one persistent query pipeline.
 
 from __future__ import annotations
 
+from ascendflow import jit
 from ascendflow import language as N
 
 from deepseek_v4_1_kernels.ascendflow_ops.attention_gather import (
@@ -217,7 +218,7 @@ def pv_tile(cache, geometry, P, PV, l1, p1, l0, S, PAGE, D, C, TABLE_PAGES, KEEP
             N.copy(c0[:, (column % 2) * C : (column % 2 + 1) * C], PV[:, d : d + C])
 
 
-@N.prim_func(disjoint_external=True)
+@jit(disjoint_external=True)
 def sparse_mla(
     q: N.Tensor((T, H, D), DTYPE),
     ori_kv: N.Tensor((ORI_BLOCKS, PAGE, 1, D), DTYPE),

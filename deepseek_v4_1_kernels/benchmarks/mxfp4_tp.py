@@ -56,6 +56,7 @@ def run(args):
     import torch
     import torch.nn.functional as F
     import torch_npu  # noqa: F401
+    from ascendflow import TorchRuntime
     from deepseek_v4_1_kernels.builders.mxfp4_grouped import pack_experts
     from deepseek_v4_1_kernels.config import V41
     from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import (
@@ -64,7 +65,6 @@ def run(args):
         MXFP4SwiGLU,
     )
     from deepseek_v4_1_kernels.ops.router import Router
-    from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
     from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import fixture, weight
     from torch_npu.profiler import ProfilerActivity, profile, tensorboard_trace_handler
 
@@ -76,22 +76,24 @@ def run(args):
     records, checks, artifacts = [], [], {}
 
     with TorchRuntime() as runtime:
-        compact = MXFP4SwiGLU(runtime, args.activation / str(d) / "mxfp4_swiglu.so")
+        compact = MXFP4SwiGLU(runtime, logical_d=d)
         for policy in args.policies:
             root = args.artifact / policy
             up = MXFP4GroupedGemm(
                 runtime,
-                root / "up/mxfp4_grouped_gemm_metadata.so",
                 logical_k=h,
                 logical_n=2 * d,
                 metadata=True,
+                experts=e,
+                policy=policy,
             )
             down = MXFP4GroupedGemm(
                 runtime,
-                root / "down/mxfp4_grouped_gemm_metadata.so",
                 logical_k=d,
                 logical_n=h,
                 metadata=True,
+                experts=e,
+                policy=policy,
             )
             plain_up = runtime.kernel(root / "up-plain/mxfp4_gemm.so", "mxfp4_gemm")
             plain_down = runtime.kernel(root / "down-plain/mxfp4_gemm.so", "mxfp4_gemm")
@@ -129,11 +131,9 @@ def run(args):
                     s[expert].copy_(torch.from_numpy(sh[index]))
                 return p, s
 
-            wa = packed(a, sa, h, 2 * d, up.storage_n)
-            wb = packed(b, sb, d, h, down.storage_n)
-            old = MXFP4LocalExperts(up, down, wa, wb, activation_op=compact)
-            new = MXFP4LocalExperts(up, down, wa, wb)
-            assert new.padded_intermediates
+            wa = packed(a, sa, h, 2 * d, up.n)
+            wb = packed(b, sb, d, h, down.n)
+            new = MXFP4LocalExperts(up, down, wa, wb, activation_op=compact)
             kernel = new.activation_op.kernel
             artifacts[str(kernel.library)] = hashlib.sha256(
                 kernel.library.read_bytes()
@@ -172,11 +172,9 @@ def run(args):
                     routing = router.grouped(logits, **route_args)
                     x = source.to(torch.float16)
                     if backend != "plain":
-                        result = (old if backend == "old" else new)(
-                            x, metadata=routing.metadata
-                        )
+                        result = new(x, routing.metadata)
                     else:
-                        gu = x.new_empty((len(x), up.storage_n))
+                        gu = x.new_empty((len(x), up.n))
                         begin = 0
                         for expert in active:
                             end = int(ends[expert])
@@ -187,8 +185,7 @@ def run(args):
                                 C=gu[begin:end],
                             )
                             begin = end
-                        value = compact(gu[:, : 2 * d].contiguous())
-                        value = F.pad(value, (0, down.storage_k - d))
+                        value = compact(gu)
                         result = x.new_empty((len(x), h))
                         begin = 0
                         for expert in active:
@@ -202,8 +199,8 @@ def run(args):
                             begin = end
                     return result.to(torch.bfloat16)
 
-                expected = invoke("old")
-                for name in ("new", "plain"):
+                expected = invoke("new")
+                for name in ("plain",):
                     assert torch.equal(invoke(name), expected), (policy, tokens, name)
                 # Independent E2M1/FP64 reference for the first expert's first row.
                 expert = int(active[0])
@@ -235,7 +232,7 @@ def run(args):
                 )
 
                 if policy == "small" and tokens == 6 and not disjoint:
-                    for name in ("old", "new"):
+                    for name in ("new",):
                         directory = args.output / f"trace-{name}"
                         with profile(
                             activities=[ProfilerActivity.CPU, ProfilerActivity.NPU],
@@ -258,7 +255,7 @@ def run(args):
                         checks.append({"backend": name, "tasks": task_names})
 
                 graphs, outputs = {}, {}
-                for name in ("old", "new", "plain"):
+                for name in ("new", "plain"):
                     stream = torch.npu.Stream()
                     stream.wait_stream(torch.npu.current_stream())
                     with torch.npu.stream(stream):
@@ -277,7 +274,7 @@ def run(args):
                 for trial in range(3):
                     events = []
                     for repeat in range(args.repeats):
-                        names = ("old", "new", "plain")
+                        names = ("new", "plain")
                         for name in names if (trial + repeat) % 2 == 0 else names[::-1]:
                             start, stop = (
                                 torch.npu.Event(enable_timing=True) for _ in range(2)
@@ -323,7 +320,7 @@ def run(args):
                         live.fill_(tokens if ids else 0)
                         logits.copy_(torch.from_numpy(logits_h))
                         source.normal_(0, 0.125)
-                        expected = invoke("old")
+                        expected = invoke("new")
                         graphs["new"].replay()
                         torch.npu.synchronize()
                         assert torch.equal(outputs["new"], expected)
@@ -337,8 +334,8 @@ def run(args):
                     gu = source.new_empty((len(source), 2 * d), dtype=torch.float16)
                     act = source.new_empty((len(source), d), dtype=torch.float16)
                     x = source.half()
-                    new(x, metadata=first.metadata, gate_up=gu, activation=act)
-                    gu_expected = up(x, *wa, metadata=first.metadata)
+                    new(x, first.metadata, gate_up=gu, activation=act)
+                    gu_expected = up(x, *wa, first.metadata)
                     assert torch.equal(gu, gu_expected)
                     assert torch.equal(act, compact(gu_expected))
                     checks.append({"logical_preallocated_intermediates": "equal"})
@@ -351,7 +348,7 @@ def run(args):
                 "artifacts": artifacts,
                 "checks": checks,
                 "cases": records,
-                "timing": "Graph device-event span; router metadata + BF16 boundaries + both projections + SwiGLU + intermediate copies; already sorted rows; no combine/HCCL",
+                "timing": "Graph device-event span; router metadata + BF16 boundaries + both native projections + FP32-compute FP16 SwiGLU; already sorted rows; no combine/HCCL; no padding/crop/copy",
             },
             indent=2,
         )

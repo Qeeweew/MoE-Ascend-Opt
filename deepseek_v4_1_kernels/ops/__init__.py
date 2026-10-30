@@ -37,6 +37,9 @@ _EXPORTS = {
     "MXFP4GroupedGemm": "mxfp4_grouped_gemm",
     "MXFP4LocalExperts": "mxfp4_grouped_gemm",
     "MXFP4SwiGLU": "mxfp4_grouped_gemm",
+    "W8A8Group": "w8a8",
+    "PreparedW8A8": "w8a8",
+    "quantize_weight_group": "w8a8",
 }
 __all__ = list(_EXPORTS)
 

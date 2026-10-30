@@ -1,1 +1,1 @@
-"""AscendFlow sources; imported only by explicit offline builds."""
+"""Project-owned AscendFlow JIT definitions and inline helpers."""

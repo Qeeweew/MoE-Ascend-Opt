@@ -35,9 +35,11 @@ def _dsl_dependencies(source):
             elif isinstance(node, ast.Import):
                 modules = [alias.name for alias in node.names]
             for module in modules:
-                if module.startswith("examples."):
-                    candidate = COMPILER.joinpath(*module.split("."))
-                elif module.startswith("deepseek_v4_1_kernels."):
+                if module == "examples" or module.startswith("examples."):
+                    raise ValueError(
+                        "operator DSL helpers must be owned by this project, not compiler examples"
+                    )
+                if module.startswith("deepseek_v4_1_kernels."):
                     candidate = ROOT.joinpath(*module.split(".")[1:])
                 else:
                     continue

@@ -32,7 +32,7 @@ find_library(NUMA_LIBRARY numa REQUIRED)
 
 set(DSV41_COMPONENTS "engram;qli;engram_ops;position_quant;compressor;mhc;router;ced;fp8_weight;dspark_schedule;mxfp4_prefill;mxfp4_metadata" CACHE STRING "Native components")
 set(device_sources)
-set(host_sources native/library.cpp extension/native_ops.cpp extension/ascendflow.cpp
+set(host_sources native/library.cpp extension/native_ops.cpp
   extension/host_memory.cpp extension/prefill.cpp)
 foreach(component IN LISTS DSV41_COMPONENTS)
   if(NOT component STREQUAL "mxfp4_metadata")

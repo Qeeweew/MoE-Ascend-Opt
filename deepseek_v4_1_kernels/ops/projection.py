@@ -1,8 +1,12 @@
-"""Precompiled BF16 dense/shared-MLP/wo_a projections; no online compilation."""
+"""BF16 JIT projections and the shared expert MLP."""
 
 from __future__ import annotations
 
-from deepseek_v4_1_kernels.runtime.ascendflow import load_kernel
+from deepseek_v4_1_kernels.ascendflow_ops.projection import (
+    dense_projection,
+    wo_a_projection,
+)
+from deepseek_v4_1_kernels.config import V41
 
 
 def repack_linear(weight):
@@ -26,14 +30,25 @@ def repack_wo_a(weight, groups=8):
 
 
 class DenseProjection:
-    def __init__(self, runtime, library):
-        self.kernel = load_kernel(runtime, library, "dense_projection")
-        self.runtime = self.kernel.runtime
-        spec = next(t for t in self.kernel.metadata["tensors"] if t["name"] == "Y")
-        self.columns = spec["shape"][1]
-        self.dtype = getattr(
-            self.runtime.torch, "bfloat16" if spec["dtype"] == "bf16" else "float32"
+    def __init__(
+        self,
+        runtime=None,
+        *,
+        k=V41.hidden,
+        columns=V41.head_dim,
+        out_dtype="bf16",
+    ):
+        self.kernel = dense_projection.compile(
+            runtime=runtime, K=k, COLUMNS=columns, OUT_DTYPE=out_dtype
         )
+        self.runtime = self.kernel.runtime
+        self.columns = columns
+        self.dtype = getattr(
+            self.runtime.torch, "bfloat16" if out_dtype == "bf16" else "float32"
+        )
+
+    def bind(self, x, weight, *, out):
+        return self.kernel.bind(X=x, W=weight, Y=out)
 
     def __call__(self, x, weight, *, out=None):
         if out is None:
@@ -43,14 +58,26 @@ class DenseProjection:
 
 
 class WoAProjection:
-    def __init__(self, runtime, library):
-        self.kernel = load_kernel(runtime, library, "wo_a_projection")
+    def __init__(
+        self,
+        runtime=None,
+        *,
+        k=V41.wo_k,
+        groups=V41.wo_groups,
+        rank=V41.wo_rank,
+    ):
+        self.kernel = wo_a_projection.compile(
+            runtime=runtime,
+            K=k,
+            GROUP_COUNT=groups,
+            RANK=rank,
+            BN=128 if rank % 256 else 256,
+        )
         self.runtime = self.kernel.runtime
-        spec = next(t for t in self.kernel.metadata["tensors"] if t["name"] == "Y")
-        self.groups, self.rank = spec["shape"][1:]
-        weight = next(t for t in self.kernel.metadata["tensors"] if t["name"] == "W")
-        if weight["shape"][:2] != [self.groups, self.rank]:
-            raise ValueError("rebuild wo_a_projection for checkpoint [G,R,K] weights")
+        self.groups, self.rank = groups, rank
+
+    def bind(self, x, weight, *, out):
+        return self.kernel.bind(X=x, W=weight, Y=out)
 
     def __call__(self, x, weight, *, out=None):
         if out is None:

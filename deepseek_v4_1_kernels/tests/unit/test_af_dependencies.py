@@ -1,5 +1,6 @@
 """Cache tracks nested DSL helpers without invalidating unrelated operators."""
 
+import pytest
 from deepseek_v4_1_kernels.builders import cache as af_cache
 
 
@@ -37,13 +38,19 @@ def test_attention_helpers_are_local():
     }
 
 
-def test_projection_keeps_grouped_gemm_dependency():
+def test_projection_owns_its_gemm_helpers():
     assert af_cache._dsl_dependencies(
         af_cache.ROOT / "ascendflow_ops/projection.py"
     ) == {
         af_cache.ROOT / "ascendflow_ops/projection.py",
-        af_cache.COMPILER / "examples/moe/grouped_gemm.py",
     }
+
+
+def test_toolchain_example_dependency_is_rejected(tmp_path):
+    source = tmp_path / "operator.py"
+    source.write_text("from examples.moe.grouped_gemm import compute_expert\n")
+    with pytest.raises(ValueError, match="owned by this project"):
+        af_cache._dsl_dependencies(source)
 
 
 def test_mxfp4_device_source_is_self_contained():

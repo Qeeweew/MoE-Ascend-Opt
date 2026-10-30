@@ -20,7 +20,7 @@ shared MLP、wo_a。C2已提供模型补丁；wo_a现新增直接读取checkpoin
 不把 1..8 的验收范围当作 batch 上限。
 
 ```python
-from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
+from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.builders.ascendflow import build_operator
 from deepseek_v4_1_kernels.ops.projection import (
     DenseProjection,
@@ -38,13 +38,13 @@ build_operator("dense_projection", "build/shared-down", K=2304, COLUMNS=5120)
 build_operator("wo_a_projection", "build/wo-a", GROUP_COUNT=8, K=4096, RANK=1024)
 
 runtime = TorchRuntime()
-proj = DenseProjection(runtime, "build/c2-proj/dense_projection.so")
+proj = DenseProjection(runtime, k=5120, columns=512, out_dtype="f32")
 packed_wkv = repack_linear(wkv_bf16)  # 启动期 [N,K] -> [1,K,N]
 kv_fp32 = proj(hidden_bf16, packed_wkv, out=kv_fp32)
 # wgate 使用另一份权重和独立连续输出，避免 fused [T,1024] 的非连续列切片。
 score_fp32 = proj(hidden_bf16, packed_wgate, out=score_fp32)
 
-woa = WoAProjection(runtime, "build/wo-a/wo_a_projection.so")
+woa = WoAProjection(runtime)
 packed_woa = repack_wo_a(woa_bf16)  # [8192,4096] -> [8,1024,4096]，仅view，无副本
 o_low_rank = woa(inverse_rope_out.view(T, 8, 4096), packed_woa, out=o_low_rank)
 ```

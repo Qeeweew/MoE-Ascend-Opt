@@ -1,15 +1,13 @@
 """V4.1/910B BF16 Q/K preparation and FP32 compressor projections.
 
 The C2 GEMMs consume startup-repacked BF16 weights and publish FP32 directly.
-All artifacts are explicit offline builds; no forward compiles or repacks.
+JIT specializations are prepared before Graph capture; repacking occurs at load time.
 """
 
 from __future__ import annotations
 
 import logging
-import os
 from functools import cache, wraps
-from pathlib import Path
 
 import torch
 
@@ -22,35 +20,15 @@ logger = logging.getLogger(__name__)
 @cache
 def compressor_projection():
     from deepseek_v4_1_kernels.ops import DenseProjection
-    from deepseek_v4_1_kernels.paths import ROOT
-    from deepseek_v4_1_kernels.runtime.ascendflow import default_runtime
 
-    root = Path(
-        os.environ.get(
-            "DSV41_COMPRESSOR_PROJECTION_DIR", ROOT / "build/af/compressor_projection"
-        )
-    )
-    library = (root / "dense_projection.so").resolve()
-    if not library.exists():
-        raise RuntimeError(
-            "prebuild compressor_projection: dense_projection K=5120,COLUMNS=512,OUT_DTYPE=f32"
-        )
-    runtime = default_runtime()
-    result = DenseProjection(runtime, library)
-    if result.columns != V41.head_dim or result.dtype != torch.float32:
-        raise ValueError("compressor projection artifact must publish FP32 [M,512]")
-    return result
+    return DenseProjection(k=V41.hidden, columns=V41.head_dim, out_dtype="f32")
 
 
 @cache
 def wo_a_operator():
     from deepseek_v4_1_kernels.ops import WoAProjection
-    from deepseek_v4_1_kernels.paths import ROOT
-    from deepseek_v4_1_kernels.runtime.ascendflow import default_runtime
 
-    root = Path(os.environ.get("DSV41_WO_A_DIR", ROOT / "build/af/wo_a_projection"))
-    runtime = default_runtime()
-    return WoAProjection(runtime, (root / "wo_a_projection.so").resolve(strict=True))
+    return WoAProjection()
 
 
 @cache

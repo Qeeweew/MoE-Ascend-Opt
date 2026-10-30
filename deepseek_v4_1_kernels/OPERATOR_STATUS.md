@@ -17,6 +17,8 @@ AscendFlow 缺失能力暂用 Ascend C；小型通用编译器特性单独验证
 | BF16 dense / grouped wo_a | AscendFlow；显式BF16/F32输出、wo_a直接读取checkpoint布局 | wo_a新增54项通过，含8K/32K Graph及零额外layout allocation；真实SGLang投影2项、32K server和跨块通过；同进程wo_a A/B吞吐提升9.6%；历史projection/shared576项和checkpoint投影/Norm120项；[接口](docs/projection.md) |
 | shared MLP | BF16 gate/up→clipped SwiGLU→down，独立shared系数 | 三seed/M0..8/33/257、FP64误差预算和Graph通过；见上一项 |
 | dense FP8 loader | Ascend C；32×32 E8M0 scale、有限分块staging | 主代理27项/真实shared w1全量逐位通过；[接口](docs/fp8_weight.md) |
+| AscendFlow JIT/launch | DSL直接声明@jit、提前bind；ops无离线兼容分支；删除项目AF C++桥接与runtime转发层；Graph捕获前准备 | 真实冷编译、禁止编译的跨进程缓存、预绑定/非默认stream/更新Graph验收；[接口与构建](docs/build.md) |
+| W8A8 group128/256 | 单一AscendFlow源码内含量化与GEMM，constexpr选择通用/bulk/macro；INT8 Cube、FIX→FP16、混合FMA累计FP32；ND/NZ | 独立数值/容量合同、10个shape共68个设备数值用例与35组Graph扫描通过。量化改为紧凑block8归约及双缓冲，M4096八输入轮换217.30→120.70µs；编译器审计后7个M的量化/GEMM共14份ASC仅入口改名，指令完全一致。完整M4096扫描1.475ms，配对A/B收益有波动；[合同与数据](docs/w8a8.md) |
 | Router | Ascend C；4行Block/WholeReduce top6、sqrtsoftplus、普通/视觉bias仅选集、128/top3；实际行bias准备；同时输出counts及紧凑稳定分桶，无Torch sort | 完整plan130项、普通接口60项及Graph通过；真实MoE/SGLang adapter M1/6/33/129/1025通过；draft M1设备task3.932→3.468 µs，32K完整路由38.78→2.20 ms；重构前32K server已复测，见prefill记录；有限输入，tie顺序未指定；[接口](docs/router.md) |
 | CED tail primitives | Ascend C；per-request tail map、BF16/F32/I32/I64 row movement | 主代理142项、canary和Graph通过；[接口](docs/ced.md) |
 | draft window gather | AscendFlow；BF16分页搬运、整数有效长度发布；旧native对照已移除 | 动态行数新版本：主代理173项编译器回归、15项通用DMA、52项gather与22项attention串联通过 |
@@ -24,12 +26,13 @@ AscendFlow 缺失能力暂用 Ascend C；小型通用编译器特性单独验证
 | DSpark verify预算 | Ascend C；严格FP32 survival、向量排名、position/request稳定平局、32B安全输出 | 主代理5469+30项通过；[接口](docs/dspark_schedule.md) |
 | CPU MXFP4 MoE | packed4bit、单字节重编码scale、group32激活、内部NUMA TP、4×20 worker | GEMM/MoE/真实checkpoint验证见外层CPU MoE文档；新增有界packed export |
 | NPU 流式 MXFP4 MoE | NUMA注册pinned ring、CPU压缩panel分块重排写入、INT4直接Cast+幅值公式、scale广播、活跃专家BF16 GEMM | 全nibble/E0..254、真实3专家M1/6/33、ring/跨engine、原语及C++提交桥接Graph通过；8K/32K单MoE约2.55×/9.17×，32K chunk及32769-token跨块等23项HTTP回归通过；同进程固定32K prompt TTFT加速2.64×；[合同](docs/mxfp4_prefill.md) |
-| MXFP4 × FP16 NPU grouped GEMM | 本项目plain/grouped共用rank-INT4 v2解码与FP16 S/2；router直接metadata、融合FP32 SwiGLU、TP8存储宽度直连；显式SGLang runner | 数值/Graph、本地TP1/2/4/8及路由兼容回归通过；TP8六组配置×三轮快于原链路和逐专家；TP1持续gate/up8192行、down512行及AICPU部分配置仍未达性能门槛；真实多卡/完整模型未验收；[合同与性能](docs/mxfp4_grouped_gemm.md) |
+| MXFP4 × FP16 NPU grouped GEMM | 本项目plain/grouped共用rank-INT4 v2解码与FP16 S/2；router直接metadata、融合FP32 SwiGLU、原生TP8 K/N无padding；显式SGLang runner | 数值/Graph、本地TP1/2/4/8及路由兼容回归通过；旧padding性能资格撤回；原生TP8上下投影12配置×3轮快于匹配plain；TP1持续gate/up8192行、down512行及AICPU部分配置仍未达性能门槛；真实多卡/完整模型未验收；[合同与性能](docs/mxfp4_grouped_gemm.md) |
 
-TP8 grouped本地链路新增存储宽度直连，去掉裁剪和补零三个设备kernel。
-384专家/top6、6-token共享6专家的Graph完整计时158.76→131.36µs，512-token为
-488.83→428.44µs；六组配置×三轮均快于原链路和逐专家链路。带padding激活24项
-独立参考/canary/Graph通过，TP1/2/4默认路径保持原样；此结果不包含HCCL。
+TP8 grouped已移除权重与中间张量padding，严格使用gate/up K5120/N576、
+down K288/N5120、激活[M,576]→[M,288]。旧共同padding基线的性能结论撤回；
+原生上下投影12配置×3轮均快于匹配plain GEMM，24项数值/Graph及激活8项通过；
+完整本地链路6配置×3轮同样快于逐专家，11项数值/Graph通过。
+绝对MFU90%仍未达，未改编译器。
 
 串联资格：
 

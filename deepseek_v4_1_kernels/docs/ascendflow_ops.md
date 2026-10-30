@@ -19,12 +19,12 @@
 普通与 draft SWA 保留两个编译入口和各自的 KV 读取策略：`swa_mla` 直接读取分页 KV，
 按 query 计算因果右边界；`draft_swa` 接收 `draft_window` 收集的连续窗口，按 request
 共享完整可见范围。公共数学步骤内联展开，窗口语义在编译时确定，不增加运行时分支。
-原有 Python 接口和共享库入口名称保持一致。
+两个入口各自使用直接的JIT定义。
 
-## 简单接口与离线构建
+## JIT接口与离线构建
 
-`ops` 与 `builders` 包导入不初始化 NPU、不导入 Torch、不编译。构建是显式操作；加载和执行
-只接收已发布的共享库，不能失败后转 Torch 或静默切到 C0。
+`ops` 与 `builders` 包导入不初始化 NPU、不导入 Torch、不编译。构造器直接准备JIT kernel；W8A8在bind时准备。
+显式离线构建仍可用；运行失败不会转Torch或切换attention模式。
 
 ```python
 from deepseek_v4_1_kernels.builders.ascendflow import build_operator
@@ -40,8 +40,8 @@ build_operator("c2", "build/c2", B=1, T=6)
 
 每个构建分别受编译器的 **300 秒总进程组硬上限**保护，包含 Python、分析、ASC 和 CANN。
 构建目录包含 DSL/物理 IR、ASC、编译命令、共享库 hash 和验证报告；`operator.json`
-关联本层名称、显式参数、源码 hash 与库 hash。内容缓存由外层构建系统负责；不在 forward
-期间编译，不用多次重试或提高 solver 上限处理拒绝。
+关联本层名称、显式参数、源码hash与库hash。JIT使用工具链内容缓存，离线发布使用
+组件构建缓存；均不在Graph replay时编译，不提高solver预算处理拒绝。
 
 RMSNorm / SwiGLU 的 `M` 为运行时维度，没有 batch 上限。D 是 constexpr、64 对齐；
 RMSNorm 当前实现 D<=8192，D>4096 时要求 128 对齐并分成两块 FP32 reduction 后合并。
@@ -51,12 +51,12 @@ group 数默认 40，对应目标机器 40 个 AIV，空任务不读输入。
 attention 的 B/T 与 head/tile 几何固定在 artifact 中；物理页数、两张页表的列数均为
 运行时维度。同一个 artifact 可改变 Cu、实际请求长度、页映射、indices 和窗口缩短值，
 也可用于不同逻辑上下文/物理池容量。页表只读取选中位置，不再 DMA 整行，页表列数
-不要求 8 列对齐。旧 MAX_SEQ 参数被 builder 丢弃，不进入缓存键；无自动 shape fallback。
+不要求 8 列对齐。构建参数只包含实际constexpr；容量不是构建参数。
 实际上下文长度不必对齐，可以为零。C0 的基础页大小为 128；C1 压缩页为 128，C2 为 64。
 默认 H=64、D=512、window=128、TopK=512。
 
 ```python
-from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
+from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.ops import (
     RMSNorm,
     ClippedSwiGLU,
@@ -65,14 +65,14 @@ from deepseek_v4_1_kernels.ops import (
 )
 
 runtime = TorchRuntime()  # 生命周期覆盖使用这些 kernel 的所有 stream/graph
-norm = RMSNorm(runtime, "build/rms/rms_norm.so")
+norm = RMSNorm(runtime, dimension=5120)
 y = norm(x_bf16, gamma_bf16, out=y_bf16)
-swiglu = ClippedSwiGLU(runtime, "build/swiglu/clipped_swiglu.so")
+swiglu = ClippedSwiGLU(runtime, dimension=2304)
 z = swiglu(gate_bf16, up_bf16, out=z_bf16)
 
-swa = WindowAttention(runtime, "build/swa/swa_mla.so")
+swa = WindowAttention(runtime, batch=1, tokens=6)
 o = swa(q, kv, table, cu, lengths, sinks, window_lengths, out=o)
-sparse = SparseAttention(runtime, "build/c2/sparse_mla.so")
+sparse = SparseAttention(runtime, batch=1, tokens=6, ratio=2)
 o = sparse(
     q,
     kv,

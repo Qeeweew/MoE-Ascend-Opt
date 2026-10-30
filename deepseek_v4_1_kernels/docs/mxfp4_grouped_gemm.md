@@ -21,8 +21,13 @@ twice_fp4 = bitcast_fp16(b + max((b & 0x7fff) - 0x4400, 0))
 decoded = twice_fp4 * FP16(S/2)
 ```
 
-P 为 int32，每 word 打包八个相邻 N nibble。使用 version-2、PK256、128列
-N-inner 布局；plain/grouped、small/large 共用同一份 P/S2。
+P 为 int32，每 word 打包八个相邻 N nibble。使用 version-2 N-inner 布局，
+block_n为64或128；原生K panel不补齐，plain/grouped、small/large共用同一份P/S2。
+每专家P恰有`K*N/8`个int32，S2恰有`K*N/32`个FP16。
+启动converter直接转置两行压缩byte，分别写偶/奇K行，替代原64条nibble循环；
+临时张量仍每byte保存两个rank。真实checkpoint专家0/383、TP rank0/7的上下投影
+共8组P/S2与旧converter逐字节一致；单线程热数据三轮中位数，up约147→31–32ms、
+down约42→10.5–10.9ms。该计时仅为单专家repack，不含模型I/O、NPU上传和多rank竞争。
 转换器只接收可精确表示有限非零 FP16 S/2 的 E8M0=104..143，范围外明确拒绝；
 调用方保证权重和计算不溢出。原 checkpoint 字节不能直接传给设备 Cast。
 
@@ -31,13 +36,13 @@ N-inner 布局；plain/grouped、small/large 共用同一份 P/S2。
 
 ## 张量与路由接口
 
-`ops.MXFP4GroupedGemm(runtime, library, logical_k=K, logical_n=N, metadata=True)`：
+`ops.MXFP4GroupedGemm(runtime, logical_k=K, logical_n=N, experts=E, metadata=True)`：
 
 | 参数 | 合同 |
 |---|---|
 | x | 连续 FP16 `[capacity,K]`，已经按本地专家排列 |
 | P / S2 | 连续 `[E,packed_stride]`，分别为 int32 / FP16 |
-| metadata | 连续 device int64 `[4*(E+1)]`，与其他张量不重叠 |
+| routing（metadata入口） | 连续 device int64 `[4*(E+1)]`，与其他张量不重叠 |
 | out | 可选连续 FP16 `[capacity,N]`，与输入不重叠 |
 
 metadata header 为 `[active,total_rows,status,1]`，随后 `active` 条记录为
@@ -48,24 +53,21 @@ metadata header 为 `[active,total_rows,status,1]`，随后 `active` 条记录�
 ```python
 routing = router.grouped(logits_fp32, correction_bias, valid_rows=live)
 # 由现有dispatch/gather提供按routing.order排列的FP16行。
-y = local_experts(sorted_fp16, metadata=routing.metadata)
+y = local_experts(sorted_fp16, routing.metadata)
 ```
 
 `Router.grouped` 直接生成表，不启动 AICPU。M≤8用一个AIV任务完成top-k、计数、
 稳定分桶及metadata；更大M在原三个路由kernel的计数规约阶段写表，无额外准备任务。
 稳定地址输出、数值合同和CUDA实现参考见[router](router.md)。
 
-兼容的 GroupList 为 device int64 `[E]`、type=0 累积 exclusive ends，无前导零，
-满足 `0 <= ends[0] <= ... <= ends[E-1] <= capacity`。空专家跳过。
-默认直接入口读取 GroupList，只提交一个 GMM task；以 `--metadata` 构建的入口
-也可传 GroupList，此时先用独立 Ascend C AICPU 生成表，LocalExperts只生成一次。
-不能同时传 GroupList 和 metadata。对齐张量可用 `bind(...,out=...)` 提前绑定。
+`metadata=False`入口接收device int64 `[E]` GroupList：type=0累积exclusive ends，
+无前导零，满足 `0 <= ends[0] <= ... <= ends[E-1] <= capacity`。空专家跳过。
+`metadata=True`入口只接收上游直接生成的表；两种入口均把路由作为第四个位置参数，
+`bind(...,out=...)`提前绑定。LocalExperts共用同一个routing，固定提交两次GEMM和一次激活。
 
-AICPU 实现位于 `native/mxfp4_metadata.*`、`extension/mxfp4_metadata.cpp`，
-使用 CANN fast-launch，无全局 OPP 注册；非法 ends 写 status=1、active=0。
-公开接口仍要求合法边界，不为检查设备值引入同步。参考固定 vllm-ascend
-`2581a69bcc16ee6af56e72985a15799bb5f61808` 的 QLI metadata 组织，未复制其算法。
-该兼容路径通过 eager/Graph 数值验收，但未通过全部性能门槛，不自动启用。
+独立的Ascend C AICPU metadata生成器仍可单独实验，调用方显式安排生成任务；
+GEMM包装不再分配或生成metadata。该生成器未达到路由融合路径的性能，服务默认使用
+Router.grouped的直接输出。
 
 ## TP 分片、分块与激活
 
@@ -76,18 +78,24 @@ W13 拼接对应的 `[gate_local,up_local]`，W2 沿 K 取同一区间。
 不能连续切开整个2I轴；J须为32倍数。TP reduction由调用方完成，
 这里的 NPU TP 与 CPU offload 的 NUMA TP独立。
 
-| NPU TP | gate/up 逻辑 K×N | gate/up 存储 K×N | down 逻辑 K×N | down 存储 K×N |
-|---:|---:|---:|---:|---:|
-| 1 | 5120×4608 | 5120×4608 | 2304×5120 | 2304×5120 |
-| 2 | 5120×2304 | 5120×2304 | 1152×5120 | 1280×5120 |
-| 4 | 5120×1152 | 5120×1152 | 576×5120 | 768×5120 |
-| 8 | 5120×576 | 5120×640 | 288×5120 | 512×5120 |
+| NPU TP | gate/up K×N | down K×N |
+|---:|---:|---:|
+| 1 | 5120×4608 | 2304×5120 |
+| 2 | 5120×2304 | 1152×5120 |
+| 4 | 5120×1152 | 576×5120 |
+| 8 | 5120×576 | 288×5120 |
 
-逻辑 K为32倍数、N为16倍数；存储 K补齐256，N补齐128，单K panel投影的N补齐256。
-启动时只补压缩权重；普通单次GMM接口按需补激活、裁输出。
-small 默认 BM32/BN256/MICRO_K64，存储N不能被256整除时用BN128；
-large 默认 BM256/BN128/MICRO_K128、8×8输出tile窗口及输出cache bypass。
-单K panel使用BN256，large的BM为128；CK64、PK256、decode slots1。
+K为32倍数、N为64倍数。权重、激活、中间结果和输出全部采用真实尺寸，
+不补齐K/N，不裁剪输出，不创建额外GM转换副本；旧padding产物会被接口拒绝。
+默认K≤320时使用整K panel，否则使用gcd(K,256)，上限依据910B的UB/L1/L0容量。
+N不能被128整除时使用64列N-inner block，其他使用128；这使TP8 gate/up
+直接支持N576。SGLang loader应读取`operator.json`的`PANEL_K`和
+`block_n=min(BN,128)`，显式传给packer；不能复用不同布局的旧权重缓存。
+
+TP8 up的small/large为BM32/256、BN64、PK256、CK64；down为
+BM32/256、BN256/128、原生PK288、CK32。AIV在BN≤128时按K分工，
+其他按N分工。半group32起点正确复用同一scale；超过256行的B panel
+在同一kernel内拆成真实256+剩余行导入L1，不新增GM存储或任务。
 政策按本地K/N离线选择，gate/up和down分别构建，不读取host路由来切库。
 
 plain/grouped共用解码、buffer分配、`gemm_rows`和`gemm_panel`。
@@ -103,12 +111,8 @@ up对称clamp±10，再做SiLU和乘法，直接写FP16；没有 `up+1`。
 D为正32倍数，内部predicate补齐64 lane，只保存逻辑列；没有FP32显存中间张量。
 自定义clamp需显式传匹配的离线激活产物。
 
-TP8默认使用存储宽度直连：输入 `[M,640]` 的前576列仍为 `[gate288,up288]`，
-激活直接写 `[M,512]`，末224列写零，省去Slice、MemSet、PadV3三个设备kernel。
-TP1/2/4默认路径保持原样；TP4的`576-in1152-out768`、TP2的
-`1152-in2304-out1280`可显式选择。独立加载带padding的激活须传
-`MXFP4SwiGLU(runtime,library,logical_d=D)`。
-调用方的可选 `gate_up=`、`activation=` 缓冲区仍用逻辑宽度，观测中间值时增加副本。
+TP8激活严格读取`[M,576]`、输出`[M,288]`。可选`gate_up=`和`activation=`
+直接作为算子输出，不增加中间副本；两次GMM与激活总共三个设备任务。
 
 ## 离线构建与 SGLang 接入
 
@@ -126,16 +130,15 @@ deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.builders.mxfp4_g
   --experts 384 --k 288 --n 5120 --policy small --metadata \
   --output deepseek_v4_1_kernels/build/mxfp4-gmm/tp8-down
 deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.builders.mxfp4_grouped \
-  --activation-dim 288 --activation-input-width 640 --activation-output-width 512 \
-  --output deepseek_v4_1_kernels/build/af/mxfp4_swiglu/288-in640-out512
+  --activation-dim 288 \
+  --output deepseek_v4_1_kernels/build/af/mxfp4_swiglu/288
 ```
 
-紧凑激活只传 `--activation-dim D`，标准目录为 `build/af/mxfp4_swiglu/D/`。
-LocalExperts在外边界K/N无需padding且gate/up需裁剪时加载带存储宽度的标准目录；
-显式传旧紧凑激活仍走原调用链。GroupList→AICPU兼容入口另构建native组件
+激活只传 `--activation-dim D`，标准目录为 `build/af/mxfp4_swiglu/D/`。
+独立GroupList→AICPU生成器另构建native组件
 `mxfp4_metadata`。新扩展在新进程生效，旧Graph继续持有原库与runtime。
 
-启动时用 `pack_experts(experts,count=E,k=K,n=N,storage_n=op.storage_n)`
+启动时用 `pack_experts(experts,count=E,k=K,n=N,panel_k=PK,block_n=block_n)`
 逐专家repack并上传P/S2，随后构造 `MXFP4LocalExperts`。SGLang只需显式选择runner：
 
 ```python
@@ -155,7 +158,7 @@ result = layer.quant_method.runner.runner_core.run(runner_input, metadata=routin
 该适配器保持官方pre/post permutation、EP dispatch/combine及TP reduction，
 不改官方SGLang源码、不自动注册或注入当前服务，也不代替完整checkpoint loader。
 要求浮点dispatcher、`hidden_states_scale=None`，LoRA hooks明确拒绝。
-GroupList兼容调用支持type0 ends和type1 counts。保持NPU Graph和稳定地址。
+GroupList入口调用支持type0 ends和type1 counts。保持NPU Graph和稳定地址。
 
 EP只改变本地专家子集/顺序；通信后的metadata必须按实际接收行和local expert编号生成，
 发送端top-k计数不能直接复用。单卡TP/EP分片数值检查不证明真实通信已验收。
@@ -172,45 +175,73 @@ EP只改变本地专家子集/顺序；通信后的metadata必须按实际接收
 deepseek_v4_1_kernels/.venv/bin/python -m pytest deepseek_v4_1_kernels/tests/unit -q
 ASCEND_RT_VISIBLE_DEVICES=1 ASCEND_DEVICE_ID=0 OPENBLAS_NUM_THREADS=1 \
   deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests.operators.test_mxfp4_swiglu \
-  --physical 1 --padded --output runs/mxfp4_grouped/new-padded-check
+  --physical 1 --dims 288 --output runs/mxfp4_grouped/new-native-activation-check
 ```
 
 直接metadata路由新增68项、融合激活73项、router→GMM→激活→GMM→SGLang边界36项、
-旧本地EP/TP串联23项通过。TP存储宽度激活另24项独立参考/canary/Graph及
-新紧凑D288产物8项通过。普通路由130项及top-k60项与原Graph/视觉bias回归通过。
+旧本地EP/TP串联23项通过。普通路由130项及top-k60项与原Graph/视觉bias回归通过。
+这些历史结果不替代本轮原生K/N产物的重新验收。
 
-### TP8 本地链路
+### TP8 原生形状验收
 
-910B3物理NPU1，专家池384、每token top6，除标注外token共用相同6个专家；
-使用真实TP8形状和生成的压缩权重。三轮各30次，逐次反转三个后端的执行顺序，
-下表为轮次中位数的中位数。前四项用small，后两项用large，单位µs。
+旧640/512存储宽度链路及其17.3%结果已撤回：两侧共同padding的逐专家基线
+不满足原生shape要求，不能作为本实现的性能资格。原始实验数据仅保留在忽略目录。
 
-| token数 / 活跃专家 | 原grouped | 存储宽度直连 | 逐专家 | 相对原链路耗时降低 |
-|---|---:|---:|---:|---:|
-| 1 / 6 | 140.310 | 123.740 | 277.530 | 11.81% |
-| 6 / 6 | 158.760 | 131.360 | 298.270 | 17.26% |
-| 6 / 36，专家不重叠 | 579.430 | 560.180 | 1397.740 | 3.32% |
-| 33 / 6 | 283.920 | 257.470 | 511.420 | 9.32% |
-| 512 / 6 | 488.830 | 428.440 | 567.280 | 12.35% |
-| 2048 / 6 | 1380.370 | 1307.460 | 1446.790 | 5.28% |
-
-全部18轮均快于原grouped和逐专家链路。Graph event计入完整router/top-k/分桶/metadata、
-BF16边界、两次GEMM、FP32融合激活和中间搬运；输入已按专家排列，不含permutation、
-combine、HCCL或权重加载。逐专家基线执行相同router及一次公共融合激活。
-6-token计算kernel从9个降到6个。两条路径eager/Graph输出逐位一致；
-独立E2M1/FP64参考每组检查首个专家的一行，不能称为全量独立参考。
-同一Graph更新输入、专家路由、零有效行及逻辑中间缓冲区检查通过。
-
-复现前先构建紧凑D288及上述带padding激活。`--build`显式增量构建两种政策的
-plain/grouped；native目录须包含最新router和AF运行入口：
+本轮以384专家池、6活跃专家，比较相同原生shape、相同P/S2、相同FP16输入输出的
+plain与grouped；完整本地MoE链路另计router及BF16边界转换。
+基准使用Graph device-event跨度、三轮交替后端顺序，真实8卡HCCL不在此计时范围内。
+`benchmarks.mxfp4_native_tp8`包含上下投影独立E2M1/FP64参考、全输出与plain逐位比较、
+1/6/33与512/2048/8192行/专家及稳定地址Graph更新counts和零行检查。
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=1 ASCEND_DEVICE_ID=0 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
-  DSV41_NATIVE_DIR=deepseek_v4_1_kernels/build/native \
-  deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.benchmarks.mxfp4_tp \
-  --physical 1 --tp 8 --build --artifact deepseek_v4_1_kernels/build/tests/mxfp4_tp8 \
-  --output runs/mxfp4_grouped/new-tp8-perf
+  deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.benchmarks.mxfp4_native_tp8 \
+  --physical 1 --artifact deepseek_v4_1_kernels/build/tests/mxfp4_native_tp8/v2 \
+  --require-performance --output runs/mxfp4_grouped/new-native-tp8
 ```
+
+910B3物理NPU1、三轮各20次，12组配置共36轮均快于匹配plain；
+24项独立FP64抽样/全输出plain逐位/Graph换counts检查通过：
+
+| 投影/政策 | 行/专家 | grouped µs | 同shape plain µs |
+|---|---:|---:|---:|
+| up small | 1 | 83.270 | 129.760 |
+| up small | 6 | 84.720 | 134.750 |
+| up small | 33 | 144.080 | 210.170 |
+| down small | 1 | 70.580 | 81.570 |
+| down small | 6 | 66.580 | 83.760 |
+| down small | 33 | 65.940 | 104.300 |
+| up large | 512 | 157.490 | 182.210 |
+| up large | 2048 | 542.260 | 583.510 |
+| up large | 8192 | 2013.230 | 2239.290 |
+| down large | 512 | 102.100 | 198.970 |
+| down large | 2048 | 345.460 | 476.940 |
+| down large | 8192 | 1312.000 | 1513.090 |
+
+本轮单panel按专家分核连续流水，避开了编译器对嵌套专家循环内动态Dataflow的
+`event-parameter-cases`证明缺陷；未修改编译器。原生TP8 narrow形状的绝对MFU
+仍不足90%：8192行/专家时up约48.8%、down约37.5%（固定294.912 TFLOPS峰值）。
+本次满足匹配逐专家对照要求，不能表述为全部性能目标已达成。
+
+融合激活D288另8项独立FP32参考/canary/Graph通过；通用K96/N192及K320/N256
+各13项数值、canary和更新权重/scale/路由的Graph检查通过。Python unit共35项通过。
+
+完整本地链路包含router/top-k/稳定分桶/metadata、两次BF16边界转换、两次GMM及融合激活。
+输入已按专家排列，不含permutation、combine、HCCL或加载；三轮各20次：
+
+| token/活跃专家 | 原生grouped µs | 原生逐专家 µs |
+|---|---:|---:|
+| 1/6 | 136.360 | 222.950 |
+| 6/6 | 144.560 | 238.530 |
+| 6/36 | 663.910 | 1126.950 |
+| 33/6 | 284.990 | 400.370 |
+| 512/6 | 468.360 | 579.370 |
+| 2048/6 | 1555.010 | 1749.900 |
+
+六组配置×三轮全部更快，11项eager/Graph/变更路由及可选中间输出检查通过。
+profiler确认6-token链路共6个设备任务：router一个、边界Cast两个、GMM两个、激活一个。
+当前资格与产物哈希见本地忽略的`runs/mxfp4_grouped/native-tp8-qualification.json`。
+
 
 ### 其他已验收区间与限制
 
@@ -241,7 +272,7 @@ TP1直接GroupList GMM在同卡20个mixed group、三轮各30次测得：
 
 原12组配置的三轮均快于逐专家；持续gate/up8192行未达90% MFU，down512行也未达90%。
 只读频率采样曾观测到8192行持续运行降至1500–1550MHz，原因尚未确定，
-不据此改变固定峰值或宣称缺口已解决。AICPU兼容路径每次约18–23µs，
+不据此改变固定峰值或宣称缺口已解决。独立AICPU生成每次约18–23µs，
 计入准备后down512行曾比逐专家慢1.4%–1.7%，down2048行MFU为88.91%；
 它仍未通过全部性能要求，不以忽略准备开销替代验收。
 
@@ -251,7 +282,5 @@ eager profiler报告任务耗时，Graph报告完整event跨度，两种口径�
 MFU以910B3 FP16固定峰值294.912 TFLOPS计算，不能外推全模型TTFT或TPOT。
 `--require-performance`保留每轮不慢于逐专家、大batch固定峰值MFU≥90%的严格门槛。
 
-当前资格对应本地忽略的 `runs/mxfp4_grouped/` 中
-`router-swiglu-qualification.json`、`tp8-padding-qualification.json`、
-`local-final-qualification.json`、`aicpu-qualification.json`；原始样本、trace和调试过程
-留在实验目录。TP8优化只改本项目激活存储与Python衔接，没有继续改GEMM算法或编译器。
+原始样本、trace和调试过程留在本地忽略的`runs/mxfp4_grouped/`。
+本轮原生TP8报告以`native-tp8-*`为准，旧`tp8-padding-qualification.json`已撤回资格。

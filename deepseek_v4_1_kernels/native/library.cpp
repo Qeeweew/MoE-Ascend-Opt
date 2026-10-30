@@ -3,7 +3,6 @@
 TORCH_LIBRARY(dsv41, m) {
     m.def("abi() -> int", []() -> int64_t { return 3; });
     dsv41::register_native(m);
-    dsv41::register_ascendflow(m);
     dsv41::register_host_memory(m);
 #ifdef DSV41_MXFP4_METADATA
     dsv41::register_mxfp4_metadata(m);

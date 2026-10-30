@@ -1,20 +1,24 @@
 """Independent V4.1 mHC projection, triplet, combine/norm, post and head.
 
-Build explicitly before use. Forward never compiles or calls a framework
-fallback. ``previous_pre`` belongs to the preceding connection in V4.1.
+Prepare JIT kernels before capture.
+``previous_pre`` belongs to the preceding connection in V4.1.
 """
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import NamedTuple
 
 import torch
 import torch_npu  # noqa: F401
 
+from deepseek_v4_1_kernels.ascendflow_ops.mhc import (
+    mhc_collapse,
+    mhc_combine_norm,
+    mhc_post,
+)
+from deepseek_v4_1_kernels.ascendflow_ops.mhc_project import mhc_project
 from deepseek_v4_1_kernels.config import V41
-from deepseek_v4_1_kernels.paths import ROOT, native_library_path
-from deepseek_v4_1_kernels.runtime.ascendflow import load_kernel
+from deepseek_v4_1_kernels.paths import native_library_path
 from deepseek_v4_1_kernels.runtime.native import (
     check_tensor,
     load_library,
@@ -61,25 +65,16 @@ class MHC:
     GROUPS = 20
     SLOTS = 2
 
-    def __init__(
-        self, runtime=None, artifacts=None, *, native_library=None, rms_eps=1e-20
-    ):
-        artifacts = Path(artifacts or ROOT / "build/af")
-        self.project_kernel = load_kernel(
-            runtime, (artifacts / "mhc_project/mhc_project.so").resolve(), "mhc_project"
+    def __init__(self, runtime=None, *, native_library=None, rms_eps=1e-20):
+        self.project_kernel = mhc_project.compile(runtime=runtime, D=V41.hidden)
+        self.runtime = self.project_kernel.runtime
+        self.combine_kernel = mhc_combine_norm.compile(
+            runtime=self.runtime, D=V41.hidden
         )
-        self.combine_kernel = load_kernel(
-            runtime,
-            (artifacts / "mhc_combine_norm/mhc_combine_norm.so").resolve(),
-            "mhc_combine_norm",
-        )
-        self.post_kernel = load_kernel(
-            runtime, (artifacts / "mhc_post/mhc_post.so").resolve(), "mhc_post"
-        )
+        self.post_kernel = mhc_post.compile(runtime=self.runtime, D=V41.hidden)
+        self.collapse_kernel = mhc_collapse.compile(runtime=self.runtime, D=V41.hidden)
         self.lib = load_library(native_library_path(native_library))
         self.rms_eps = float(rms_eps)
-        self.runtime, self.artifacts = self.project_kernel.runtime, artifacts
-        self.collapse_kernel = None
         self._rings = {}
         if self.rms_eps <= 0:
             raise ValueError("mHC RMS epsilon must be positive")
@@ -275,11 +270,5 @@ class MHC:
         check_tensor(out, torch.bfloat16, (m, V41.hidden), device, "out")
         require_disjoint((out,), (residual, last_pre))
         if m:
-            if self.collapse_kernel is None:
-                self.collapse_kernel = load_kernel(
-                    self.runtime,
-                    (self.artifacts / "mhc_collapse/mhc_collapse.so").resolve(),
-                    "mhc_collapse",
-                )
             self.collapse_kernel(Residual=residual, PreviousPre=last_pre, Out=out)
         return out

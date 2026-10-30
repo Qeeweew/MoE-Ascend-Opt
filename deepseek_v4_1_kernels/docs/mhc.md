@@ -108,11 +108,11 @@ build/native/libdsv41_kernels.so
 ## Python 接口
 
 ```python
-from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
+from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.ops.mhc import MHC
 
 with TorchRuntime() as runtime:
-    op = MHC(runtime, artifacts=".../mhc", native_library=".../libdsv41_kernels.so")
+    op = MHC(runtime, native_library=".../libdsv41_kernels.so")
     workspace = op.workspace(residual)
     result = op.pre(
         residual,

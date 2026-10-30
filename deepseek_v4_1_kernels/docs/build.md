@@ -43,8 +43,13 @@ MoE 的 gather/GEMM/activate/GEMM/scatter 整专家提交也在扩展内部，�
 
 ## AscendFlow
 
-AscendFlow 仍显式离线生成按入口/shape 专门化的产物。同名入口可对应不同 shape，因此
-这些产物独立保存，由同一个 Torch-NPU 扩展加载。生产运行不依赖编译器的 Python runtime。
+全部 AscendFlow 算子直接使用工具链的 `@jit` 与 `bind`，
+项目不再保留另一套 C++ AF 桥接、metadata 校验或 workspace 管理。
+算子在构造时准备JIT；W8A8在`bind()`取得M/N/K后准备。
+`ops`只提供这一套接口，不接受库路径，不从metadata反推构造参数。
+AscendFlow是独立Git仓库，不随主仓库复制或提交。
+对应AscendFlow提交为`8fc14a2`。本次编译器审计保留INT8、FIX直转FP16、混合FMA及必要访存支持，删除未使用的列广播FMA实验。
+同步求解、事件容量和300秒上限保持原合同，逐项依据见[INT8合同](../../AscendFlow/docs/operators/int8-gemm.md)。
 
 ```bash
 python -m venv --system-site-packages deepseek_v4_1_kernels/.venv
@@ -62,17 +67,43 @@ Cube tile 属于算法与存储合同。
 | 位置 | 职责 |
 |---|---|
 | `native/` | Ascend C 计算、host tiling 和 launch 声明 |
-| `extension/` | Torch 注册、当前流、allocator 记录、AF ABI 和 host memory 所有权 |
-| `ascendflow_ops/` | DSL 计算与流水线 |
+| `extension/` | 原生算子的Torch注册、当前流、allocator记录和host memory所有权 |
+| `ascendflow_ops/` | 直接声明`@jit`的DSL与流水线 |
 | `builders/` | 离线构建与原子发布 |
-| `runtime/ascendflow.py` | metadata/shape 合同与共享句柄生命周期 |
 | `ops/` | 张量接口、输出/工作区分配及算子组合 |
 | 包内 `patches/dsv41_*.py` | SGLang 调用适配 |
 
-AF 使用 `torch.ops.dsv41.af_run`。扩展通过 libffi 适配离线产物的可变参数 ABI；原生算子
-直接链接调用。扩展每次启动前通过 torch_npu 取得当前流并提交 Torch host queue，记录
-输入的 allocator stream；AF workspace 按句柄、设备、流和 runtime 参数隔离并保持地址稳定。
-显式 `TorchRuntime` 可用于独立测试，服务使用共享 runtime 覆盖 Graph 生命周期。
+构造和绑定在Graph捕获前完成。热循环只调用预绑定callable；同一callable跟随
+Torch当前stream，保持输入、输出与workspace地址稳定：
+
+```python
+from deepseek_v4_1_kernels.ops import RMSNorm, W8A8Group
+
+norm = RMSNorm(dimension=5120)  # JIT与磁盘缓存
+run_norm = norm.bind(x_bf16, gamma_bf16, out=y_bf16)
+
+linear = W8A8Group(group_size=256, weight_layout="NZ",
+                   activation_scale_multiplier=128)
+run_linear = linear.bind(x_bf16, weight_int8_nz, scales_fp16, out=output_bf16)
+run_norm()
+run_linear()  # 在将要捕获的stream上预热
+# 后续eager热循环与Graph捕获均调用run_norm / run_linear。
+```
+
+`ASCENDFLOW_CACHE_DIR`设置JIT缓存目录。源码及inline helper、constexpr、编译器、
+CANN与设备资源参与身份；并发构建加锁，版本目录不可覆盖，成功后原子发布。
+进程内命中不再访问磁盘或编译，`.bind()`返回的调用不再推导shape或查JIT缓存。
+Graph捕获期间拒绝新的特化；先在捕获外准备并预热。关闭runtime后不能复用其绑定。
+
+显式离线测试使用工具链的`load_kernel(library, entry).bind(...)`。离线加载不需要导入
+xDSL/Z3，普通launch不等待设备；跨stream的producer就绪由调用方负责。
+所有路径复用工具链的dtype、ND/NZ、shape、disjoint校验、host queue提交顺序、
+allocator记录与按stream/runtime尺寸隔离的arena。
+完整接口见 [AscendFlow runtime](../../AscendFlow/docs/guide/runtime.md)。
+
+离线`build_file`直接读取同一JIT定义，继续同一条编译链。
+DSL 算法与 inline helper 均放在本项目的 `ascendflow_ops/`；不从工具链 examples 导入。
+AscendFlow 的源码和 benchmark 同样不导入本项目，依赖方向保持为项目调用工具链。
 
 HostBuffer 的 mmap/ACL 分配、NUMA VMA 策略、注册、设备映射和释放由 C++ 所有。
 Tensor/view 共享所有权，DMA 退休后才解除注册；MoE staging 仍保持压缩格式和有界环形缓冲。

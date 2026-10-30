@@ -15,8 +15,9 @@ logger = logging.getLogger(__name__)
 
 @cache
 def operator():
+    from ascendflow.runtime.torch import default_runtime
+
     from deepseek_v4_1_kernels.ops import MHC
-    from deepseek_v4_1_kernels.runtime.ascendflow import default_runtime
 
     runtime = default_runtime()
     # The operator owns the runtime for the lifetime of captured graphs.

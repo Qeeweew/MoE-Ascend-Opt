@@ -17,10 +17,10 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
+from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.ops.attention import SparseAttention, WindowAttention
 from deepseek_v4_1_kernels.ops.elementwise import ClippedSwiGLU, RMSNorm
 from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.references.attention import attention_data
 
 
@@ -62,7 +62,12 @@ def main():
                 "c1": SparseAttention,
                 "c2": SparseAttention,
             }[name]
-            op = cls(runtime, library)
+            op = (
+                cls(runtime, ratio=2 if name == "c2" else 1)
+                if name in {"c1", "c2"}
+                else cls(runtime)
+            )
+            library = Path(op.kernel.library._name)
             for m in (
                 (1, 6, 128, 2048) if name in {"rms_norm", "clipped_swiglu"} else (6,)
             ):

@@ -11,8 +11,8 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
+from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.support.compiler import build_probe
 
 DTYPES = {"bf16": torch.bfloat16, "f32": torch.float32, "i64": torch.int64}

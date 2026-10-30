@@ -45,11 +45,11 @@ CED 入场匹配不再保留 FULL-only 命中的旧 SWA 分支边界：私有窗
 不能将旧trace的耗时占比当作当前版本数据。原始日志与结果保存在忽略的
 `deepseek_v4_1_kernels/runs/decode_overlap_20261028/`。
 
-## 安装与离线准备
+## 安装与构建
 
 Python 环境需要已有 Torch-NPU、SGLang、CANN 9.1，以及本地 AscendFlow worktree。
-生产调用统一通过CMake构建的Torch-NPU扩展；它在native/AF启动前提交Torch host queue。
-AscendFlow worktree与独立编译环境仅用于离线生成DSL产物。
+Ascend C调用通过CMake构建的Torch-NPU扩展；AscendFlow算子直接使用工具链JIT和预绑定launch。
+服务环境安装editable AscendFlow、xDSL和Z3，首次使用在Graph捕获外编译并缓存。
 
 ```bash
 pip install -e moe_ascend_npu/
@@ -61,19 +61,19 @@ MAX_JOBS=2 ../deepseek_v4_1_kernels/.venv/bin/python setup.py build \
   --build-base build/extension --build-lib build/lib
 cd ..
 
-# 独立算子组件先按构建指南准备，再生成部署桶。
+# Ascend C组件离线构建；AscendFlow使用内容缓存。
 python -m deepseek_v4_1_kernels.build --jobs 2
-deepseek_v4_1_kernels/.venv/bin/python scripts/prepare_dsv41.py \
-  --output deepseek_v4_1_kernels/build/sglang_dynamic_attention \
-  --batch 8 --chunked-prefill-size 32768 --enable-decoder-swa-bounded-replay
+pip install --no-deps -e ./AscendFlow
+pip install xdsl==0.73.0 z3-solver==4.15.4.0
 ```
 
 详细组件构建见 [构建指南](../deepseek_v4_1_kernels/docs/build.md)。
-模型 forward 不在线编译；产物通过不可覆盖路径和原子 symlink 发布。
+AscendFlow首次准备特化时编译，随后复用内容缓存；Graph捕获前完成准备与预热。
+Ascend C仍离线构建，所有动态库以不可覆盖路径发布。
 
 ## 启动
 
-`bash scripts/serve_dsv41.sh --check-only` 可先检查库、ABI、离线桶与pinned memory，不加载模型。
+`bash scripts/serve_dsv41.sh --check-only` 可先检查库、ABI、JIT依赖与pinned memory，不加载模型。
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/serve_dsv41.sh
@@ -108,10 +108,10 @@ MOE_DSV41_NPU_PREFILL=0 DSV41_PREFILL_CHUNK_SIZE=8192 DSV41_ENABLE_CED=0 \
 | `DSV41_NATIVE_DIR` | `deepseek_v4_1_kernels/build/native`，所有Ascend C算子统一加载其中的 `libdsv41_kernels.so` |
 | `DSV41_PYTHON` | `deepseek_v4_1_kernels/.venv/bin/python` |
 | `DSV41_MODEL_PATH` | 默认目标checkpoint目录 |
-| `DSV41_ATTENTION_DIR` / `DSV41_DRAFT_DIR` | 已离线构建的target/draft产物目录 |
-| `DSV41_WO_A_DIR` | `deepseek_v4_1_kernels/build/af/wo_a_projection`；checkpoint布局ABI，启动前校验 |
+| `ASCENDFLOW_CACHE_DIR` | AscendFlow内容缓存目录，默认`~/.cache/ascendflow` |
 
-改变部署容量或chunk前先离线补齐对应桶。启动脚本在加载权重前检查产物和CPU库。
+attention bucket从服务的batch、chunk和DSpark配置生成；不再扫描预编译目录。
+启动脚本检查Ascend C/CPU库与JIT依赖。
 
 NPU 流式 prefill 已通过32K chunk、32769-token跨块、冷/热前缀缓存、文本/图像和
 6/8并发提交的23项HTTP回归。当前32K验收使用CED；encoder replay仍未实现。

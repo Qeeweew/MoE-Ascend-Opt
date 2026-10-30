@@ -62,26 +62,31 @@ def run(args):
     # Initialize Torch only after the physical mapping and health check.
     import torch
     import torch_npu  # noqa: F401
+    from ascendflow import TorchRuntime
     from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import MXFP4GroupedGemm
-    from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
+    from deepseek_v4_1_kernels.runtime.native import load_library
 
+    if args.metadata:
+        load_library()
     torch.npu.set_device(0)
     rng = np.random.default_rng(31)
     records = []
     with TorchRuntime() as runtime:
         op = MXFP4GroupedGemm(
             runtime,
-            args.artifact
-            / (
-                "mxfp4_grouped_gemm_metadata.so"
-                if args.metadata
-                else "mxfp4_grouped_gemm.so"
-            ),
-            logical_k=args.logical_k,
-            logical_n=args.logical_n,
+            logical_k=args.k,
+            logical_n=args.n,
             metadata=args.metadata,
+            experts=args.experts,
+            policy=args.policy,
         )
         e, n, k = op.experts, op.n, op.k
+
+        def compute(x, p, s, gl, out, metadata):
+            if args.metadata:
+                torch.ops.dsv41.mxfp4_metadata(gl, metadata, x.shape[0])
+            op(x, p, s, metadata if args.metadata else gl, out=out)
+
         codes, exponents = (
             fixture(e, n, k)
             if args.model is None
@@ -95,7 +100,7 @@ def run(args):
         policy = json.loads((args.artifact / "operator.json").read_text())["parameters"]
         pk = policy["PANEL_K"]
         p_host, s_host = pack_experts(
-            zip(codes, exponents), n=n, k=k, count=e, panel_k=pk, storage_n=op.storage_n
+            zip(codes, exponents), n=n, k=k, count=e, panel_k=pk, storage_n=op.n
         )
         weights = [weight(c, s, k) for c, s in zip(codes, exponents)]
         p, s = torch.from_numpy(p_host).npu(), torch.from_numpy(s_host).npu()
@@ -111,11 +116,12 @@ def run(args):
             source = (rng.standard_normal((capacity, k)) / 8).astype(np.float16)
             x = torch.from_numpy(source).npu()
             gl = torch.tensor(ends, dtype=torch.int64, device="npu:0")
+            metadata = gl.new_empty(4 * (e + 1))
             storage = torch.full(
                 (capacity * n + 512,), 123, dtype=torch.float16, device="npu:0"
             )
             out = storage[256:-256].view(capacity, n)
-            op(x, p, s, gl, out=out)
+            compute(x, p, s, gl, out, metadata)
             result = check(out, source, weights, ends)
             assert bool((storage[:256] == 123).all()) and bool(
                 (storage[-256:] == 123).all()
@@ -129,22 +135,23 @@ def run(args):
         with torch.npu.stream(stream):
             x = torch.empty((capacity, k), dtype=torch.float16, device="npu:0")
             gl = torch.zeros(e, dtype=torch.int64, device="npu:0")
+            metadata = gl.new_empty(4 * (e + 1))
             storage = torch.full(
                 (capacity * n + 512,), 123, dtype=torch.float16, device="npu:0"
             )
             out = storage[256:-256].view(capacity, n)
             x.zero_()
-            op(x, p, s, gl, out=out)
+            compute(x, p, s, gl, out, metadata)
             stream.synchronize()
             graph = torch.npu.NPUGraph()
             with torch.npu.graph(graph, stream=stream):
-                op(x, p, s, gl, out=out)
+                compute(x, p, s, gl, out, metadata)
             addresses = [t.data_ptr() for t in (x, p, s, gl, out)]
             for number in range(4):
                 # Both rank payload and S/2 change, as do A and routing boundaries.
                 c, ex = fixture(e, n, k, seed=53 + number)
                 ph, sh = pack_experts(
-                    zip(c, ex), n=n, k=k, count=e, panel_k=pk, storage_n=op.storage_n
+                    zip(c, ex), n=n, k=k, count=e, panel_k=pk, storage_n=op.n
                 )
                 weights = [weight(a, b, k) for a, b in zip(c, ex)]
                 p.copy_(torch.from_numpy(ph))

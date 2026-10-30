@@ -12,9 +12,9 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
+from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.ops.attention import DraftWindow
 from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 
 
 def main():
@@ -55,7 +55,8 @@ def main():
             ]
             reference = None
             for name, library in (("binary", a.old), ("dynamic", a.new)):
-                op = DraftWindow(runtime, 1, library=library)
+                op = DraftWindow(runtime, 1)
+                op.kernel = runtime.kernel(library, "draft_window")
                 stream = torch.npu.Stream()
                 stream.wait_stream(torch.npu.current_stream())
                 with torch.npu.stream(stream):

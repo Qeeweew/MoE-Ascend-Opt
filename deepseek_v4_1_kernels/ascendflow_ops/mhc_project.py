@@ -10,12 +10,13 @@ tiles; the same dataflow computes every split, including SPLITS=1.
 
 from __future__ import annotations
 
+from ascendflow import jit
 from ascendflow import language as N
 
 # ruff: noqa: F821
 
 
-@N.prim_func(disjoint_external=True)
+@jit(disjoint_external=True)
 def mhc_project(
     Residual: N.Tensor((M, (4 * D)), N.bf16),
     Fn: N.Tensor((24, (4 * D)), N.f32),

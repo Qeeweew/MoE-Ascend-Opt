@@ -12,6 +12,7 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
+from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.ops.compressor import CompressorState, ProjectedCompressor
 from deepseek_v4_1_kernels.ops.elementwise import ClippedSwiGLU
 from deepseek_v4_1_kernels.ops.projection import (
@@ -20,7 +21,6 @@ from deepseek_v4_1_kernels.ops.projection import (
     WoAProjection,
 )
 from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 
 
 def main():
@@ -67,7 +67,7 @@ def main():
                 if name == "dense-c2":
                     path = base / "dense-c2/dense_projection.so"
                     libraries.append(path)
-                    op = DenseProjection(runtime, path)
+                    op = DenseProjection(runtime, k=5120, columns=512, out_dtype="f32")
                     x = torch.randn((m, 5120), device="npu", dtype=torch.bfloat16)
                     weight = torch.randn(
                         (1, 5120, 512), device="npu", dtype=torch.bfloat16
@@ -79,7 +79,7 @@ def main():
                 elif name == "wo-a":
                     path = base / "wo-a-real/wo_a_projection.so"
                     libraries.append(path)
-                    op = WoAProjection(runtime, path)
+                    op = WoAProjection(runtime)
                     x = torch.randn((m, 8, 4096), device="npu", dtype=torch.bfloat16)
                     weight = torch.randn(
                         (8, 1024, 4096), device="npu", dtype=torch.bfloat16
@@ -96,10 +96,10 @@ def main():
                     ]
                     libraries.extend(paths)
                     op = SharedMLP(
-                        DenseProjection(runtime, paths[0]),
-                        DenseProjection(runtime, paths[0]),
-                        DenseProjection(runtime, paths[1]),
-                        ClippedSwiGLU(runtime, paths[2]),
+                        DenseProjection(runtime, k=5120, columns=2304),
+                        DenseProjection(runtime, k=5120, columns=2304),
+                        DenseProjection(runtime, k=2304, columns=5120),
+                        ClippedSwiGLU(runtime),
                         torch.randn(
                             (1, 5120, 2304), device="npu", dtype=torch.bfloat16
                         ),

@@ -131,8 +131,8 @@ def run(args):
         build(args)
     import torch
     import torch_npu
+    from ascendflow import TorchRuntime
     from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import MXFP4GroupedGemm
-    from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
     from torch_npu.profiler import ProfilerActivity, profile, tensorboard_trace_handler
 
     torch.npu.set_device(0)
@@ -145,11 +145,20 @@ def run(args):
         )
         op = MXFP4GroupedGemm(
             runtime,
-            args.artifact / f"grouped/{grouped_name}.so",
             metadata=args.metadata,
+            logical_k=args.k,
+            logical_n=args.n,
+            experts=args.experts,
+            policy=args.policy,
         )
         direct = (
-            MXFP4GroupedGemm(runtime, args.direct_artifact / "mxfp4_grouped_gemm.so")
+            MXFP4GroupedGemm(
+                runtime,
+                logical_k=args.k,
+                logical_n=args.n,
+                experts=args.experts,
+                policy=args.policy,
+            )
             if args.direct_artifact
             else None
         )
@@ -189,7 +198,18 @@ def run(args):
             counts = np.zeros(e, dtype=np.int64)
             counts[ids] = rows
             gl = torch.from_numpy(np.cumsum(counts)).npu()
-            generated = op.bind(x, p, s, gl, out=out)
+            if args.metadata:
+                from deepseek_v4_1_kernels.runtime.native import load_library
+
+                load_library()
+                table = gl.new_empty(4 * (e + 1))
+                gemm = op.bind(x, p, s, table, out=out)
+
+                def generated(gl=gl, table=table, gemm=gemm, capacity=x.shape[0]):
+                    torch.ops.dsv41.mxfp4_metadata(gl, table, capacity)
+                    gemm()
+            else:
+                generated = op.bind(x, p, s, gl, out=out)
             direct_call = direct.bind(x, p, s, gl, out=out) if direct else None
             calls = [
                 plain.bind(

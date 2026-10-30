@@ -11,8 +11,8 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
+from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.ops.mhc import MHC
-from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.references.mhc import data
 
 
@@ -122,7 +122,7 @@ def main(args):
     generator = torch.Generator().manual_seed(41417)
     records = []
     with TorchRuntime() as runtime:
-        op = MHC(runtime, args.artifacts, native_library=args.native_library)
+        op = MHC(runtime, native_library=args.native_library)
         for m in args.tokens:
             records.extend(benchmark_case(op, args, m, generator))
     identities = {}

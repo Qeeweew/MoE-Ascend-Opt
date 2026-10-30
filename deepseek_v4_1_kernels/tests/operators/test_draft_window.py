@@ -11,10 +11,10 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
+from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.builders.ascendflow import build_operator
 from deepseek_v4_1_kernels.ops.attention import DraftWindow
 from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.references.draft import oracle_window
 from deepseek_v4_1_kernels.tests.support.compiler import build_probe
 from deepseek_v4_1_kernels.tests.support.draft_inputs import data
@@ -33,8 +33,6 @@ def build(root):
             artifact(root, batch, capacity).parent,
             B=batch,
             S=capacity,
-            PAGES=batch * 8,
-            COLUMNS=8,
         )
     for dtype in ("i32", "i64"):
         build_probe("store_index_probe", root / dtype, DTYPE=dtype)
@@ -101,9 +99,7 @@ def integer_endpoints(runtime, root, records):
 
 
 def test_geometry(runtime, root, batch, capacity, records):
-    af = DraftWindow(
-        runtime, batch, capacity=capacity, library=artifact(root, batch, capacity)
-    )
+    af = DraftWindow(runtime, batch, capacity=capacity)
     af_guards = guards(af)
     cpu = data(batch, capacity)
     inputs = [x.npu() for x in cpu]
@@ -153,7 +149,7 @@ def test_geometry(runtime, root, batch, capacity, records):
 
 
 def invalid_and_empty(runtime, root, records):
-    af = DraftWindow(runtime, 1, library=artifact(root, 1, 256))
+    af = DraftWindow(runtime, 1)
     bases = guards(af)
     kv, table, cu, lengths = [x.npu() for x in data(1, 256)]
     for name, count, length, bad_column, page in (

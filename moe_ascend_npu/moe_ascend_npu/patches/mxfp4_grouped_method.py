@@ -41,7 +41,7 @@ class AscendFlowMXFP4RunnerCore:
         if metadata is not None:
             # Metadata must describe these post-dispatch, expert-major rows.
             # In EP, a sender's top-k counts cannot describe remote arrivals.
-            result = self.experts(x.to(torch.float16), metadata=metadata)
+            result = self.experts(x.to(torch.float16), metadata)
             return AscendRunnerOutput(hidden_states=result.to(x.dtype))
         groups = runner_input.expert_tokens
         if runner_input.group_list_type == 1:

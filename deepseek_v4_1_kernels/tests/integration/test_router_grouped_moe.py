@@ -17,13 +17,13 @@ def run(args):
     health = health_snapshot(args.physical, args.output)
     import torch
     import torch_npu  # noqa: F401
+    from ascendflow import TorchRuntime
     from deepseek_v4_1_kernels.builders.mxfp4_grouped import pack_experts, shard_expert
     from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import (
         MXFP4GroupedGemm,
         MXFP4LocalExperts,
     )
     from deepseek_v4_1_kernels.ops.router import Router
-    from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
     from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import fixture, weight
     from moe_ascend_npu.patches.mxfp4_grouped_method import AscendFlowMXFP4RunnerCore
 
@@ -99,31 +99,24 @@ def run(args):
                         for j in range(e)
                     ]
                     ap, bp = zip(*parts)
-                    columns = 512 if tp == 1 else 256
-                    up_path = args.artifact / (
-                        f"gemm{e}_512" if columns == 512 else f"gemm{e}"
-                    )
-                    down_path = args.artifact / f"gemm{e}"
                     up = MXFP4GroupedGemm(
                         runtime,
-                        up_path / "mxfp4_grouped_gemm_metadata.so",
                         logical_k=128,
                         logical_n=2 * width,
                         metadata=True,
+                        experts=e,
                     )
                     down = MXFP4GroupedGemm(
                         runtime,
-                        down_path / "mxfp4_grouped_gemm_metadata.so",
                         logical_k=width,
                         logical_n=128,
                         metadata=True,
+                        experts=e,
                     )
                     pa, sa = pack_experts(
-                        ap, n=2 * width, k=128, count=e, storage_n=up.storage_n
+                        ap, n=2 * width, k=128, count=e, storage_n=up.n
                     )
-                    pb, sb = pack_experts(
-                        bp, n=128, k=width, count=e, storage_n=down.storage_n
-                    )
+                    pb, sb = pack_experts(bp, n=128, k=width, count=e, storage_n=down.n)
                     local = MXFP4LocalExperts(
                         up,
                         down,
@@ -177,7 +170,25 @@ def run(args):
                             if event.get("ph") == "X"
                         )
                         assert calls["dsv41::mxfp4_metadata"] == 0, calls
-                        assert calls["dsv41::af_run"] == 3, calls
+                        import csv
+
+                        details = next(trace_dir.rglob("kernel_details.csv"))
+                        with details.open() as stream:
+                            kernels = Counter(
+                                row["Name"] for row in csv.DictReader(stream)
+                            )
+                        assert (
+                            sum(
+                                v
+                                for k, v in kernels.items()
+                                if "mxfp4_grouped_gemm" in k
+                            )
+                            == 2
+                        ), kernels
+                        assert (
+                            sum(v for k, v in kernels.items() if "mxfp4_swiglu" in k)
+                            == 1
+                        ), kernels
                         assert calls["aten::_to_copy"] == 2, calls
                     records.append(
                         {"experts": e, "tp": tp, "rank": rank, "mode": "eager"}

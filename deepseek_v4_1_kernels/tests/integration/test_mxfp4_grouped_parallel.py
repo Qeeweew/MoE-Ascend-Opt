@@ -39,20 +39,22 @@ def run(args):
 
     args.output.mkdir(parents=True, exist_ok=False)
     health = health_snapshot(args.physical, args.output)
-    # Three prepared artifacts cover TP1/2/4/8 for H128/I256.
+    # Native artifacts cover TP1/2/4/8 for H128/I256, without storage padding.
     if args.build:
-        for n in (128, 256, 512):
+        shapes = {(128, 2 * (256 // tp)) for tp in (1, 2, 4, 8)}
+        shapes |= {(256 // tp, 128) for tp in (1, 2, 4, 8)}
+        for k, n in sorted(shapes):
             build_grouped(
-                args.artifact / str(n), experts=2, k=256, n=n, metadata=args.metadata
+                args.artifact / f"{k}-{n}", experts=2, k=k, n=n, metadata=args.metadata
             )
 
     import torch
     import torch_npu  # noqa: F401
+    from ascendflow import TorchRuntime
     from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import (
         MXFP4GroupedGemm,
         MXFP4LocalExperts,
     )
-    from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
     from moe_ascend_npu.patches.mxfp4_grouped_method import AscendFlowMXFP4RunnerCore
 
     # Follow SGLang's normal quantization import order before its runner module.
@@ -70,7 +72,14 @@ def run(args):
     x = torch.from_numpy(xh).npu()
     gl = torch.tensor(ends, dtype=torch.int64, device="npu:0")
     records = []
-    entry = "mxfp4_grouped_gemm_metadata" if args.metadata else "mxfp4_grouped_gemm"
+    routing = gl
+    if args.metadata:
+        from deepseek_v4_1_kernels.runtime.native import load_library
+
+        load_library()
+        routing = gl.new_empty(4 * 3)
+        torch.ops.dsv41.mxfp4_metadata(gl, routing, len(x))
+
     with TorchRuntime() as runtime:
         for tp in (1, 2, 4, 8):
             partials, references = [], []
@@ -80,28 +89,23 @@ def run(args):
                     for e in local_ids
                 ]
                 width = 256 // tp
-                n = (2 * width + 127) // 128 * 128
                 op1 = MXFP4GroupedGemm(
                     runtime,
-                    args.artifact / str(n) / f"{entry}.so",
                     logical_k=128,
                     logical_n=2 * width,
                     metadata=args.metadata,
+                    experts=2,
                 )
                 op2 = MXFP4GroupedGemm(
                     runtime,
-                    args.artifact / "128" / f"{entry}.so",
                     logical_k=width,
                     logical_n=128,
                     metadata=args.metadata,
+                    experts=2,
                 )
                 a, b = zip(*parts)
-                pa, sa = pack_experts(
-                    a, n=2 * width, k=128, count=2, storage_n=op1.storage_n
-                )
-                pb, sb = pack_experts(
-                    b, n=128, k=width, count=2, storage_n=op2.storage_n
-                )
+                pa, sa = pack_experts(a, n=2 * width, k=128, count=2, storage_n=op1.n)
+                pb, sb = pack_experts(b, n=128, k=width, count=2, storage_n=op2.n)
                 local = MXFP4LocalExperts(
                     op1,
                     op2,
@@ -111,7 +115,7 @@ def run(args):
                 wh13 = [weight(*pair, 128) for pair in a]
                 wh2 = [weight(*pair, width) for pair in b]
                 expected = reference(torch, xh, wh13, wh2, ends)
-                actual = local(x, gl).cpu()
+                actual = local(x, routing).cpu()
                 torch.testing.assert_close(actual, expected, rtol=0.003, atol=0.003)
                 if args.metadata and tp == 1:
                     from collections import Counter
@@ -124,10 +128,10 @@ def run(args):
 
                     trace_dir = args.output / "metadata-once"
                     with profile(
-                        activities=[ProfilerActivity.CPU],
+                        activities=[ProfilerActivity.CPU, ProfilerActivity.NPU],
                         on_trace_ready=tensorboard_trace_handler(str(trace_dir)),
                     ):
-                        local(x, gl)
+                        local(x, routing)
                         torch.npu.synchronize()
                     paths = list(trace_dir.rglob("trace_view.json"))
                     assert len(paths) == 1, paths
@@ -135,8 +139,19 @@ def run(args):
                     calls = Counter(
                         event.get("name") for event in events if event.get("ph") == "X"
                     )
-                    assert calls["dsv41::mxfp4_metadata"] == 1, calls
-                    assert calls["dsv41::af_run"] == 3, calls  # GMM1, fused FP32 SwiGLU, GMM2
+                    assert calls["dsv41::mxfp4_metadata"] == 0, calls
+                    import csv
+
+                    details = next(trace_dir.rglob("kernel_details.csv"))
+                    with details.open() as stream:
+                        kernels = Counter(row["Name"] for row in csv.DictReader(stream))
+                    assert (
+                        sum(v for k, v in kernels.items() if "mxfp4_grouped_gemm" in k)
+                        == 2
+                    ), kernels
+                    assert (
+                        sum(v for k, v in kernels.items() if "mxfp4_swiglu" in k) == 1
+                    ), kernels
                 partials.append(actual.float())
                 references.append(expected.float())
                 records.append(

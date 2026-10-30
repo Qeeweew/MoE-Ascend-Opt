@@ -16,7 +16,6 @@ inline void record(const at::Tensor &tensor, const c10_npu::NPUStream &stream) {
         c10_npu::NPUCachingAllocator::recordStream(tensor.storage().data_ptr(), stream);
 }
 void register_native(torch::Library &);
-void register_ascendflow(torch::Library &);
 void register_host_memory(torch::Library &);
 #ifdef DSV41_MXFP4_METADATA
 void register_mxfp4_metadata(torch::Library &);

@@ -1,0 +1,171 @@
+"""Prepared BF16→group128/256 INT8 GEMM using the public tensor runtime."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+
+def w8a8_policy(
+    *,
+    m,
+    n,
+    k,
+    weight_layout="linear",
+    group_size=128,
+    activation_scale_multiplier=1.0,
+):
+    """Select the qualified geometry; tuning experiments are kept out of this API."""
+    if group_size not in {128, 256}:
+        raise ValueError("group_size must be 128 or 256")
+    if (
+        min(m, n, k) <= 0
+        or k % group_size
+        or n % 128
+        or weight_layout not in {"linear", "NZ"}
+    ):
+        raise ValueError(
+            "positive M, group-aligned K, N multiple of 128 and linear/NZ layout required"
+        )
+    activation_scale_multiplier = float(activation_scale_multiplier)
+    if not math.isfinite(activation_scale_multiplier) or not (
+        1.0 <= activation_scale_multiplier <= group_size / 2
+    ):
+        raise ValueError("activation_scale_multiplier must be finite and in [1,G/2]")
+    bulk = m % 128 == 0 and k % (4 * group_size) == 0
+    tiled = (
+        group_size == 256
+        and m % 256 == 0
+        and n % 256 == 0
+        and k % (4 * group_size) == 0
+        and m * n >= (1 << 24)
+    )
+    bm = 128 if bulk else min(64, max(16, ((m + 15) // 16) * 16))
+    bn = 128 if bulk or n % 256 else 256
+    pack = 4 if bulk else ((4 if bm <= 32 else 2) if bn == 256 else 8)
+    # Double-buffered packed panels must fit the physical 512-KiB L1.
+    panel_limit = 524288 // (2 * (bm + bn) * group_size)
+    pack = min(pack, 1 << (panel_limit.bit_length() - 1))
+    return dict(
+        M=m,
+        N=n,
+        K=k,
+        BM=bm,
+        BN=bn,
+        WEIGHT_LAYOUT=weight_layout,
+        PACK=pack,
+        PART_SLOTS=2,
+        C0_SLOTS=2,
+        B0_SLOTS=min(2, 65536 // (group_size * bn)),
+        GROUP_SIZE=group_size,
+        ACTIVATION_SCALE_MULTIPLIER=activation_scale_multiplier,
+        BRIDGE_SLOTS=4 if tiled else 2,
+        IMPLEMENTATION="tiled" if tiled else "bulk" if bulk else "general",
+    )
+
+
+@dataclass
+class PreparedW8A8:
+    """Stable-address calls; bind and warm up before NPU Graph capture."""
+
+    input: object
+    quantized_input: object
+    input_scales: object
+    output: object
+    quantize: object
+    gemm: object
+
+    def __call__(self):
+        self.quantize()
+        self.gemm()
+        return self.output
+
+
+class W8A8Group:
+    """Prepare quantization and GEMM specializations once at bind()."""
+
+    def __init__(
+        self,
+        *,
+        runtime=None,
+        group_size=128,
+        weight_layout="linear",
+        activation_scale_multiplier=1.0,
+    ):
+        self.runtime = runtime
+        self.group_size = group_size
+        self.weight_layout = weight_layout
+        self.activation_scale_multiplier = activation_scale_multiplier
+
+    def bind(self, activation, weight, weight_scales, *, out=None):
+        import torch
+
+        m, k = activation.shape
+        if weight.ndim != 2 or weight.shape[1] != k:
+            raise ValueError("weight must be [N,K] with the activation K")
+        n = weight.shape[0]
+        if activation.dtype != torch.bfloat16 or weight.dtype != torch.int8:
+            raise ValueError("BF16 input and INT8 weight required")
+        p = w8a8_policy(
+            m=m,
+            n=n,
+            k=k,
+            group_size=self.group_size,
+            weight_layout=self.weight_layout,
+            activation_scale_multiplier=self.activation_scale_multiplier,
+        )
+        if weight_scales.dtype != torch.float16 or tuple(weight_scales.shape) != (
+            k // self.group_size,
+            n,
+        ):
+            raise ValueError(f"weight scales must be FP16 [K/{self.group_size},N]")
+        from deepseek_v4_1_kernels.ascendflow_ops.w8a8 import (
+            quantize_bf16_group,
+            w8a8_group,
+        )
+
+        self.quantize = quantize_bf16_group.compile(
+            runtime=self.runtime,
+            A=activation,
+            ROWS=min(64 if m >= 64 else 16, 8192 // self.group_size),
+            GROUP_SIZE=self.group_size,
+            ACTIVATION_SCALE_MULTIPLIER=self.activation_scale_multiplier,
+        )
+        self.gemm = w8a8_group.compile(runtime=self.quantize.runtime, **p)
+        q = torch.empty((m, k), device=activation.device, dtype=torch.int8)
+        scale = torch.empty(
+            (k // self.group_size, m), device=activation.device, dtype=torch.float16
+        )
+        out = (
+            torch.empty((m, n), device=activation.device, dtype=torch.bfloat16)
+            if out is None
+            else out
+        )
+        quant = self.quantize.bind(activation, q, scale)
+        gemm = self.gemm.bind(q, weight, scale, weight_scales, out)
+        return PreparedW8A8(activation, q, scale, out, quant, gemm)
+
+
+def quantize_weight_group(weight, group_size=128):
+    """Offline symmetric quantization; preserve FP16 scale before INT8 RNE.
+
+    Returns contiguous INT8 [N,K] and FP16 scales [K/group_size,N].
+    This startup helper is excluded from steady-state inference timings.
+    """
+    import torch
+
+    if group_size not in {128, 256} or weight.ndim != 2 or weight.shape[1] % group_size:
+        raise ValueError("weight must be [N,K] with K divisible by group128/256")
+    n, k = weight.shape
+    values = weight.float().reshape(n, k // group_size, group_size)
+    scale = (values.abs().amax(-1) / 127).clamp(min=2**-24).half()
+    if (
+        not torch.isfinite(values).all().item()
+        or not torch.isfinite(scale).all().item()
+        or (scale > 65504 / (group_size // 2)).any().item()
+    ):
+        raise ValueError(
+            "finite weights and representable compensated FP16 scales required"
+        )
+    q = (values / scale.float()[..., None]).round().clamp(-127, 127).to(torch.int8)
+    return q.reshape(n, k).contiguous(), scale.T.contiguous()

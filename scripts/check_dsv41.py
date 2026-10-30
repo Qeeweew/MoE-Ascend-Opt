@@ -7,8 +7,7 @@ import os
 from pathlib import Path
 
 from deepseek_v4_1_kernels.config import V41
-from deepseek_v4_1_kernels.paths import ROOT, native_library_path
-from deepseek_v4_1_kernels.runtime.ascendflow import read_metadata
+from deepseek_v4_1_kernels.paths import native_library_path
 
 
 def main():
@@ -35,8 +34,8 @@ def main():
     required = ("mhc_reduce_stats", "router_plan", "mxfp4_prefill_expert")
     for entry in required:
         getattr(library, entry)
-    for entry in ("mhc_project", "mhc_combine_norm", "mhc_post", "mhc_collapse"):
-        read_metadata(ROOT / "build/af" / entry / f"{entry}.so", entry)
+    for dependency in ("ascendflow", "xdsl", "z3"):
+        importlib.import_module(dependency)
 
     probe = torch.classes.nanovllm.MXFP4MoE(
         1, V41.hidden, V41.intermediate, 1, [0], 1, 10.0, True

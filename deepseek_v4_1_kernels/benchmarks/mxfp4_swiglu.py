@@ -16,19 +16,19 @@ def run(args):
     health = health_snapshot(args.physical, args.output)
     import torch
     import torch_npu  # noqa: F401
-    from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import MXFP4SwiGLU
-    from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
+    from ascendflow import TorchRuntime
     from torch_npu.profiler import ProfilerActivity, profile, tensorboard_trace_handler
 
     torch.npu.set_device(0)
     torch.set_num_threads(1)
     records = []
     with TorchRuntime() as runtime:
-        op = MXFP4SwiGLU(runtime, args.library)
+        kernel = runtime.kernel(args.library, "mxfp4_swiglu")
+        d = next(t for t in kernel.metadata["tensors"] if t["name"] == "Y")["shape"][1]
         for rows in (6, 36, 512, 2048, 8192, 32768):
-            gu = torch.randn((rows, 2 * op.d), dtype=torch.float16, device="npu:0") * 8
-            out = torch.empty((rows, op.d), dtype=torch.float16, device="npu:0")
-            fused = op.bind(gu, out=out)
+            gu = torch.randn((rows, 2 * d), dtype=torch.float16, device="npu:0") * 8
+            out = torch.empty((rows, d), dtype=torch.float16, device="npu:0")
+            fused = kernel.bind(GateUp=gu, Y=out)
 
             def baseline():
                 gate, up = gu.chunk(2, dim=-1)
@@ -96,7 +96,7 @@ def run(args):
                         for name, values in samples.items()
                     }
                 )
-            record = {"rows": rows, "d": op.d, "nodes": nodes, "trials": trials}
+            record = {"rows": rows, "d": d, "nodes": nodes, "trials": trials}
             record.update(
                 {
                     name + "_us": median(t[name]["median_us"] for t in trials)

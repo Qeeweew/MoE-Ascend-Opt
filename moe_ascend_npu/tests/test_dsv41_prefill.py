@@ -126,6 +126,7 @@ class CEDNPU(unittest.TestCase):
             cls.requests.req_to_token[req] = ((torch.arange(1048576, device="npu") + (req - 1) * 1024) % 8192 + 128)
         cls.backend = DSV41AttentionBackend(SimpleNamespace(
             model_config=SimpleNamespace(hf_config=cls.config, context_len=1048576),
+            server_args=SimpleNamespace(max_running_requests=8, chunked_prefill_size=8192, speculative_dspark_block_size=5),
             token_to_kv_pool=cls.pool, req_to_token_pool=cls.requests, device="npu:0"))
 
     @classmethod

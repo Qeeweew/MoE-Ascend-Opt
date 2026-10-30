@@ -23,8 +23,8 @@ import deepseek_v4_1_kernels.builders.native
 import deepseek_v4_1_kernels.builders.ascendflow
 from deepseek_v4_1_kernels.builders.mxfp4_grouped import pack_experts
 import numpy as np
-pack_experts([(np.zeros((16,16), dtype=np.uint8),
-               np.full((16,1), 127, dtype=np.uint8))], n=16, k=32, count=1)
+pack_experts([(np.zeros((64,16), dtype=np.uint8),
+               np.full((64,1), 127, dtype=np.uint8))], n=64, k=32, count=1)
 assert 'torch' not in sys.modules
 assert 'torch_npu' not in sys.modules
 assert 'ascendflow' not in sys.modules
@@ -46,6 +46,21 @@ def test_runtime_has_no_build_or_test_dependencies():
                             "deepseek_v4_1_kernels.tests",
                         )
                     ), path
+
+
+def test_operator_sources_do_not_import_toolchain_examples():
+    for path in (ROOT / "ascendflow_ops").glob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            names = (
+                [node.module]
+                if isinstance(node, ast.ImportFrom) and node.module
+                else [alias.name for alias in node.names]
+                if isinstance(node, ast.Import)
+                else []
+            )
+            assert not any(
+                name == "examples" or name.startswith("examples.") for name in names
+            ), path
 
 
 def test_suites_do_not_import_other_test_scripts():

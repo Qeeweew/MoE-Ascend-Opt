@@ -1,28 +1,58 @@
 """Prepared local MXFP4 x FP16 GMM; current stream, stable Graph workspace."""
 
-from deepseek_v4_1_kernels.runtime.ascendflow import load_kernel
+import math
+
+from deepseek_v4_1_kernels.config import V41
+
+
+def native_policy(k, n, *, policy="small", panel_k=None, block_n=None):
+    """Native storage and compute geometry; both policies share weight payloads."""
+    panel_k = (k if k <= 320 else math.gcd(k, 256)) if panel_k is None else panel_k
+    block_n = (128 if n % 128 == 0 else 64) if block_n is None else block_n
+    if (
+        min(k, n) <= 0
+        or k % 32
+        or n % 64
+        or not 32 <= panel_k <= 512
+        or panel_k % 32
+        or k % panel_k
+        or block_n not in (64, 128)
+        or n % block_n
+        or policy not in {"small", "large"}
+    ):
+        raise ValueError(
+            "native K group32/N block64 geometry and small/large policy required"
+        )
+    large = policy == "large"
+    bn = block_n if large or n % 256 or block_n == 64 else 256
+    vector_k = panel_k // 2 if bn <= 128 else panel_k
+    # PK<=320 keeps both native policies inside 910B UB/L1 budgets.
+    if panel_k > 320:
+        raise ValueError(
+            "native panel_k must be <=320 for the 910B policy memory budget"
+        )
+    return dict(
+        K=k,
+        N=n,
+        PANEL_K=panel_k,
+        BM=256 if large else 32,
+        BN=bn,
+        CK=math.gcd(64, panel_k),
+        MICRO_K=math.gcd(128 if large else 64, vector_k),
+        DECODE_SLOTS=1,
+        OUTPUT_CACHE="bypass" if large else "normal",
+        SWIZZLE=8 if large and k > panel_k else 1,
+    )
 
 
 class MXFP4SwiGLU:
-    """FP16 [gate,up,pad] -> [activation,zeros]; arithmetic stays in FP32 UB.
+    """FP16 [gate,up] -> FP16 activation; arithmetic stays in FP32 UB."""
 
-    Padded artifacts require logical_d matching their offline D specialization.
-    """
+    def __init__(self, runtime=None, *, logical_d=V41.intermediate, limit=10.0):
+        from deepseek_v4_1_kernels.ascendflow_ops.elementwise import mxfp4_swiglu
 
-    def __init__(self, runtime, library, *, logical_d=None, limit=10.0):
-        self.kernel = load_kernel(runtime, library, "mxfp4_swiglu")
-        specs = {item["name"]: item for item in self.kernel.metadata["tensors"]}
-        self.input_width = specs["GateUp"]["shape"][1]
-        self.output_width = specs["Y"]["shape"][1]
-        self.d = self.output_width if logical_d is None else logical_d
-        if (
-            type(self.d) is not int
-            or self.d <= 0
-            or self.d % 32
-            or 2 * self.d > self.input_width
-            or self.d > self.output_width
-        ):
-            raise ValueError("logical activation width must fit the compiled storage")
+        self.kernel = mxfp4_swiglu.compile(runtime=runtime, D=logical_d, CLAMP=limit)
+        self.d = logical_d
         self.limit = float(limit)
 
     def bind(self, gate_up, *, out):
@@ -30,171 +60,62 @@ class MXFP4SwiGLU:
 
     def __call__(self, gate_up, *, out=None):
         if out is None:
-            out = gate_up.new_empty((gate_up.shape[0], self.output_width))
+            out = gate_up.new_empty((gate_up.shape[0], self.d))
         self.kernel(GateUp=gate_up, Y=out)
         return out
 
 
 class MXFP4GroupedGemm:
-    """One precompiled E/K/N policy, with dynamic capacity and device group ends.
+    """One JIT E/K/N policy, with dynamic capacity and device group ends.
 
     P/S2 are the plain GEMM's v2 packed payloads stacked on the expert axis.
     GroupList is device int64 cumulative exclusive ends, without a leading 0.
     The caller guarantees 0 <= ends[0] <= ... <= ends[-1] <= capacity.
     Empty experts are skipped; unused output capacity is zero. No host readback,
-    implicit packing, dtype conversion, communication or compilation occurs.
+    implicit packing, dtype conversion or communication occurs at launch.
     """
 
     def __init__(
-        self, runtime, library, *, logical_k=None, logical_n=None, metadata=False
+        self,
+        runtime=None,
+        *,
+        logical_k=V41.hidden,
+        logical_n=2 * V41.intermediate,
+        metadata=False,
+        experts=V41.experts,
+        policy="small",
+        panel_k=None,
+        block_n=None,
     ):
-        self.uses_metadata = bool(metadata)
-        entry = "mxfp4_grouped_gemm_metadata" if metadata else "mxfp4_grouped_gemm"
-        self.kernel = load_kernel(runtime, library, entry)
-        self._metadata_by_stream = {}
-        specs = {item["name"]: item for item in self.kernel.metadata["tensors"]}
-        if "Active" in specs:
-            raise ValueError("rebuild grouped GEMM without the obsolete plan ABI")
-        self.experts = specs["P"]["shape"][0]
-        self.storage_k = specs["A"]["shape"][1]
-        self.storage_n = specs["C"]["shape"][1]
-        self.k = self.storage_k if logical_k is None else logical_k
-        self.n = self.storage_n if logical_n is None else logical_n
-        if (
-            type(self.k) is not int
-            or type(self.n) is not int
-            or not 0 < self.k <= self.storage_k
-            or self.k % 32
-            or not 0 < self.n <= self.storage_n
-            or self.n % 16
-        ):
-            raise ValueError(
-                "logical K/N must fit the compiled storage in group32/fractal16 units"
-            )
-
-    def bind(self, x, packed, scales, group_list=None, *, out, metadata=None):
-        """Bind aligned tensors; supplied routing metadata launches only GEMM."""
-        if self.k != self.storage_k or self.n != self.storage_n:
-            raise ValueError(
-                "bind requires aligned tensors; use the normal call for logical padding"
-            )
-        if metadata is not None:
-            self._check_metadata(metadata, x.device, group_list)
-            return self.kernel.bind(A=x, P=packed, S2=scales, Metadata=metadata, C=out)
-        if not self.uses_metadata:
-            return self.kernel.bind(
-                A=x, P=packed, S2=scales, GroupList=group_list, C=out
-            )
-        # Separate bound calls own separate tables, including when they execute
-        # concurrently. Every stream gets its own table and compiled binding.
-        bindings = {}
-
-        def invoke():
-            import torch
-
-            key = torch.npu.current_stream(x.device).npu_stream
-            if key not in bindings:
-                metadata = group_list.new_empty((4 * (self.experts + 1),))
-                call = self.kernel.bind(
-                    A=x, P=packed, S2=scales, Metadata=metadata, C=out
-                )
-                bindings[key] = (metadata, call)
-            metadata, call = bindings[key]
-            self._generate_metadata(group_list, x.shape[0], metadata)
-            call()
-
-        # Validate both signatures and preallocate outside capture on this stream.
-        self._check_group_list(group_list, x.device)
-        from deepseek_v4_1_kernels.runtime.native import require_disjoint
-
-        require_disjoint((group_list,), (x, packed, scales, out))
-        import torch
-
-        metadata = group_list.new_empty((4 * (self.experts + 1),))
-        bindings[torch.npu.current_stream(x.device).npu_stream] = (
-            metadata,
-            self.kernel.bind(A=x, P=packed, S2=scales, Metadata=metadata, C=out),
-        )
-        return invoke
-
-    def _check_group_list(self, group_list, device):
-        import torch
-
-        from deepseek_v4_1_kernels.runtime.native import check_tensor
-
-        check_tensor(group_list, torch.int64, (self.experts,), device, "GroupList")
-
-    def _generate_metadata(self, group_list, capacity, metadata):
-        import torch
-
-        if not hasattr(torch.ops.dsv41, "mxfp4_metadata"):
-            raise RuntimeError(
-                "supply router metadata or rebuild native component mxfp4_metadata"
-            )
-        torch.ops.dsv41.mxfp4_metadata(group_list, metadata, capacity)
-
-    def _check_metadata(self, metadata, device, group_list=None):
-        import torch
-
-        from deepseek_v4_1_kernels.runtime.native import check_tensor
-
-        if not self.uses_metadata or group_list is not None:
-            raise ValueError(
-                "supplied metadata requires the metadata entry and no GroupList"
-            )
-        check_tensor(
-            metadata, torch.int64, (4 * (self.experts + 1),), device, "metadata"
+        if type(experts) is not int or experts <= 0:
+            raise ValueError("positive expert count required")
+        self.k, self.n, self.experts = logical_k, logical_n, experts
+        self.uses_metadata = metadata
+        self.routing_name = "Metadata" if metadata else "GroupList"
+        from deepseek_v4_1_kernels.ascendflow_ops.mxfp4 import (
+            mxfp4_grouped_gemm,
+            mxfp4_grouped_gemm_metadata,
         )
 
-    def _routing(self, x, group_list, metadata):
-        if metadata is not None:
-            self._check_metadata(metadata, x.device, group_list)
-            return metadata
-        return (
-            self._prepare_metadata(group_list, x) if self.uses_metadata else group_list
+        definition = mxfp4_grouped_gemm_metadata if metadata else mxfp4_grouped_gemm
+        self.kernel = definition.compile(
+            runtime=runtime,
+            E=experts,
+            SEARCH_STEPS=experts.bit_length(),
+            **native_policy(
+                logical_k, logical_n, policy=policy, panel_k=panel_k, block_n=block_n
+            ),
         )
 
-    def _prepare_metadata(self, group_list, x):
-        import torch
+    def bind(self, x, packed, scales, routing, *, out):
+        """Routing is GroupList or router-produced metadata, chosen at construction."""
+        return self.kernel.bind(
+            A=x, P=packed, S2=scales, C=out, **{self.routing_name: routing}
+        )
 
-        self._check_group_list(group_list, x.device)
-        key = (x.device, torch.npu.current_stream(x.device).npu_stream)
-        if key not in self._metadata_by_stream:
-            self._metadata_by_stream[key] = group_list.new_empty(
-                (4 * (self.experts + 1),)
-            )
-        metadata = self._metadata_by_stream[key]
-        self._generate_metadata(group_list, x.shape[0], metadata)
-        return metadata
-
-    def __call__(self, x, packed, scales, group_list=None, *, out=None, metadata=None):
-        if self.uses_metadata and group_list is not None:
-            from deepseek_v4_1_kernels.runtime.native import require_disjoint
-
-            require_disjoint((group_list,), (x, packed, scales, out))
-        routing = self._routing(x, group_list, metadata)
-        return self._compute(x, packed, scales, routing, out=out)
-
-    def _compute(self, x, packed, scales, routing, *, out=None):
-        if tuple(x.shape[1:]) != (self.k,):
-            raise ValueError(
-                "activation K differs from the prepared logical projection"
-            )
-        # Torch allocations in capture belong to its stable Graph memory pool.
-        # The aligned path creates no extra activation/output tensor.
-        if self.k != self.storage_k:
-            import torch.nn.functional as F
-
-            x = F.pad(x, (0, self.storage_k - self.k))
-        if out is None:
-            out = x.new_empty((x.shape[0], self.n))
-        inputs = {"Metadata" if self.uses_metadata else "GroupList": routing}
-        if self.n == self.storage_n:
-            self.kernel(A=x, P=packed, S2=scales, C=out, **inputs)
-        else:
-            padded = x.new_empty((x.shape[0], self.storage_n))
-            self.kernel(A=x, P=packed, S2=scales, C=padded, **inputs)
-            out.copy_(padded[:, : self.n])
+    def __call__(self, x, packed, scales, routing, *, out=None):
+        out = x.new_empty((x.shape[0], self.n)) if out is None else out
+        self.bind(x, packed, scales, routing, out=out)()
         return out
 
 
@@ -230,104 +151,36 @@ class MXFP4LocalExperts:
         self.gate_up, self.down = gate_up, down
         self.gate_up_weight, self.down_weight = gate_up_weight, down_weight
         self.limit = float(limit)
-        aligned_boundaries = gate_up.k == gate_up.storage_k and down.n == down.storage_n
         if activation_op is None:
-            from deepseek_v4_1_kernels.paths import ROOT
-
-            if self.limit != 10.0:
-                raise ValueError(
-                    "custom clamp requires an explicitly compiled activation_op"
-                )
-            key = str(down.k)
-            if aligned_boundaries and gate_up.n != gate_up.storage_n:
-                key += f"-in{gate_up.storage_n}-out{down.storage_k}"
             activation_op = MXFP4SwiGLU(
                 gate_up.kernel.runtime,
-                ROOT / "build/af/mxfp4_swiglu" / key / "mxfp4_swiglu.so",
                 logical_d=down.k,
+                limit=self.limit,
             )
         if activation_op.d != down.k or activation_op.limit != self.limit:
             raise ValueError("activation geometry/clamp differs from the local experts")
         self.activation_op = activation_op
-        self.padded_intermediates = (
-            aligned_boundaries
-            and (gate_up.n != gate_up.storage_n or down.k != down.storage_k)
-            and (
-                activation_op.input_width == gate_up.storage_n
-                and activation_op.output_width == down.storage_k
-            )
-        )
-        if not self.padded_intermediates and (
-            activation_op.input_width != gate_up.n
-            or activation_op.output_width != down.k
-        ):
-            raise ValueError("activation storage must match the two GEMM projections")
 
-    def __call__(
-        self,
-        x,
-        group_list=None,
-        *,
-        gate_up=None,
-        activation=None,
-        out=None,
-        metadata=None,
-    ):
-        import torch
+    def bind(self, x, routing, *, gate_up, activation, out):
+        """Bind two GEMMs and one activation to caller-owned stable buffers."""
+        gate = self.gate_up.bind(x, *self.gate_up_weight, routing, out=gate_up)
+        activate = self.activation_op.bind(gate_up, out=activation)
+        down = self.down.bind(activation, *self.down_weight, routing, out=out)
 
-        if x.dtype != torch.float16:
-            raise ValueError("local MXFP4 experts require explicit FP16 input")
-        if self.gate_up.uses_metadata:
-            from deepseek_v4_1_kernels.runtime.native import require_disjoint
-
-            require_disjoint(
-                (group_list, metadata),
-                (x, *self.gate_up_weight, *self.down_weight, gate_up, activation, out),
-            )
-        routing = self.gate_up._routing(x, group_list, metadata)
-        if self.padded_intermediates:
-            from deepseek_v4_1_kernels.runtime.native import (
-                check_tensor,
-                require_disjoint,
-            )
-
-            for tensor, width, name in (
-                (gate_up, self.gate_up.n, "gate_up"),
-                (activation, self.down.k, "activation"),
-            ):
-                if tensor is not None:
-                    check_tensor(
-                        tensor, torch.float16, (x.shape[0], width), x.device, name
-                    )
-            require_disjoint(
-                (gate_up, activation, out),
-                (x, *self.gate_up_weight, *self.down_weight, routing),
-            )
-            # Keep the existing optional logical intermediate buffers observable.
-            # The default path writes physical widths directly, without crop/pad.
-            gu = x.new_empty((x.shape[0], self.gate_up.storage_n))
-            self.gate_up.kernel(
-                A=x,
-                P=self.gate_up_weight[0],
-                S2=self.gate_up_weight[1],
-                C=gu,
-                **{"Metadata" if self.gate_up.uses_metadata else "GroupList": routing},
-            )
-            if gate_up is not None:
-                gate_up.copy_(gu[:, : self.gate_up.n])
-            act = self.activation_op(gu)
-            if activation is not None:
-                activation.copy_(act[:, : self.down.k])
-            if out is None:
-                out = x.new_empty((x.shape[0], self.down.n))
-            self.down.kernel(
-                A=act,
-                P=self.down_weight[0],
-                S2=self.down_weight[1],
-                C=out,
-                **{"Metadata" if self.down.uses_metadata else "GroupList": routing},
-            )
+        def invoke():
+            gate()
+            activate()
+            down()
             return out
-        gate_up = self.gate_up._compute(x, *self.gate_up_weight, routing, out=gate_up)
-        activation = self.activation_op(gate_up, out=activation)
-        return self.down._compute(activation, *self.down_weight, routing, out=out)
+
+        return invoke
+
+    def __call__(self, x, routing, *, gate_up=None, activation=None, out=None):
+        gate_up = (
+            x.new_empty((x.shape[0], self.gate_up.n)) if gate_up is None else gate_up
+        )
+        activation = (
+            x.new_empty((x.shape[0], self.down.k)) if activation is None else activation
+        )
+        out = x.new_empty((x.shape[0], self.down.n)) if out is None else out
+        return self.bind(x, routing, gate_up=gate_up, activation=activation, out=out)()

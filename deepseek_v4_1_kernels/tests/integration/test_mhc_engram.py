@@ -30,6 +30,7 @@ _INITIAL_HEALTH = (
 import numpy as np
 import torch
 import torch_npu  # noqa: F401
+from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.ops.ced import CED, TailMetadata
 from deepseek_v4_1_kernels.ops.elementwise import ClippedSwiGLU
 from deepseek_v4_1_kernels.ops.engram import EngramTable, HostBuffer
@@ -42,7 +43,6 @@ from deepseek_v4_1_kernels.ops.projection import (
 )
 from deepseek_v4_1_kernels.ops.router import Router
 from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.references.engram import check as check_engram_bits
 from deepseek_v4_1_kernels.tests.references.engram import reference as gather_reference
 from deepseek_v4_1_kernels.tests.references.engram_hash import (
@@ -121,15 +121,12 @@ def check_collapse(actual, residual, previous, weight):
 def run_mhc(runtime, options, records):
     mhc = MHC(
         runtime,
-        options.mhc_artifacts,
         native_library=options.native / "libdsv41_kernels.so",
     )
-    up = DenseProjection(runtime, options.projections / "dense-up/dense_projection.so")
-    down = DenseProjection(
-        runtime, options.projections / "dense-down/dense_projection.so"
-    )
-    gate_proj = DenseProjection(runtime, options.router_projection)
-    swiglu = ClippedSwiGLU(runtime, options.swiglu)
+    up = DenseProjection(runtime, k=5120, columns=2304)
+    down = DenseProjection(runtime, k=2304, columns=5120)
+    gate_proj = DenseProjection(runtime, k=5120, columns=384, out_dtype="f32")
+    swiglu = ClippedSwiGLU(runtime)
     router = Router(library_dir=options.native)
     wg, wu = [(torch.randn(2304, 5120) * 0.02).bfloat16() for _ in range(2)]
     wd = (torch.randn(5120, 2304) * 0.02).bfloat16()
@@ -372,7 +369,7 @@ def engram_inputs(generation, history):
 
 def run_engram(runtime, options, records):
     op = EngramOps(library=options.native / "libdsv41_kernels.so")
-    projection = DenseProjection(runtime, options.engram_projection)
+    projection = DenseProjection(runtime, k=6144, columns=25600)
     ced = CED(library_dir=options.native)
     p = synthetic_parameters()
     params = HashParameters(**p)

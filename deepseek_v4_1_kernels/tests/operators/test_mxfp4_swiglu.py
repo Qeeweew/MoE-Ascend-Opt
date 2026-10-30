@@ -16,8 +16,8 @@ def run(args):
     health = health_snapshot(args.physical, args.output)
     import torch
     import torch_npu  # noqa: F401
+    from ascendflow import TorchRuntime
     from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import MXFP4SwiGLU
-    from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 
     torch.npu.set_device(0)
     torch.set_num_threads(1)
@@ -55,26 +55,13 @@ def run(args):
         records.append({"rows": len(x), "d": out.shape[1], "max_abs_error": error})
 
     with TorchRuntime() as runtime:
-        geometries = (
-            [(288, 640, 512), (576, 1152, 768), (1152, 2304, 1280)]
-            if args.padded
-            else [(d, 2 * d, d) for d in args.dims]
-        )
-        for d, input_width, output_width in geometries:
-            key = (
-                str(d)
-                if input_width == 2 * d and output_width == d
-                else (f"{d}-in{input_width}-out{output_width}")
-            )
-            op = MXFP4SwiGLU(
-                runtime, args.artifact / key / "mxfp4_swiglu.so", logical_d=d
-            )
+        for d in args.dims:
+            input_width, output_width = 2 * d, d
+            op = MXFP4SwiGLU(runtime, logical_d=d)
             assert all(t["dtype"] == "f16" for t in op.kernel.metadata["tensors"])
             for rows in (0, 1, 6, 33, 2048, *([32768] if d == 2304 else [])):
                 source = values(rows, d)
-                padded = np.full((rows, input_width), np.nan, dtype=np.float16)
-                padded[:, : 2 * d] = source
-                x = torch.from_numpy(padded).npu()
+                x = torch.from_numpy(source).npu()
                 storage = torch.full(
                     (rows * output_width + 64,),
                     123,
@@ -83,8 +70,7 @@ def run(args):
                 )
                 out = storage[32:-32].view(rows, output_width)
                 op(x, out=out)
-                check(out[:, :d], source, (storage[:32], storage[-32:]))
-                assert bool((out[:, d:] == 0).all())
+                check(out, source, (storage[:32], storage[-32:]))
             stream = torch.npu.Stream()
             with torch.npu.stream(stream):
                 x = torch.empty((33, input_width), dtype=torch.float16, device="npu:0")
@@ -101,12 +87,10 @@ def run(args):
                 addresses = [x.data_ptr(), out.data_ptr()]
                 for _ in range(3):
                     source = values(33, d)
-                    x.fill_(float("nan"))
-                    x[:, : 2 * d].copy_(torch.from_numpy(source))
+                    x.copy_(torch.from_numpy(source))
                     graph.replay()
                     stream.synchronize()
-                    check(out[:, :d], source, ())
-                    assert bool((out[:, d:] == 0).all())
+                    check(out, source, ())
                     assert [x.data_ptr(), out.data_ptr()] == addresses
     (args.output / "result.json").write_text(
         json.dumps({"health": health, "cases": records}, indent=2) + "\n"
@@ -123,9 +107,6 @@ if __name__ == "__main__":
         default=Path("deepseek_v4_1_kernels/build/af/mxfp4_swiglu"),
     )
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument(
-        "--padded", action="store_true", help="test TP2/4/8 storage widths"
-    )
     parser.add_argument(
         "--dims",
         type=int,

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from ascendflow import jit
 from ascendflow import language as N
 
 # ruff: noqa: F821 - constexpr and runtime signature axes.
 
 
-@N.prim_func(disjoint_external=True)
+@jit(disjoint_external=True)
 def rms_norm(
     X: N.Tensor((M, D), N.bf16),
     Weight: N.Tensor((D,), N.bf16),
@@ -72,7 +73,7 @@ def rms_norm(
                 N.copy(normalized, Y[row, :])
 
 
-@N.prim_func(disjoint_external=True)
+@jit(disjoint_external=True)
 def clipped_swiglu(
     Gate: N.Tensor((M, D), N.bf16),
     Up: N.Tensor((M, D), N.bf16),
@@ -141,27 +142,23 @@ def clipped_swiglu(
                 N.copy(result, Y[row, :])
 
 
-@N.prim_func(disjoint_external=True)
+@jit(disjoint_external=True)
 def mxfp4_swiglu(
-    GateUp: N.Tensor((M, 2 * D + INPUT_PAD), N.f16),
-    Y: N.Tensor((M, D + OUTPUT_PAD), N.f16, access="write", write_disjoint=True),
+    GateUp: N.Tensor((M, 2 * D), N.f16),
+    Y: N.Tensor((M, D), N.f16, access="write", write_disjoint=True),
     M: N.i64,
     D: N.constexpr,
     CLAMP: N.constexpr = 10.0,
     GROUPS: N.constexpr = 40,
-    INPUT_PAD: N.constexpr = 0,
-    OUTPUT_PAD: N.constexpr = 0,
 ):
     with N.Kernel(GROUPS, kind="vector") as group:
         assert D > 0 and D % 32 == 0 and CLAMP > 0.0, (
             "whole vector lanes and positive clamp"
         )
-        assert INPUT_PAD >= 0 and OUTPUT_PAD >= 0, "nonnegative storage padding"
-        assert INPUT_PAD % 16 == 0 and OUTPUT_PAD % 16 == 0, "whole DMA blocks"
         WIDTH = N.ceildiv(D, 64) * 64
         gate16 = N.alloc_ub((WIDTH,), N.f16, slots=2)
         up16 = N.alloc_ub((WIDTH,), N.f16, slots=2)
-        packed = N.alloc_ub((N.max(WIDTH, D + OUTPUT_PAD),), N.f16, slots=2)
+        packed = N.alloc_ub((WIDTH,), N.f16, slots=2)
         gate = N.alloc_ub((WIDTH,), N.f32)
         up = N.alloc_ub((WIDTH,), N.f32)
         negative = N.alloc_ub((WIDTH,), N.f32)
@@ -179,7 +176,7 @@ def mxfp4_swiglu(
             row = group + task * GROUPS
             with N.Stage(0, name="load"):
                 N.copy(GateUp[row, :D], gate16.at(task)[:D])
-                N.copy(GateUp[row, D:2 * D], up16.at(task)[:D])
+                N.copy(GateUp[row, D : 2 * D], up16.at(task)[:D])
                 if WIDTH > D:
                     N.fill(gate16.at(task)[D:WIDTH], 0.0)
                     N.fill(up16.at(task)[D:WIDTH], 0.0)
@@ -214,7 +211,5 @@ def mxfp4_swiglu(
                 N.where(positive, negative, work, out=work)
                 N.mul(work, up, out=work)
                 N.cast(work, out=packed.at(task)[:WIDTH])
-                if OUTPUT_PAD > 0:
-                    N.fill(packed.at(task)[D:D + OUTPUT_PAD], 0.0)
             with N.Stage(2, name="store"):
-                N.copy(packed.at(task)[:D + OUTPUT_PAD], Y[row, :])
+                N.copy(packed.at(task)[:D], Y[row, :])

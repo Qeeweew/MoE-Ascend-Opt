@@ -6,13 +6,11 @@ import copy
 import logging
 import os
 from functools import wraps
-from pathlib import Path
 from types import SimpleNamespace
 
 import torch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 
-from deepseek_v4_1_kernels.paths import ROOT
 from moe_ascend_npu.patches.dsv41_weights import enabled, prepare_weights
 
 logger = logging.getLogger(__name__)
@@ -29,8 +27,9 @@ class DSV41DraftBackend(AttentionBackend):
     kv_index_translator = None
 
     def __init__(self, runner):
+        from ascendflow.runtime.torch import default_runtime
+
         from deepseek_v4_1_kernels.ops import PositionQuant
-        from deepseek_v4_1_kernels.runtime.ascendflow import default_runtime
 
         self.runner = runner
         self.pool = runner.token_to_kv_pool
@@ -49,12 +48,6 @@ class DSV41DraftBackend(AttentionBackend):
             raise ValueError(
                 "DSpark draft requires positive batch capacity and a 128-aligned window capacity"
             )
-        self.root = Path(
-            os.environ.get(
-                "DSV41_DRAFT_DIR",
-                ROOT / "build/sglang_draft",
-            )
-        )
         self.max_seq = ((runner.model_config.context_len + 127) // 128) * 128
         self.page_columns = torch.arange(0, self.max_seq, 128, device=self.device)
         self.buckets = {}
@@ -107,11 +100,6 @@ class DSV41DraftBackend(AttentionBackend):
         from deepseek_v4_1_kernels.ops import DraftAttention, DraftWindow
 
         if rows not in self.buckets:
-            library = self.root / f"t{rows}/draft_swa.so"
-            if not library.exists():
-                raise RuntimeError(
-                    f"prebuild DSpark draft_swa B{self.capacity},T{rows},S{self.window_capacity} under {self.root}"
-                )
 
             def empty(shape, dtype):
                 return torch.zeros(shape, dtype=dtype, device=self.device)
@@ -129,10 +117,14 @@ class DSV41DraftBackend(AttentionBackend):
                     self.runtime,
                     self.capacity,
                     capacity=self.window_capacity,
-                    library=(self.root / "window/draft_window.so").resolve(),
                     device=self.device,
                 ),
-                attention=DraftAttention(self.runtime, library.resolve()),
+                attention=DraftAttention(
+                    self.runtime,
+                    batch=self.capacity,
+                    tokens=rows,
+                    capacity=self.window_capacity,
+                ),
             )
         return self.buckets[rows]
 
@@ -142,7 +134,7 @@ class DSV41DraftBackend(AttentionBackend):
         batch, rows = fb.batch_size, fb.input_ids.numel()
         if batch > self.capacity:
             raise RuntimeError(
-                f"prebuild draft B{batch} artifacts and set DSV41_DRAFT_BATCH_CAPACITY>={batch}; current offline capacity is {self.capacity}"
+                f"set DSV41_DRAFT_BATCH_CAPACITY>={batch}; current configured capacity is {self.capacity}"
             )
         if batch <= 0 or rows % batch:
             raise ValueError("DSpark draft rows must form complete per-request blocks")

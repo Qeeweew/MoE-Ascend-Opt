@@ -8,9 +8,9 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
+from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.ops.mhc import MHC, Triplet, Workspace
 from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.tests.references.mhc import (
     check_bf16,
     check_coeff,
@@ -38,7 +38,7 @@ def run(args):
     generator = torch.Generator().manual_seed(41417)
     count, largest_relative = 0, 0.0
     with TorchRuntime() as runtime:
-        op = MHC(runtime, args.artifacts, native_library=args.native_library)
+        op = MHC(runtime, native_library=args.native_library)
         for m in (
             0,
             1,

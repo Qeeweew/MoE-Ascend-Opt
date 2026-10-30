@@ -17,7 +17,8 @@ from deepseek_v4_1_kernels.config import V41, specialization
 from deepseek_v4_1_kernels.paths import ROOT
 
 COMPILER = ROOT.parent / "AscendFlow"
-LOCAL_OPERATORS = {
+
+OPERATORS = {
     "rms_norm": ("elementwise.py", "rms_norm"),
     "clipped_swiglu": ("elementwise.py", "clipped_swiglu"),
     "mxfp4_swiglu": ("elementwise.py", "mxfp4_swiglu"),
@@ -33,15 +34,24 @@ LOCAL_OPERATORS = {
     "mxfp4_gemm": ("mxfp4.py", "mxfp4_gemm"),
     "mxfp4_grouped_gemm": ("mxfp4.py", "mxfp4_grouped_gemm"),
     "mxfp4_grouped_gemm_metadata": ("mxfp4.py", "mxfp4_grouped_gemm_metadata"),
+    "c1": ("sparse_attention.py", "sparse_mla"),
+    "c2": ("sparse_attention.py", "sparse_mla"),
+    "w8a8_quantize": ("w8a8.py", "quantize_bf16_group"),
+    "w8a8_gemm": ("w8a8.py", "w8a8_group"),
 }
+
+
+def operator_source(name):
+    """Resolve an explicit offline build name to its local DSL definition."""
+    filename, entry = OPERATORS[name]
+    return ROOT / "ascendflow_ops" / filename, entry
 
 
 def build_operator(name, output, *, force=False, **parameters):
     """Build one specialization under AscendFlow's 300 s process-group limit.
 
     Attention specializes B/T; page-table and physical pool capacities are runtime
-    dimensions inferred from input tensors. Legacy capacity arguments
-    are accepted and discarded before computing the artifact cache key.
+    dimensions inferred from input tensors.
     elementwise, mHC and projections use dynamic M. Attention sources and helpers
     live under this package's ascendflow_ops directory.
     Explicit builds require this repository's AscendFlow worktree, xdsl and CANN.
@@ -50,27 +60,8 @@ def build_operator(name, output, *, force=False, **parameters):
     from deepseek_v4_1_kernels.builders.cache import cached_build
 
     parameters = {**specialization(name), **parameters}
-    if name in {"swa", "c1", "c2"}:
-        for capacity in (
-            "MAX_SEQ",
-            "TABLE_PAGES",
-            "ORI_TABLE_PAGES",
-            "CMP_TABLE_PAGES",
-        ):
-            parameters.pop(capacity, None)
-    if name == "swa":
-        parameters.pop("BLOCKS", None)
-    elif name in {"c1", "c2"}:
-        parameters.pop("ORI_BLOCKS", None)
-        parameters.pop("CMP_BLOCKS", None)
-    elif name == "draft_window":
-        parameters.pop("PAGES", None)
-        parameters.pop("COLUMNS", None)
-    if name in LOCAL_OPERATORS:
-        filename, entry = LOCAL_OPERATORS[name]
-        source = ROOT / "ascendflow_ops" / filename
-    elif name in {"c1", "c2"}:
-        source, entry = ROOT / "ascendflow_ops/sparse_attention.py", "sparse_mla"
+    source, entry = operator_source(name)
+    if name in {"c1", "c2"}:
         ratio = 1 if name == "c1" else 2
         if "RATIO" in parameters and parameters["RATIO"] != ratio:
             raise ValueError("attention name and RATIO disagree")
@@ -80,8 +71,6 @@ def build_operator(name, output, *, force=False, **parameters):
         parameters["DTYPE"] = "bf16"
         parameters.setdefault("T", 6)
         parameters.setdefault("B", 1)
-    else:
-        raise ValueError(f"unknown AscendFlow operator: {name}")
 
     # Capture local operator policy only during the explicit bounded build.
     def compile_one(directory):
@@ -92,22 +81,14 @@ def build_operator(name, output, *, force=False, **parameters):
             raise RuntimeError(
                 "builds require the editable AscendFlow worktree; see docs/build.md"
             )
-        # Projection still imports the compiler example's grouped-GEMM helper.
-        # Attention has no dependency on that example search path.
-        path = sys.path[:]
-        try:
-            if source.name == "projection.py":
-                sys.path.insert(0, str(COMPILER))
-            build_file(
-                source,
-                directory,
-                entry=entry,
-                parameters=parameters,
-                shared=True,
-                timeout_s=300,
-            )
-        finally:
-            sys.path[:] = path
+        build_file(
+            source,
+            directory,
+            entry=entry,
+            parameters=parameters,
+            shared=True,
+            timeout_s=300,
+        )
 
     return cached_build(
         name, source, entry, output, parameters, compile_one, force=force
@@ -138,14 +119,6 @@ def main(argv=None):
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--tokens", type=int, default=6)
-    parser.add_argument(
-        "--max-seq",
-        type=int,
-        default=V41.wo_k,
-        help="legacy option; attention capacity is runtime",
-    )
-    parser.add_argument("--original-blocks", type=int, default=32)
-    parser.add_argument("--compressed-blocks", type=int, default=32)
     parser.add_argument("--window-capacity", type=int, default=256)
     parser.add_argument("--k", type=int, default=V41.hidden)
     parser.add_argument("--columns", type=int, default=V41.intermediate)
@@ -162,12 +135,10 @@ def main(argv=None):
             args.jobs,
             args.batch,
             args.tokens,
-            args.original_blocks,
-            args.compressed_blocks,
         )
         < 1
     ):
-        parser.error("jobs, batch, tokens and block capacities must be positive")
+        parser.error("jobs, batch and tokens must be positive")
     if args.window_capacity < 128 or args.window_capacity % 128:
         parser.error("window-capacity must be a positive multiple of 128")
     if min(args.k, args.columns, args.wo_k, args.wo_rank, args.wo_groups) < 1:
@@ -176,22 +147,12 @@ def main(argv=None):
         parameters = {}
         if args.one in ("swa", "c1", "c2"):
             parameters = {"B": args.batch, "T": args.tokens}
-            parameters.update(
-                {"BLOCKS": args.original_blocks}
-                if args.one == "swa"
-                else {
-                    "ORI_BLOCKS": args.original_blocks,
-                    "CMP_BLOCKS": args.compressed_blocks,
-                }
-            )
         elif args.one == "draft_swa":
             parameters = {"B": args.batch, "T": args.tokens, "S": args.window_capacity}
         elif args.one == "draft_window":
             parameters = {
                 "B": args.batch,
                 "S": args.window_capacity,
-                "PAGES": args.original_blocks,
-                "COLUMNS": args.max_seq // 128,
             }
         elif args.one == "dense_projection":
             parameters = {

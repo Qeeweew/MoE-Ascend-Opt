@@ -6,12 +6,13 @@ No compiler extensions or precomputed projection inputs are required.
 
 from __future__ import annotations
 
+from ascendflow import jit
 from ascendflow import language as N
 
 # ruff: noqa: F821
 
 
-@N.prim_func(disjoint_external=True)
+@jit(disjoint_external=True)
 def mhc_combine_norm(
     Residual: N.Tensor((M, 4, D), N.bf16),
     PreviousPre: N.Tensor((M, 4), N.f32),
@@ -87,7 +88,7 @@ def mhc_combine_norm(
             N.copy(rounded, Out[row, :])
 
 
-@N.prim_func(disjoint_external=True)
+@jit(disjoint_external=True)
 def mhc_post(
     X: N.Tensor((M, D), N.bf16),
     Residual: N.Tensor((M, 4, D), N.bf16),
@@ -131,7 +132,7 @@ def mhc_post(
                 N.copy(packed, Out[row, destination, start : start + 512])
 
 
-@N.prim_func(disjoint_external=True)
+@jit(disjoint_external=True)
 def mhc_collapse(
     Residual: N.Tensor((M, 4, D), N.f32),
     PreviousPre: N.Tensor((M, 4), N.f32),

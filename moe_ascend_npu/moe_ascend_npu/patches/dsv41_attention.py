@@ -7,14 +7,10 @@ Buffers retain their addresses across replay; forward never reads the host.
 from __future__ import annotations
 
 import logging
-import os
-from pathlib import Path
 from types import SimpleNamespace
 
 import torch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
-
-from deepseek_v4_1_kernels.paths import ROOT
 
 logger = logging.getLogger(__name__)
 
@@ -25,8 +21,9 @@ class DSV41AttentionBackend(AttentionBackend):
     needs_cpu_seq_lens = False
 
     def __init__(self, runner):
+        from ascendflow.runtime.torch import default_runtime
+
         from deepseek_v4_1_kernels.ops import PositionQuant
-        from deepseek_v4_1_kernels.runtime.ascendflow import default_runtime
 
         self.config = runner.model_config.hf_config
         self.pool = runner.token_to_kv_pool
@@ -42,18 +39,19 @@ class DSV41AttentionBackend(AttentionBackend):
         self.context_len = runner.model_config.context_len
         self.max_seq = ((self.context_len + 127) // 128) * 128
         self.page_columns = torch.arange(0, self.max_seq, 128, device=self.device)
-        self.root = Path(
-            os.environ.get(
-                "DSV41_ATTENTION_DIR", ROOT / "build/sglang_dynamic_attention"
-            )
-        )
-        self.shapes = sorted(
-            (int(p.name.split("_")[0][1:]), int(p.name.split("_")[1][1:]), p)
-            for p in self.root.glob("b*_t*")
-            if p.is_dir()
-        )
-        if not self.shapes:
-            raise RuntimeError("prebuild V4.1 attention with scripts/prepare_dsv41.py")
+        args = runner.server_args
+        self.batch_capacity = args.max_running_requests
+        chunk = args.chunked_prefill_size
+        if self.batch_capacity is None or chunk is None or min(self.batch_capacity, chunk) <= 0:
+            raise ValueError("V4.1 attention requires explicit positive max_running_requests and chunked_prefill_size")
+        draft_block = args.speculative_dspark_block_size or 0
+        tokens = {(draft_block + 1) * b for b in range(1, self.batch_capacity + 1)}
+        tokens.update((128, chunk, min(self.batch_capacity * 128, chunk)))
+        tail = 128
+        while tail <= min(self.batch_capacity * 128, chunk):
+            tokens.add(tail)
+            tail *= 2
+        self.shapes = [(self.batch_capacity, t) for t in sorted(tokens)]
         self.buckets = {}
         self.operators = {}
         self.prefill_q = None
@@ -77,16 +75,6 @@ class DSV41AttentionBackend(AttentionBackend):
 
             self.ced_cut = validate_ced_config(self.config)
             self.ced = CED(device=self.device)
-            from sglang.srt.runtime_context import get_schedule
-
-            capacity = min(
-                get_schedule().chunked_prefill_size,
-                max(b for b, _, _ in self.shapes) * 128,
-            )
-            if not any(t == capacity for _, t, _ in self.shapes):
-                raise RuntimeError(
-                    "prebuild CED tail buckets with prepare_dsv41.py --enable-decoder-swa-bounded-replay"
-                )
 
     def clear_request_state(self, request):
         self.request_prefixes.pop(request, None)
@@ -110,15 +98,15 @@ class DSV41AttentionBackend(AttentionBackend):
         key = (batch, rows, decode)
         if key in self.buckets:
             return self.buckets[key]
-        available = [(b, t, p) for b, t, p in self.shapes if b >= batch and t >= rows]
+        available = [(b, t) for b, t in self.shapes if b >= batch and t >= rows]
         if not available:
             raise RuntimeError(
-                f"no precompiled V4.1 attention bucket for B={batch}, T={rows}"
+                f"query exceeds configured V4.1 attention capacity for B={batch}, T={rows}"
             )
-        b, t, path = min(available, key=lambda x: (x[1] * x[0], x[1], x[0]))
+        b, t = min(available, key=lambda x: (x[1] * x[0], x[1], x[0]))
         if decode == "tail" and t > 2 * max(128, rows):
             raise RuntimeError(
-                f"prebuild a bounded CED tail bucket for B={batch}, T={rows}; refusing T={t} padding"
+                f"CED tail B={batch}, T={rows} exceeds configured tail geometry T={t}"
             )
         eager = decode is False or decode == "tail"
         if eager:
@@ -131,20 +119,19 @@ class DSV41AttentionBackend(AttentionBackend):
                     if self.forward_metadata is old:
                         self.forward_metadata = None
                     del old
-        if path not in self.operators:
-            # Like CUDA's backend-owned prefill workspace, compiled operators
+        shape = (b, t)
+        if shape not in self.operators:
+            # Like CUDA's backend-owned prefill workspace, JIT operators
             # must survive metadata changes. Recreating them also recreates AF
             # arenas that TorchRuntime retains until shutdown.
-            self.operators[path] = SimpleNamespace(
-                swa=WindowAttention(self.runtime, (path / "swa/swa_mla.so").resolve()),
+            self.operators[shape] = SimpleNamespace(
+                swa=WindowAttention(self.runtime, batch=b, tokens=t),
                 sparse={
-                    r: SparseAttention(
-                        self.runtime, (path / f"c{r}/sparse_mla.so").resolve()
-                    )
+                    r: SparseAttention(self.runtime, batch=b, tokens=t, ratio=r)
                     for r in (1, 2)
                 },
             )
-        operators = self.operators[path]
+        operators = self.operators[shape]
 
         def empty(shape, dtype):
             return torch.zeros(shape, dtype=dtype, device=self.device)
@@ -465,7 +452,7 @@ class DSV41AttentionBackend(AttentionBackend):
 
         if layer.layer_id not in self.sources:
             state = CompressorState.allocate(
-                self.pool.num_req_slots + max(b for b, _, _ in self.shapes),
+                self.pool.num_req_slots + self.batch_capacity,
                 device=self.device,
             )
             gamma = layer.compressor.norm.weight.float().contiguous()

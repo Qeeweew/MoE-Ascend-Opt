@@ -8,9 +8,9 @@ import os
 from pathlib import Path
 
 import torch
+from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.ops.attention import DraftAttention, DraftWindow
 from deepseek_v4_1_kernels.paths import ROOT
-from deepseek_v4_1_kernels.runtime.ascendflow import TorchRuntime
 
 
 def check_draft_accuracy(gather_root, artifacts, records, large_artifact=None):
@@ -29,7 +29,6 @@ def check_draft_accuracy(gather_root, artifacts, records, large_artifact=None):
             runtime,
             batch,
             capacity=capacity,
-            library=gather_root / f"b{batch}-s{capacity}/draft_window.so",
         )
 
         q = torch.randn(total, 64, 512).bfloat16()
@@ -58,7 +57,7 @@ def check_draft_accuracy(gather_root, artifacts, records, large_artifact=None):
         )
         output = guard_out[32:-32].view(total, 64, 512)
         with runtime:
-            op = DraftAttention(runtime, artifact / "draft_swa.so")
+            op = DraftAttention(runtime, batch=batch, tokens=total, capacity=capacity)
 
             def launch(plan=plan, args=args, op=op, output=output):
                 w, v = plan.gather(*args[1:5])
@@ -141,8 +140,8 @@ def check_draft_guards(gather_root, artifacts, records):
     sinks = torch.randn(64, device="npu")
     output = torch.empty_like(q)
     with TorchRuntime() as runtime:
-        plan = DraftWindow(runtime, 1, library=gather_root / "b1-s256/draft_window.so")
-        op = DraftAttention(runtime, artifacts / "draft_swa.so")
+        plan = DraftWindow(runtime, 1)
+        op = DraftAttention(runtime)
         for name, count, length, bad_page in (
             ("negative-page", 6, 134, -1),
             ("out-of-range-page", 6, 134, 4),

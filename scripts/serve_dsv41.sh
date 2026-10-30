@@ -11,8 +11,6 @@ source "${DSV41_CANN_ENV:-/usr/local/Ascend/cann-9.1.0/set_env.sh}"
 export MOE_DSV41_910B=1
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0}"
 export ASCEND_DEVICE_ID=0
-export DSV41_ATTENTION_DIR="${DSV41_ATTENTION_DIR:-${DSV41_REPO_ROOT}/deepseek_v4_1_kernels/build/sglang_dynamic_attention}"
-export DSV41_DRAFT_DIR="${DSV41_DRAFT_DIR:-${DSV41_REPO_ROOT}/deepseek_v4_1_kernels/build/sglang_draft}"
 export DSV41_DRAFT_BATCH_CAPACITY="${DSV41_DRAFT_BATCH_CAPACITY:-8}"
 export DSV41_DRAFT_WINDOW_CAPACITY="${DSV41_DRAFT_WINDOW_CAPACITY:-256}"
 DSV41_PREFILL_CHUNK_SIZE="${DSV41_PREFILL_CHUNK_SIZE:-32768}"
@@ -55,8 +53,6 @@ done
 if [[ "${DSV41_ENABLE_CED}" == 1 ]]; then
     DSV41_PREFILL_FEATURE_ARGS+=(--enable-decoder-swa-bounded-replay)
 fi
-export DSV41_WO_A_DIR="${DSV41_WO_A_DIR:-${DSV41_REPO_ROOT}/deepseek_v4_1_kernels/build/af/wo_a_projection}"
-export DSV41_COMPRESSOR_PROJECTION_DIR="${DSV41_COMPRESSOR_PROJECTION_DIR:-${DSV41_REPO_ROOT}/deepseek_v4_1_kernels/build/af/compressor_projection}"
 export NANOVLLM_TP_SIZE="${NANOVLLM_TP_SIZE:-4}"
 export NANOVLLM_TP_THREADS_PER_NODE="${NANOVLLM_TP_THREADS_PER_NODE:-20}"
 export MOE_DSV41_STREAM_EXPERTS="${MOE_DSV41_STREAM_EXPERTS:-1}"
@@ -85,18 +81,7 @@ if [[ ! -x "${DSV41_PYTHON}" ]]; then
     echo "Missing Python environment: ${DSV41_PYTHON}" >&2
     exit 1
 fi
-if [[ ! -d "${DSV41_ATTENTION_DIR}" ]]; then
-    echo "Missing prebuilt attention buckets: ${DSV41_ATTENTION_DIR}" >&2
-    echo "See docs/deepseek_v41.md for offline build commands." >&2
-    exit 1
-fi
 "${DSV41_PYTHON}" scripts/check_dsv41.py
-"${DSV41_PYTHON}" scripts/prepare_dsv41.py --check-only \
-    --output "${DSV41_ATTENTION_DIR}" --draft-output "${DSV41_DRAFT_DIR}" \
-    --projection-output "${DSV41_COMPRESSOR_PROJECTION_DIR}" \
-    --wo-a-output "${DSV41_WO_A_DIR}" \
-    --batch "${DSV41_DRAFT_BATCH_CAPACITY}" \
-    --chunked-prefill-size "${DSV41_PREFILL_CHUNK_SIZE}" "${DSV41_PREFILL_FEATURE_ARGS[@]}"
 if [[ "${DSV41_CHECK_ONLY}" == 1 ]]; then
     exit 0
 fi

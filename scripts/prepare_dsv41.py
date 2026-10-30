@@ -11,9 +11,10 @@ from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
 from pathlib import Path
 
+from ascendflow.runtime.torch import read_metadata
+
 from deepseek_v4_1_kernels.builders.ascendflow import build_operator
 from deepseek_v4_1_kernels.config import V41
-from deepseek_v4_1_kernels.runtime.ascendflow import read_metadata
 
 
 def ced_token_buckets(batch, chunk=8192):
@@ -77,11 +78,6 @@ def main():
     )
     parser.add_argument(
         "--wo-a-output", type=Path, help="default: sibling af/wo_a_projection directory"
-    )
-    parser.add_argument(
-        "--max-seq",
-        type=int,
-        help="legacy option, ignored: context capacity is runtime",
     )
     parser.add_argument("--jobs", type=int, default=3)
     parser.add_argument(
