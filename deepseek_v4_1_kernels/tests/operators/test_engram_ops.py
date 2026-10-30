@@ -24,7 +24,7 @@ def case_hash(op, p, params, counts, histories, records):
     total, batch = sum(counts), len(counts)
     cu = torch.tensor([0] + list(np.cumsum(counts)), dtype=torch.int32)
     slots = torch.arange(batch, dtype=torch.int32)
-    history = torch.zeros((batch + 1, 8), dtype=torch.int32)
+    history = torch.zeros((batch + 1, 3), dtype=torch.int32)
     if batch:
         history[:, :3] = torch.randint(
             0, len(p["token_map"]), (batch + 1, 3), dtype=torch.int32
@@ -68,8 +68,7 @@ def graph_hash(op, p, params, records):
     positions = torch.cat(
         [torch.arange(prefix, prefix + n) for prefix, n in zip(old, counts)]
     ).long()
-    history = torch.randint(0, len(p["token_map"]), (4, 8), dtype=torch.int32)
-    history[:, 3:] = 0
+    history = torch.randint(0, len(p["token_map"]), (4, 3), dtype=torch.int32)
     active = torch.ones(9, dtype=torch.int32)
     cpu = [ids, positions, cu, slots, history, active]
     dev = [x.npu() for x in cpu]

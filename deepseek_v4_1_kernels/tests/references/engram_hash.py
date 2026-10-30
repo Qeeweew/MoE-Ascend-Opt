@@ -54,7 +54,6 @@ def oracle_commit(ids, cu, slots, accepted, history):
         if slot >= 0 and n:
             seq = torch.cat([history[slot, :3], ids[int(cu[b]) : int(cu[b]) + n]])
             result[slot, :3] = seq[-3:]
-            result[slot, 3:] = 0
     return result
 
 

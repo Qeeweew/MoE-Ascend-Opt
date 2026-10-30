@@ -1,7 +1,6 @@
 """Actual V4.1 cache/backend, independent CPU compressor/QLI/attention oracles.
 
-Use one assigned physical NPU, prebuilt B8/T1,2,4,6,128 attention buckets, and
-the local AscendFlow runtime. Ordinary prefill/decode only; no speculation.
+Use one assigned physical NPU and dynamic B/T attention kernels.
 """
 
 import argparse
@@ -89,12 +88,8 @@ def workspace_case(config):
             graph_output = forward(6)
         assert set(pinned.plans) == set(config.index_source_layer_ids)
         pinned_address = pinned.cu.data_ptr()
-        # Each compiled query bucket owns one arena. Warm the installed
-        # artifacts before checking that *shape history* adds no more arenas;
-        # CED preparation can add 256/512/1024 alongside the full 8192 bucket.
-        for rows in sorted({t for _, t in backend.shapes if 129 <= t <= 8192}):
-            metadata(rows, False)
-            forward(rows)
+        metadata(129, False)
+        forward(129)
         torch.npu.synchronize()
         samples = []
         arenas = None
@@ -103,8 +98,9 @@ def workspace_case(config):
             output = forward(rows)
             torch.npu.synchronize()
             assert int(torch.count_nonzero(output).cpu()) == 0
-            if rows == 8192:
-                assert meta.q is None, "full-sized Q was needlessly staged"
+            assert meta.indices[1].shape[0] == rows
+            assert meta.cu.numel() == 2
+            assert meta.table.shape[0] == 1
             assert sum(key[2] is False for key in backend.buckets) == 1
             current_arenas = sum(
                 len(c.allocations) for c in backend.runtime._streams.values()
@@ -114,8 +110,7 @@ def workspace_case(config):
             assert current_arenas == arenas, (
                 "operator arenas accumulated across eager shapes"
             )
-            if backend.prefill_q is not None:
-                samples.append(torch.npu.memory_allocated())
+            samples.append(torch.npu.memory_allocated())
             del output
             backend.forward_metadata = pinned
             graph.replay()
@@ -355,8 +350,7 @@ def main():
                         compress_ratio=ratio,
                         compressor=comp,
                         indexer=index,
-                        _dsv41_cos=cos.npu(),
-                        _dsv41_sin=sin.npu(),
+                        freqs_cis=torch.complex(cos, sin).npu(),
                     )
                 )
             if comp is not None:
@@ -459,8 +453,8 @@ def main():
             r = layer.compress_ratio
             number = layer.layer_id
             index = layer.indexer
-            rope_cos = layer._dsv41_cos.cpu() if options.actual_mqa else cos
-            rope_sin = layer._dsv41_sin.cpu() if options.actual_mqa else sin
+            rope_cos = layer.freqs_cis.cpu().real if options.actual_mqa else cos
+            rope_sin = layer.freqs_cis.cpu().imag if options.actual_mqa else sin
             local_sinks = layer.attn_sink.cpu() if options.actual_mqa else sinks.cpu()
             if options.actual_mqa:
 
@@ -937,6 +931,54 @@ def main():
         graph.replay()
         torch.npu.synchronize()
         check("decode-graph-padding", fb, value, out)
+
+        # An idle attention-DP rank replays the same collective graph with
+        # captured query rows and an empty runtime out_cache_loc tensor.
+        requests.zero_()
+        fb.seq_lens_cpu.fill_(1)
+        fb.positions.zero_()
+        fb.out_cache_loc = requests.new_empty(0)
+        caches = list(pool.swa_kv_pool.kv_buffer)
+        for subpool in pool.kv_pools.values():
+            caches.extend(subpool.kv_buffer)
+        for subpool in pool.index_pools.values():
+            caches.extend(subpool.index_k_buffer)
+            caches.extend(subpool.index_scale_buffer)
+        before_caches = [cache.clone() for cache in caches]
+        before_states = [
+            (source.state, source.state.pending[:pool.num_req_slots].clone(),
+             source.state.committed_lengths[:pool.num_req_slots].clone())
+            for source in backend.sources.values()
+        ]
+        backend.init_forward_metadata(fb)
+        assert not backend.forward_metadata.accepted.any()
+        assert (backend.forward_metadata.full_slots == -1).all()
+        assert (backend.forward_metadata.swa_slots == -1).all()
+        graph.replay()
+        torch.npu.synchronize()
+        for cache, before in zip(caches, before_caches):
+            torch.testing.assert_close(cache.view(torch.uint8), before.view(torch.uint8),
+                                       rtol=0, atol=0)
+        for state, pending, lengths in before_states:
+            torch.testing.assert_close(state.pending[:pool.num_req_slots], pending,
+                                       rtol=0, atol=0)
+            torch.testing.assert_close(state.committed_lengths[:pool.num_req_slots],
+                                       lengths, rtol=0, atol=0)
+        phases.append("decode-graph-idle-no-cache-or-request-mutation")
+
+        requests.copy_(requests.new_tensor([1, 2]))
+        fb.seq_lens_cpu.copy_(torch.tensor([8, 6], dtype=torch.int32))
+        fb.positions.copy_(fb.positions.new_tensor([7, 5]))
+        fb.out_cache_loc = torch.stack(
+            [req_pool.req_to_token[req, pos]
+             for req, pos in zip((1, 2), fb.positions)]
+        )
+        for dst, src in zip(value, inputs(2)):
+            dst.copy_(src)
+        backend.init_forward_metadata(fb)
+        graph.replay()
+        torch.npu.synchronize()
+        check("decode-graph-reactivated", fb, value, out)
     print(
         json.dumps(
             {

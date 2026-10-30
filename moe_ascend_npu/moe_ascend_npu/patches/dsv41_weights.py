@@ -1,8 +1,8 @@
-"""V4.1/910B checkpoint policy: BF16 dense/shared, packed CPU experts.
+"""V4.1/910B checkpoint decoding: BF16 loading buffers, compressed experts.
 
 This patch is enabled only by ``MOE_DSV41_910B=1``.  Keep the original FP8
 configuration for checkpoint identification and expert routing, but construct
-ordinary linear parameters as BF16.  Decode each dense checkpoint pair on the
+ordinary linears through the selected BF16 or G256 INT8 method. Decode each pair on the
 NPU before the upstream loader consumes it.  This bounds transient device
 storage to one decoded matrix and 64 MiB of compressed staging; neither routed
 experts nor the host Engram embedding tables enter this conversion path.
@@ -111,7 +111,7 @@ def prepare_weights(
         raise ValueError(
             "incomplete V4.1 FP8 checkpoint pairs: " + ", ".join(missing[:8])
         )
-    logger.info("V4.1/910B loaded %d FP8 dense/shared matrices as BF16", converted)
+    logger.info("V4.1/910B decoded %d FP8 dense/shared checkpoint matrices to BF16 loading buffers", converted)
 
 
 def apply() -> None:
@@ -155,7 +155,14 @@ def apply() -> None:
     @wraps(original_get_method)
     def get_method(config, layer, prefix):
         if getattr(config, _MARKER, False) and isinstance(layer, LinearBase):
-            return UnquantizedLinearMethod()
+            from moe_ascend_npu.patches.dsv41_w8a8 import W8A8LinearMethod, enabled as int8_enabled
+
+            return W8A8LinearMethod() if int8_enabled() else UnquantizedLinearMethod()
+        if getattr(config, _MARKER, False) and os.environ.get("MOE_DSV41_NPU_EXPERTS") == "1":
+            from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+            if isinstance(layer, FusedMoE):
+                from moe_ascend_npu.patches.dsv41_npu_moe import ResidentMXFP4Method
+                return ResidentMXFP4Method()
         return original_get_method(config, layer, prefix)
 
     @wraps(original_prepare)
@@ -168,4 +175,7 @@ def apply() -> None:
     loader._get_quantization_config = get_config
     Fp8Config.get_quant_method = get_method
     deepseek_v4._prepare_deepseek_v4_weights = prepare
-    logger.info("V4.1/910B: BF16 dense/shared checkpoint policy installed")
+    from moe_ascend_npu.patches import dsv41_w8a8
+
+    dsv41_w8a8.apply()
+    logger.info("V4.1/910B: BF16 checkpoint decoding; G256 W8A8=%s", dsv41_w8a8.enabled())

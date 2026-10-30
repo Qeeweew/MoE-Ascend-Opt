@@ -50,11 +50,10 @@ def _residual(value):
         or value.ndim != 3
         or value.shape[1:] != (4, V41.hidden)
         or value.device.type != "npu"
-        or value.device.index != 0
         or not value.is_contiguous()
     ):
         raise ValueError(
-            f"residual must be contiguous BF16 [M,4,{V41.hidden}] on NPU-0"
+            f"residual must be contiguous BF16 [M,4,{V41.hidden}] on an NPU"
         )
     return value.shape[0], value.device
 
@@ -136,7 +135,7 @@ class MHC:
         if m == 0:
             return triplet
         self._project(residual, fn, projection, squares)
-        with torch.npu.device(0):
+        with torch.npu.device(device):
             self.lib.mhc_reduce_stats(
                 min(40, m),
                 projection,
@@ -255,8 +254,8 @@ class MHC:
 
     def collapse(self, residual, last_pre, *, out=None):
         """FP32 upstream head state -> BF16 rows, with its norm left separate."""
-        if residual.device.type != "npu" or residual.device.index != 0:
-            raise ValueError("head residual must reside on logical NPU-0")
+        if residual.device.type != "npu":
+            raise ValueError("head residual must reside on an NPU")
         if residual.ndim == 2 and residual.shape[1] == V41.mhc_width:
             residual = residual.view(-1, 4, V41.hidden)
         m, device = residual.shape[0], residual.device

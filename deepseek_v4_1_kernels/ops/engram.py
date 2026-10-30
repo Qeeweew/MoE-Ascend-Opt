@@ -40,6 +40,20 @@ class HostBuffer:
             self.tensor = None
             self._owner.close()
 
+    @classmethod
+    def from_shared_fd(cls, fd, shape, *, device=0):
+        """Register a MAP_SHARED view; native ownership duplicates the descriptor."""
+        result = cls.__new__(cls)
+        result.device, result.shape = int(device), tuple(shape)
+        result.allocation = "shared"
+        load_library()
+        result._owner = torch.classes.dsv41.HostBuffer.from_shared_fd(
+            list(shape), result.device, int(fd)
+        )
+        result.tensor = result._owner.tensor()
+        result.nbytes = result.tensor.numel()
+        return result
+
     def __enter__(self):
         return self
 

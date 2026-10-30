@@ -226,7 +226,7 @@ def sparse_mla(
     cmp_sparse_indices: N.Tensor((T, 1, TOPK), N.i32),
     ori_block_table: N.Tensor((B, ORI_TABLE_PAGES), N.i32),
     cmp_block_table: N.Tensor((B, CMP_TABLE_PAGES), N.i32),
-    cu_seqlens_q: N.Tensor((B + 1,), N.i32),
+    cu_seqlens_q: N.Tensor((CU,), N.i32),
     seqused_ori_kv: N.Tensor((B,), N.i32),
     seqused_cmp_kv: N.Tensor((B,), N.i32),
     cmp_residual_kv: N.Tensor((B,), N.i32),
@@ -237,8 +237,9 @@ def sparse_mla(
     CMP_BLOCKS: N.i64,
     ORI_TABLE_PAGES: N.i64,
     CMP_TABLE_PAGES: N.i64,
-    B: N.constexpr = 4,
-    T: N.constexpr = 16,
+    CU: N.i64(minimum=2),
+    B: N.i64(minimum=1),
+    T: N.i64(minimum=1),
     H: N.constexpr = 64,
     D: N.constexpr = 512,
     PAGE: N.constexpr = 128,
@@ -255,23 +256,21 @@ def sparse_mla(
     C: N.constexpr = 128,
     DTYPE: N.constexpr = N.bf16,
     SCALE: N.constexpr = 0.04419417382415922,
+    WINDOW_RING: N.constexpr = False,
 ):
-    with N.Kernel(N.min(GROUPS, T * (H // BM)), kind="mixed") as group:
+    with N.Kernel(GROUPS, kind="mixed") as group:
         KV = N.alloc_workspace(
-            (N.min(GROUPS, T * (H // BM)), 3, S - WINDOW, D), DTYPE, name="KV"
+            (GROUPS, 3, S - WINDOW, D), DTYPE, name="KV"
         )
         Bias = N.alloc_workspace(
-            (N.min(GROUPS, T * (H // BM)), 3, S - WINDOW), N.f32, name="Bias"
+            (GROUPS, 3, S - WINDOW), N.f32, name="Bias"
         )
         Score = N.alloc_workspace(
-            (N.min(GROUPS, T * (H // BM)), 2, BM, S), N.f32, name="Score"
+            (GROUPS, 2, BM, S), N.f32, name="Score"
         )
-        P = N.alloc_workspace((N.min(GROUPS, T * (H // BM)), 2, BM, S), DTYPE, name="P")
+        P = N.alloc_workspace((GROUPS, 2, BM, S), DTYPE, name="P")
         PV = N.alloc_workspace(
-            (N.min(GROUPS, T * (H // BM)), 2, BM, D), N.f32, name="PV"
-        )
-        assert B > 0 and B < 2147483648 and T > 0 and T < 2147483648, (
-            "nonempty INT32 TND prefix"
+            (GROUPS, 2, BM, D), N.f32, name="PV"
         )
         assert H % BM == 0 and (BM == 32 or BM == 64), "complete head tiles"
         assert WINDOW == 128 and PAGE == 128 and BK == 512 and C == 128, (
@@ -294,7 +293,8 @@ def sparse_mla(
         NC = 2 if D % (2 * C) == 0 else 1
         BASE_L1 = 2 * (BM * D + 2 * 128 * NC * C + 2 * BM * 128)
         KEEP = N.min(S // 128, N.min(2, (512 * 1024 - BASE_L1) // (128 * D * 2)))
-        WINDOW_RING = B == 1 and H == BM and T >= 32 and KEEP > 0
+        if WINDOW_RING:
+            assert H == BM and KEEP > 0, "window ring geometry"
         q1 = N.alloc_l1((BM, D), DTYPE)
         kv1 = N.alloc_l1((128, NC * C), DTYPE, slots=2)
         if KEEP > 0:
@@ -356,9 +356,9 @@ def sparse_mla(
         # Inline bundles pass existing GM and L1/L0 handles; storage stays explicit above.
         l1 = (q1, kv1, resident)
         l0 = (a0, b0, c0)
-        WORKERS = N.min(GROUPS, T * (H // BM))
+        WORKERS = GROUPS
         for query in N.Dataflow(
-            N.ceildiv(T * (H // BM) - group, WORKERS),
+            N.ceildiv(N.max(0, T * (H // BM) - group), WORKERS),
             issue_order={
                 "cube": ("pv", "qk"),
                 "vector": ("gather", "softmax", "finish"),

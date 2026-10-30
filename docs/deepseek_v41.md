@@ -45,6 +45,10 @@ CED 入场匹配不再保留 FULL-only 命中的旧 SWA 分支边界：私有窗
 不能将旧trace的耗时占比当作当前版本数据。原始日志与结果保存在忽略的
 `deepseek_v4_1_kernels/runs/decode_overlap_20261028/`。
 
+同日另做128-token的DSpark关闭/开启重启对照与真实CPU MoE带宽测量，
+见[decode对照](deepseek_v41_decode_performance.md)。该组4/8并发关闭DSpark约快18%/17%；
+单请求两个chat的收益分别约1.02×/1.75×，不能用短重复文本的高接受率代表普通chat。
+
 ## 安装与构建
 
 Python 环境需要已有 Torch-NPU、SGLang、CANN 9.1，以及本地 AscendFlow worktree。
@@ -79,6 +83,12 @@ Ascend C仍离线构建，所有动态库以不可覆盖路径发布。
 ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/serve_dsv41.sh
 ```
 
+关闭 DSpark、保留普通自回归 decode 与 NPU Graph：
+
+```bash
+DSV41_ENABLE_DSPARK=0 ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/serve_dsv41.sh
+```
+
 脚本默认开启32K NPU prefill、CED、Radix、DSpark 和 target/draft Graph。逻辑上下文取 checkpoint
 的1048576上限，实际 KV 容量按 HBM 规划；8并发不代表可同时容纳8条最长请求。
 图文预处理使用 PIL，视觉 attention 使用已验证的 `ascend_attn` 路径。
@@ -96,6 +106,7 @@ MOE_DSV41_NPU_PREFILL=0 DSV41_PREFILL_CHUNK_SIZE=8192 DSV41_ENABLE_CED=0 \
 | 配置 | 默认值 / 用法 |
 |---|---|
 | `DSV41_ENABLE_CED` | `1`；设`0`关闭脚本默认CED |
+| `DSV41_ENABLE_DSPARK` | `1`；设`0`不传投机解码参数，使用普通decode；保留Graph |
 | `DSV41_PREFILL_CHUNK_SIZE` | `32768`；也可传`--chunked-prefill-size`，启动预检使用实际覆盖值 |
 | `PYTORCH_NPU_ALLOC_CONF` | `expandable_segments:True`；保留缓存分配器及显式覆盖；wo_a已消除2 GiB布局副本 |
 | `DSV41_MEM_FRACTION_STATIC` | `0.60`；32K连续/跨块实测无分配重试；0.65仍有回收停顿；实际KV总容量约428万token |
@@ -110,7 +121,7 @@ MOE_DSV41_NPU_PREFILL=0 DSV41_PREFILL_CHUNK_SIZE=8192 DSV41_ENABLE_CED=0 \
 | `DSV41_MODEL_PATH` | 默认目标checkpoint目录 |
 | `ASCENDFLOW_CACHE_DIR` | AscendFlow内容缓存目录，默认`~/.cache/ascendflow` |
 
-attention bucket从服务的batch、chunk和DSpark配置生成；不再扫描预编译目录。
+attention 使用运行时 request/query 维度，直接读取真实 Q，不再生成 token 桶或 Q staging。
 启动脚本检查Ascend C/CPU库与JIT依赖。
 
 NPU 流式 prefill 已通过32K chunk、32769-token跨块、冷/热前缀缓存、文本/图像和

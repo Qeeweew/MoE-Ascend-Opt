@@ -360,7 +360,7 @@ class Chain:
             self.projection.columns == 128 and self.projection.dtype == torch.bfloat16
         )
         self.norm = RMSNorm(runtime, dimension=128)
-        self.attention = SparseAttention(runtime, batch=1, tokens=T, ratio=ratio)
+        self.attention = SparseAttention(runtime, ratio=ratio, window_reuse=True)
         self.indexer = QLIPlan(
             [0, T],
             c["cmplen"],

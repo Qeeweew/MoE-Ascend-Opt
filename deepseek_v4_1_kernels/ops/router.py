@@ -54,6 +54,8 @@ class Router(NativeOperator):
         *,
         factor=1.5,
         valid_rows=None,
+        dp_counts=None,
+        dp_stride=None,
         alternate_bias=None,
         image_mask=None,
         ids_out=None,
@@ -72,6 +74,9 @@ class Router(NativeOperator):
         Weights normalize bias-free sqrtsoftplus scores by sum+1e-20, then factor.
         factor=1 retains output scaling for the caller. valid_rows is a device
         INT32 scalar; padding produces ids=-1 and weights=0.
+        For MAX_LEN attention DP, supply dp_counts (device INT32/INT64 vector)
+        and dp_stride instead. Rank r owns [r*stride, r*stride+counts[r]);
+        holes never enter expert counts, buckets or GEMM metadata.
         """
         self._check(logits, torch.float32, name="logits")
         if logits.ndim != 2 or logits.shape[1] not in (128, 384):
@@ -82,6 +87,17 @@ class Router(NativeOperator):
             self._check(correction_bias, torch.float32, (e,), "correction_bias")
         if valid_rows is not None:
             self._check(valid_rows, torch.int32, (1,), "valid_rows")
+        if dp_counts is not None:
+            if valid_rows is not None or not isinstance(dp_stride, int) or dp_stride <= 0:
+                raise ValueError("DP counts require a positive stride and no valid prefix")
+            if dp_counts.dtype not in (torch.int32, torch.int64) or dp_counts.ndim != 1:
+                raise ValueError("DP counts require an INT32/INT64 vector")
+            self._check(dp_counts, dp_counts.dtype, name="dp_counts")
+            if dp_counts.numel() * dp_stride != m or m > 2**31 - 1:
+                raise ValueError("DP chunk geometry differs from router rows")
+            valid_rows = torch.cat((dp_counts.new_full((1,), -dp_stride, dtype=torch.int32), dp_counts.int()))
+        elif dp_stride is not None:
+            raise ValueError("DP stride requires DP counts")
         if (alternate_bias is None) != (image_mask is None):
             raise ValueError("alternate_bias and image_mask must be provided together")
         if alternate_bias is not None:

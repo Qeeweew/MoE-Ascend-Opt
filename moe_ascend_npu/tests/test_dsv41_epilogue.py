@@ -122,8 +122,7 @@ def main():
             SimpleNamespace(
                 self_attn=SimpleNamespace(
                     layer_id=number,
-                    _dsv41_cos=angle.cos(),
-                    _dsv41_sin=angle.sin(),
+                    freqs_cis=torch.complex(angle.cos(), angle.sin()),
                     wkv=lambda x, w=weight: (torch.nn.functional.linear(x, w), None),
                     kv_norm=lambda x: torch_npu.npu_rms_norm(
                         x, torch.ones(512, device="npu"), 1e-20

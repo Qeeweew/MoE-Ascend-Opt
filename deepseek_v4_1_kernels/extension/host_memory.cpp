@@ -2,6 +2,8 @@
 #include "common.h"
 #include <numaif.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <cerrno>
 #include <cstring>
@@ -13,11 +15,15 @@ struct Mapping {
     void *pointer = nullptr;
     size_t bytes;
     int device;
+    int fd = -1;
     bool registered = false, acl_allocation;
     Mapping(size_t n, int dev, bool use_acl) : bytes(n), device(dev), acl_allocation(use_acl) {}
     ~Mapping() {
-        if (!pointer)
+        if (!pointer) {
+            if (fd >= 0)
+                ::close(fd);
             return;
+        }
         try {
             c10_npu::NPUGuard guard(c10::Device(c10::DeviceType::PrivateUse1, device));
             if (registered) {
@@ -28,6 +34,8 @@ struct Mapping {
                 acl_check(aclrtFreeHost(pointer), "aclrtFreeHost");
             else
                 TORCH_CHECK(munmap(pointer, bytes) == 0, "munmap: ", strerror(errno));
+            if (fd >= 0)
+                ::close(fd);
         } catch (const std::exception &e) {
             // Never unmap still-registered memory after a failed retirement.
             TORCH_WARN("host mapping retirement failed: ", e.what());
@@ -36,9 +44,8 @@ struct Mapping {
 };
 class HostBuffer : public torch::CustomClassHolder {
     at::Tensor tensor_;
-
-  public:
-    HostBuffer(std::vector<int64_t> shape, int64_t device, int64_t node, bool use_acl) {
+    void initialize(std::vector<int64_t> shape, int64_t device, int64_t node,
+                    bool use_acl, int64_t shared_fd) {
         TORCH_CHECK(!shape.empty() && device >= 0 && device <= INT16_MAX && node >= -1,
                     "invalid registered host allocation");
         int64_t bytes = 1;
@@ -48,7 +55,23 @@ class HostBuffer : public torch::CustomClassHolder {
         }
         c10_npu::NPUGuard guard(c10::Device(c10::DeviceType::PrivateUse1, device));
         auto mapping = std::make_shared<Mapping>(bytes, device, use_acl);
-        if (use_acl) {
+        if (shared_fd >= 0) {
+            TORCH_CHECK(!use_acl && node == -1 && shared_fd <= INT_MAX,
+                        "shared host memory requires a valid file descriptor and no private NUMA policy");
+            mapping->fd = fcntl(shared_fd, F_DUPFD_CLOEXEC, 0);
+            TORCH_CHECK(mapping->fd >= 0, "duplicate shared host fd: ", strerror(errno));
+            struct stat status;
+            TORCH_CHECK(fstat(mapping->fd, &status) == 0 && S_ISREG(status.st_mode) &&
+                            status.st_size >= bytes,
+                        "shared host file does not cover the requested tensor");
+            mapping->pointer = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                                    MAP_SHARED, mapping->fd, 0);
+            if (mapping->pointer == MAP_FAILED) {
+                mapping->pointer = nullptr;
+                TORCH_CHECK(false, "shared mmap: ", strerror(errno));
+            }
+            madvise(mapping->pointer, bytes, MADV_HUGEPAGE);
+        } else if (use_acl) {
             TORCH_CHECK(node == -1, "NUMA policy requires mmap allocation");
             acl_check(aclrtMallocHost(&mapping->pointer, bytes), "aclrtMallocHost");
         } else {
@@ -76,6 +99,19 @@ class HostBuffer : public torch::CustomClassHolder {
         tensor_ = at::from_blob(
             mapping->pointer, shape, [mapping](void *) {},
             at::TensorOptions().dtype(at::kByte).device(at::kCPU));
+    }
+
+  public:
+    HostBuffer() = default;
+    HostBuffer(std::vector<int64_t> shape, int64_t device, int64_t node, bool use_acl) {
+        initialize(std::move(shape), device, node, use_acl, -1);
+    }
+    static c10::intrusive_ptr<HostBuffer> from_shared_fd(
+        std::vector<int64_t> shape, int64_t device, int64_t fd) {
+        TORCH_CHECK(fd >= 0, "shared host file descriptor must be nonnegative");
+        auto owner = c10::make_intrusive<HostBuffer>();
+        owner->initialize(std::move(shape), device, -1, false, fd);
+        return owner;
     }
     at::Tensor tensor() const {
         TORCH_CHECK(tensor_.defined(), "host buffer is closed");
@@ -108,6 +144,7 @@ int64_t physical_device(int64_t device) {
 void register_host_memory(torch::Library &m) {
     m.class_<HostBuffer>("HostBuffer")
         .def(torch::init<std::vector<int64_t>, int64_t, int64_t, bool>())
+        .def_static("from_shared_fd", &HostBuffer::from_shared_fd)
         .def("tensor", &HostBuffer::tensor)
         .def("close", &HostBuffer::close);
     m.def("page_nodes(Tensor tensor, int count) -> int[]", &page_nodes);

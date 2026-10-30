@@ -12,9 +12,72 @@ import torch
 import torch_npu
 
 
+def qualify_batched(args):
+    from deepseek_v4_1_kernels.ops.w8a8 import W8A8Group
+    from deepseek_v4_1_kernels.tests.references.w8a8 import grouped_reference, quantize_group
+
+    torch.npu.set_device(0)
+    torch.npu.config.allow_internal_format = True
+    torch.set_num_threads(4)
+    torch.manual_seed(256)
+    m, b, n, k = args.m, args.batches, args.n, args.k
+    ac = torch.randn(m, b, k, dtype=torch.bfloat16)
+    wc = torch.randint(-127, 128, (b * n, k), dtype=torch.int8)
+    swc = (torch.rand(k // 256, b * n) * .001 + .0001).half()
+    x, w, sw = ac.npu(), wc.npu(), swc.npu()
+    if args.layout == "NZ":
+        w = torch_npu.npu_format_cast(w, 29)
+    backing = torch.full((m * b * n + 32,), -77, dtype=torch.bfloat16, device=x.device)
+    out = backing[:m * b * n].view(m, b, n)
+    op = W8A8Group(group_size=256, weight_layout=args.layout, activation_scale_multiplier=128)
+    call = op.bind(x, w, sw, out=out)
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        call()
+    stream.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=stream):
+        call()
+    for changed in (False, True):
+        if changed:
+            ac.neg_()
+            swc.mul_(1.125)
+            x.copy_(ac)
+            sw.copy_(swc)
+            torch.npu.synchronize()
+        with torch.npu.stream(stream):
+            graph.replay()
+        stream.synchronize()
+        qref, sref = quantize_group(ac.reshape(m * b, k), 256, scale_multiplier=128)
+        qref = qref.view(m, b, k).permute(1, 0, 2).contiguous()
+        sref = sref.view(k // 256, m, b).permute(2, 0, 1).contiguous()
+        torch.testing.assert_close(call.quantized_input.cpu(), qref, rtol=0, atol=0)
+        torch.testing.assert_close(call.input_scales.cpu(), sref, rtol=0, atol=0)
+        for batch in range(b):
+            expected = grouped_reference(
+                qref[batch], wc[batch * n:(batch + 1) * n], sref[batch],
+                swc[:, batch * n:(batch + 1) * n], fix_partial=True,
+                fp16_coefficient=True, group_size=256, activation_scale_multiplier=128,
+            )
+            torch.testing.assert_close(out[:, batch].cpu().float(), expected.float(),
+                                       rtol=.01, atol=.005)
+        assert torch.equal(backing[-32:], torch.full_like(backing[-32:], -77))
+    result = dict(status="passed", shape=[m, b, n, k], layout=args.layout,
+                  quantization=True, independent_reference=True, changed_graph=True, canary=True)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(result, indent=2) + "\n")
+    print(result, flush=True)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--directory", type=Path, required=True)
+    p.add_argument("--directory", type=Path)
+    p.add_argument("--batches", type=int, help="qualify the JIT batched G256 entry")
+    p.add_argument("--m", type=int, default=6)
+    p.add_argument("--n", type=int, default=1024)
+    p.add_argument("--k", type=int, default=4096)
+    p.add_argument("--layout", choices=("linear", "NZ"), default="linear")
     p.add_argument("--physical", type=int, required=True)
     p.add_argument("--output", type=Path, default=Path("runs/w8a8/qualification.json"))
     a = p.parse_args()
@@ -26,6 +89,11 @@ def main():
         or f"No running processes found in NPU {a.physical}" not in health
     ):
         raise RuntimeError("all cards must be healthy and target card idle")
+    if a.batches is not None:
+        qualify_batched(a)
+        return
+    if a.directory is None:
+        p.error("--directory is required for offline ordinary GEMM qualification")
     from ascendflow import TorchRuntime, load_kernel
     from deepseek_v4_1_kernels.ops.w8a8 import PreparedW8A8
     from deepseek_v4_1_kernels.tests.references.w8a8 import (
@@ -40,7 +108,8 @@ def main():
     runtime = TorchRuntime(device=0)
     mm = load_kernel(a.directory / "gemm/w8a8_group.so", "w8a8_group", runtime=runtime)
     specs = {x["name"]: x for x in mm.metadata["tensors"]}
-    m, k = specs["A"]["shape"]
+    _, k = specs["A"]["shape"]
+    m = json.loads((a.directory / "identity.json").read_text())["m"]
     n = specs["W"]["shape"][0]
     group_size = k // specs["AS"]["shape"][0]
     layout = specs["W"]["layout"]

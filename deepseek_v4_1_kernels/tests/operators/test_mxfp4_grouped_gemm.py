@@ -35,7 +35,7 @@ def check(actual, x, weights, ends):
             np.testing.assert_allclose(actual[rows], expected, rtol=0.002, atol=0.002)
             checked += len(rows) * w.shape[0]
         begin = end
-    np.testing.assert_array_equal(actual[ends[-1] :], 0)
+    np.testing.assert_array_equal(actual[ends[-1] :], 123)
     return {
         "max_abs_error": maximum,
         "checked_elements": checked,
@@ -63,11 +63,7 @@ def run(args):
     import torch
     import torch_npu  # noqa: F401
     from ascendflow import TorchRuntime
-    from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import MXFP4GroupedGemm
-    from deepseek_v4_1_kernels.runtime.native import load_library
-
-    if args.metadata:
-        load_library()
+    from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import MXFP4GroupedGemm, native_policy
     torch.npu.set_device(0)
     rng = np.random.default_rng(31)
     records = []
@@ -83,9 +79,18 @@ def run(args):
         e, n, k = op.experts, op.n, op.k
 
         def compute(x, p, s, gl, out, metadata):
-            if args.metadata:
-                torch.ops.dsv41.mxfp4_metadata(gl, metadata, x.shape[0])
             op(x, p, s, metadata if args.metadata else gl, out=out)
+
+        def metadata_values(ends):
+            records, begin = [], 0
+            for expert, end in enumerate(ends):
+                if end > begin:
+                    records += [expert, begin, end - begin, 0]
+                begin = end
+            values = torch.full((4 * (e + 1),), -1, dtype=torch.int64)
+            values[:4] = torch.tensor([len(records) // 4, begin, 0, 1])
+            values[4:4 + len(records)] = torch.tensor(records, dtype=torch.int64)
+            return values
 
         codes, exponents = (
             fixture(e, n, k)
@@ -97,7 +102,7 @@ def run(args):
             )
         )
         # Infer PK from the actual artifact, including TP K tails.
-        policy = json.loads((args.artifact / "operator.json").read_text())["parameters"]
+        policy = native_policy(k, n, policy=args.policy)
         pk = policy["PANEL_K"]
         p_host, s_host = pack_experts(
             zip(codes, exponents), n=n, k=k, count=e, panel_k=pk, storage_n=op.n
@@ -117,6 +122,7 @@ def run(args):
             x = torch.from_numpy(source).npu()
             gl = torch.tensor(ends, dtype=torch.int64, device="npu:0")
             metadata = gl.new_empty(4 * (e + 1))
+            metadata.copy_(metadata_values(ends))
             storage = torch.full(
                 (capacity * n + 512,), 123, dtype=torch.float16, device="npu:0"
             )
@@ -136,6 +142,7 @@ def run(args):
             x = torch.empty((capacity, k), dtype=torch.float16, device="npu:0")
             gl = torch.zeros(e, dtype=torch.int64, device="npu:0")
             metadata = gl.new_empty(4 * (e + 1))
+            metadata.copy_(metadata_values([0] * e))
             storage = torch.full(
                 (capacity * n + 512,), 123, dtype=torch.float16, device="npu:0"
             )
@@ -162,6 +169,8 @@ def run(args):
                 counts[number % e] = 0 if number == 3 else (6, 129, capacity)[number]
                 ends = np.cumsum(counts).tolist()
                 gl.copy_(torch.tensor(ends, dtype=torch.int64))
+                metadata.copy_(metadata_values(ends))
+                out.fill_(123)
                 graph.replay()
                 stream.synchronize()
                 result = check(out, source, weights, ends)

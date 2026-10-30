@@ -13,6 +13,7 @@ from functools import wraps
 from types import SimpleNamespace
 
 import torch
+from moe_ascend_npu.patches.dsv41_projection import gather_rope
 
 logger = logging.getLogger(__name__)
 
@@ -82,11 +83,8 @@ def _metadata_in_graph(self, fb):
         self.pool.translate_loc_from_full_to_swa(full_pages.long()) // 128
     ).int()
 
-    def pad(value):
-        return torch.cat((value, value.new_zeros((meta.b - batch, *value.shape[1:]))))
-
-    meta.cu.copy_(torch.cat((cu, cu[-1:].expand(meta.b - batch))))
-    meta.lengths.copy_(pad(total))
+    meta.cu.copy_(cu)
+    meta.lengths.copy_(total)
     state_ids = torch.where(
         live,
         requests,
@@ -95,13 +93,13 @@ def _metadata_in_graph(self, fb):
     meta.requests.copy_(state_ids.int())
     meta.accepted.copy_(live.int() * width)
     meta.starts.copy_(prefix)
-    meta.table.copy_(pad(swa_pages))
-    meta.compressed_table.copy_(pad(pages))
+    meta.table.copy_(swa_pages)
+    meta.compressed_table.copy_(pages)
     meta.swa_slots.copy_(self.pool.translate_loc_from_full_to_swa(meta.full_slots))
     meta.verify_token_mask.copy_(live.repeat_interleave(width))
     for ratio in (1, 2):
-        meta.cmp_lengths[ratio].copy_(pad(total // ratio))
-        meta.residual[ratio].copy_(pad(total % ratio))
+        meta.cmp_lengths[ratio].copy_(total // ratio)
+        meta.residual[ratio].copy_(total % ratio)
 
 
 def _record(self, layer, source):
@@ -167,9 +165,7 @@ def _sources(self, *, layer, x, q_lora, positions, forward_batch):
             meta.full_slots // ratio,
             -1,
         ).long()
-        trig = self.position.gather_cos_sin(
-            layer._dsv41_cos, layer._dsv41_sin, prepared.rope_positions
-        )
+        trig = gather_rope(layer.freqs_cis, prepared.rope_positions)
         if layer.indexer is not None and layer.indexer.owns_k:
             index = layer.indexer
             key = index.k_norm(index.wk(prepared.latent))
@@ -193,9 +189,7 @@ def _sources(self, *, layer, x, q_lora, positions, forward_batch):
         index = layer.indexer
         query, _ = index.wq_b(q_lora)
         query = query.view(-1, 32, 128).contiguous()
-        trig = self.position.gather_cos_sin(
-            layer._dsv41_cos, layer._dsv41_sin, positions.long()
-        )
+        trig = gather_rope(layer.freqs_cis, positions.long())
         codes, qscale = self.position.quantize_query(query, cos=trig.cos, sin=trig.sin)
         weight, _ = index.weights_proj(x)
         weight = (weight.float() * index.head_weight_scale).half().contiguous()

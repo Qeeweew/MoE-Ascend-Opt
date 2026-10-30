@@ -34,7 +34,10 @@ def run(args):
     import torch_npu  # noqa: F401
     from ascendflow import TorchRuntime
     from deepseek_v4_1_kernels.builders.mxfp4_grouped import pack_experts
-    from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import MXFP4GroupedGemm
+    from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import (
+        MXFP4GroupedGemm,
+        native_policy,
+    )
     from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import fixture, weight
 
     torch.npu.set_device(0)
@@ -61,9 +64,7 @@ def run(args):
                 )
                 assert grouped.k == k and grouped.n == n
                 c, s = fixture(len(ids), n, k)
-                params = json.loads((root / projection / "operator.json").read_text())[
-                    "parameters"
-                ]
+                params = native_policy(k, n, policy=policy)
                 ph, sh = pack_experts(
                     zip(c, s),
                     k=k,
@@ -201,7 +202,7 @@ def run(args):
                     torch.randn((capacity, k), dtype=torch.float16, device="npu:0")
                     * 0.125
                 )
-                out = x.new_empty((capacity, n))
+                out = x.new_full((capacity, n), 123)
                 meta = metadata_tensor(torch, experts, ids, [0] * len(ids), x.device)
                 call = grouped.bind(x, p, scales, meta, out=out)
                 call()
@@ -213,6 +214,7 @@ def run(args):
                 for counts in ([6, 0, 33, 0, 1, 0], [0, 0, 0, 0, 0, capacity], [0] * 6):
                     meta.copy_(metadata_tensor(torch, experts, ids, counts, x.device))
                     x.normal_(0, 0.125)
+                    out.fill_(123)
                     graph.replay()
                     torch.npu.synchronize()
                     yh, xh = out.cpu().numpy(), x.cpu().numpy()
@@ -231,7 +233,7 @@ def run(args):
                                 yh[selected], expected, rtol=0.002, atol=0.002
                             )
                         begin += count
-                    np.testing.assert_array_equal(yh[begin:], 0)
+                    np.testing.assert_array_equal(yh[begin:], 123)
                     assert pointers == [t.data_ptr() for t in (x, p, scales, out, meta)]
                     checks.append(
                         dict(

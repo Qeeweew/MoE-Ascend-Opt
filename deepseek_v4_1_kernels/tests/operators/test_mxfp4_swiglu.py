@@ -92,6 +92,26 @@ def run(args):
                     stream.synchronize()
                     check(out, source, ())
                     assert [x.data_ptr(), out.data_ptr()] == addresses
+            prefix = MXFP4SwiGLU(runtime, logical_d=d, prefix=True)
+            source = values(33, d)
+            x.copy_(torch.from_numpy(source))
+            count = torch.tensor([33], dtype=torch.int64, device="npu")
+            with torch.npu.stream(stream):
+                prefix(x, rows=count, out=out)
+            stream.synchronize()
+            with torch.npu.graph(prefix_graph := torch.npu.NPUGraph(), stream=stream):
+                prefix(x, rows=count, out=out)
+            for valid in (0, 1, 6, 33):
+                source = values(33, d)
+                source[valid:] = np.nan
+                with torch.npu.stream(stream):
+                    x.copy_(torch.from_numpy(source))
+                    out.fill_(123)
+                    count.fill_(valid)
+                    prefix_graph.replay()
+                stream.synchronize()
+                check(out[:valid], source[:valid], (out[valid:],))
+            del prefix_graph
     (args.output / "result.json").write_text(
         json.dumps({"health": health, "cases": records}, indent=2) + "\n"
     )
@@ -101,11 +121,6 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--physical", type=int, required=True)
-    parser.add_argument(
-        "--artifact",
-        type=Path,
-        default=Path("deepseek_v4_1_kernels/build/af/mxfp4_swiglu"),
-    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
         "--dims",

@@ -42,6 +42,16 @@ scales.close()
 ```
 
 `HostBuffer(..., allocation="acl")` 使用 `aclrtMallocHost`，作为另一种显式分配方式。
+
+多进程共享表使用 `HostBuffer.from_shared_fd(fd, shape, device=...)`：native owner
+复制 fd、`MAP_SHARED` 并在当前 rank 的设备上注册；原 fd 可在所有 rank 映射后关闭。
+各 rank 注册同一个 memfd 的物理页，不能为每个 rank 创建一张匿名表。
+模型补丁由 TP rank 0 创建 codes/scales 两个 memfd，广播 `(pid, fd)`，其他 rank
+通过 `/proc/<pid>/fd/<fd>` 映射。各 rank 只加载自己的行分片，完成后 CPU barrier，
+forward 直接查本地请求的完整表，不进行 Engram 输出的 DP gather 或规约。
+两进程分别绑定物理 NPU2/3，实际模型加载入口、远端行读取、主机行更新后的同一
+Graph replay 已通过；两 rank 的 backing inode 一致。完整 188.8 GiB 表在八卡模型
+中的加载及 PSS 验收另行记录，不能由小表结果外推完成。
 `EngramTable` 也接受相同 shape 的 uint8 NPU tensors，供 HBM 对照；不会静默搬运整表。
 两种分配都经 `aclrtHostRegisterV2(flags=0x10000002)`，即当前 CANN ABI 的
 `ACL_HOST_REG_MAPPED | ACL_HOST_REG_PINNED`，随后通过 `aclrtHostGetDevicePointer` 取得设备地址。

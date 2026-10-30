@@ -15,20 +15,20 @@ def build_w8a8(output, *, m, n, k, **policy):
     from ascendflow.build import build_file
 
     gemm_parameters = w8a8_policy(m=m, n=n, k=k, **policy)
+    gemm_parameters.pop("M")
     implementation = gemm_parameters["IMPLEMENTATION"]
     output = Path(output)
     if output.exists() and any(output.iterdir()):
         raise FileExistsError("use a new immutable output directory")
     source = quant_source = ROOT / "ascendflow_ops/w8a8.py"
     group_size = gemm_parameters["GROUP_SIZE"]
-    quant_rows = min(64 if m >= 64 else 16, 8192 // group_size)
+    quant_rows = 8192 // group_size
     source_identity = hashlib.sha256(source.read_bytes()).hexdigest()
     build_file(
         quant_source,
         output / "quantize",
         entry="quantize_bf16_group",
         parameters=dict(
-            M=m,
             K=k,
             ROWS=quant_rows,
             GROUP_SIZE=group_size,
@@ -55,6 +55,7 @@ def build_w8a8(output, *, m, n, k, **policy):
                     quant_source.read_bytes()
                 ).hexdigest(),
                 implementation=implementation,
+                m=m,
                 group_size=group_size,
                 parameters=gemm_parameters,
                 libraries={

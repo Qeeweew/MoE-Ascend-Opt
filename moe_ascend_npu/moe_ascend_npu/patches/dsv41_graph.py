@@ -27,15 +27,40 @@ def apply():
     from sglang.srt.hardware_backend.npu.graph_runner.npu_graph_runner import (
         NPUGraphRunner,
     )
-
-    original = NPUGraphRunner.execute
-    if getattr(original, "_dsv41_dspark_refresh", False):
+    if getattr(NPUGraphRunner.execute, "_dsv41_dspark_refresh", False):
         return
+
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.runtime_context import get_parallel
+
+    def refresh_counts(forward_batch, runner):
+        if (os.environ.get("MOE_DSV41_NPU_EXPERTS") == "1"
+                and getattr(runner.model_config.hf_config, "model_type", None) == "deepseek_v41"
+                and get_parallel().attn_dp_size > 1):
+            from moe_ascend_npu.patches.dsv41_npu_moe import live_dp_counts
+
+            source = forward_batch.global_num_tokens_gpu
+            if source is None:
+                raise ValueError("resident attention DP requires device real-row counts")
+            live_dp_counts(source.device, get_parallel().attn_dp_size).copy_(source)
+
+    original_sync = ForwardBatch.prepare_mlp_sync_batch
+
+    @wraps(original_sync)
+    def sync_batch(self, model_runner):
+        # Preserve real counts before MAX_LEN preparation overwrites the
+        # forward batch's collective geometry with padded counts.
+        refresh_counts(self, model_runner)
+        return original_sync(self, model_runner)
+
+    ForwardBatch.prepare_mlp_sync_batch = sync_batch
+    original = NPUGraphRunner.execute
 
     @wraps(original)
     def execute(self, forward_batch, pp_proxy_tensors=None):
         runner = self.model_runner
         hf_config = runner.model_config.hf_config
+        refresh_counts(forward_batch, runner)
         if not (
             getattr(hf_config, "model_type", None) == "deepseek_v41"
             and runner.spec_algorithm.is_dspark()

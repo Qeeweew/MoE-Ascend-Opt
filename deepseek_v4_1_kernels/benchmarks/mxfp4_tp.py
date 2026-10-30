@@ -76,7 +76,7 @@ def run(args):
     records, checks, artifacts = [], [], {}
 
     with TorchRuntime() as runtime:
-        compact = MXFP4SwiGLU(runtime, logical_d=d)
+        compact = MXFP4SwiGLU(runtime, logical_d=d, prefix=True)
         for policy in args.policies:
             root = args.artifact / policy
             up = MXFP4GroupedGemm(
@@ -185,7 +185,7 @@ def run(args):
                                 C=gu[begin:end],
                             )
                             begin = end
-                        value = compact(gu)
+                        value = compact(gu, rows=routing.metadata[1:2])
                         result = x.new_empty((len(x), h))
                         begin = 0
                         for expert in active:
@@ -251,7 +251,7 @@ def run(args):
                         if name == "new":
                             assert len(task_names) == 6, task_names
                             assert task_names.count("mxfp4_grouped_gemm_metadata") == 2
-                            assert task_names.count("mxfp4_swiglu") == 1
+                            assert task_names.count("mxfp4_swiglu_prefix") == 1
                         checks.append({"backend": name, "tasks": task_names})
 
                 graphs, outputs = {}, {}
@@ -323,7 +323,10 @@ def run(args):
                         expected = invoke("new")
                         graphs["new"].replay()
                         torch.npu.synchronize()
-                        assert torch.equal(outputs["new"], expected)
+                        valid_rows = tokens * 6 if ids else 0
+                        assert torch.equal(
+                            outputs["new"][:valid_rows], expected[:valid_rows]
+                        )
                         assert outputs["new"].data_ptr() == pointer
                         checks.append({"graph_updated_experts": ids, "equal": True})
                     live.fill_(tokens)
@@ -337,7 +340,9 @@ def run(args):
                     new(x, first.metadata, gate_up=gu, activation=act)
                     gu_expected = up(x, *wa, first.metadata)
                     assert torch.equal(gu, gu_expected)
-                    assert torch.equal(act, compact(gu_expected))
+                    assert torch.equal(
+                        act, compact(gu_expected, rows=first.metadata[1:2])
+                    )
                     checks.append({"logical_preallocated_intermediates": "equal"})
 
     (args.output / "result.json").write_text(
@@ -363,11 +368,6 @@ if __name__ == "__main__":
     parser.add_argument("--artifact", type=Path, required=True)
     parser.add_argument(
         "--build", action="store_true", help="explicitly build the projection artifacts"
-    )
-    parser.add_argument(
-        "--activation",
-        type=Path,
-        default=Path("deepseek_v4_1_kernels/build/af/mxfp4_swiglu"),
     )
     parser.add_argument(
         "--policies", nargs="+", choices=("small", "large"), default=("small", "large")

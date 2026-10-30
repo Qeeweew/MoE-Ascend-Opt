@@ -381,29 +381,6 @@ def mxfp4_gemm(
 
 
 @T.inline
-def clear_tail(C, buffers, coordinates, geometry):
-    a1, b1, a0, b0, c0 = buffers
-    group, groups, begin, capacity = coordinates
-    N, BM, BN, CK = geometry
-    if begin < capacity:
-        T.fill(a1.at(0), 0.0)
-        T.fill(b1.at(0), 0.0)
-        za = T.copy(a1.at(0)[:BM, :CK], a0.at(0))
-        zb = T.copy(b1.at(0)[:CK, :BN], b0.at(0))
-        ntiles = N // BN
-        total = T.ceildiv(capacity - begin, BM) * ntiles
-        for tile in T.serial(T.ceildiv(T.max(0, total - group), groups)):
-            index = group + tile * groups
-            row, column = begin + (index // ntiles) * BM, (index % ntiles) * BN
-            T.matmul(za, zb, accum=c0, initialize=True)
-            T.copy(
-                c0,
-                C[row : row + BM, column : column + BN],
-                valid_rows=T.min(BM, capacity - row),
-            )
-
-
-@T.inline
 def next_expert(GroupList, begin, first, total, E, SEARCH_STEPS):
     left, right, end = first, E - 1, total
     for search in T.serial(SEARCH_STEPS):
@@ -570,10 +547,6 @@ def grouped_gemm_body(
                     )
                     begin = end
                     first = expert + 1
-        with T.Cube():
-            clear_tail(
-                C, buffers[:5], (group, groups, total, capacity), (N, BM, BN, CK)
-            )
 
 
 @jit(disjoint_external=True)

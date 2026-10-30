@@ -6,6 +6,8 @@ profiler trace、调试转储和逐次实验日志放在本地实验目录，不
 | 内容 | 入口 |
 |---|---|
 | DeepSeek V4.1 / 910B 部署、CED 开关和性能口径 | [部署指南](deepseek_v41.md) |
+| attention DP8 / resident NPU MoE TP8、共享 Engram | [八卡部署与验收](deepseek_v41_dp8_tp8.md) |
+| DSpark开关、decode延迟与CPU MoE带宽实测 | [Decode对照](deepseek_v41_decode_performance.md) |
 | CED 实现与 encoder replay 后续设计 | [Prefill 设计](design/deepseek_v41_prefill_optimizations.md) |
 | SGLang 补丁包架构与参数 | [包架构](../moe_ascend_npu/docs/architecture.md) |
 | MXFP4 CPU 专家计算与 NUMA TP | [CPU MoE](mxfp4_cpu_moe.md) |

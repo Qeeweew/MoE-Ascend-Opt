@@ -59,9 +59,9 @@ NPU Graph 保持开启；权重/cache/workspace 地址稳定；forward 不进行
   BF16 dense/wo_a/shared MLP、mHC projection/combine/post/head。
 - Ascend C：固定 arch22 QLI、RoPE/INT8 quant/cache scatter、C1/C2 pool/state、
   mHC Sinkhorn、Engram hash/history/gate/host FP8 decode、dense FP8 loader、router、CED、DSpark verify预算排序。
-- `draft_window` 是 INT32 页表读取与 BF16 搬运，动态分页不是 AscendFlow 的固有缺口。
-  已使用 AscendFlow 改写，通用 `store_index` 与 GM→UB `valid_rows` 在独立 worktree 完成；动态行数相关173项回归及实机/Graph验证通过。
-  保留 Ascend C 版本用于显式正确性/性能对照，不作隐式 fallback。
+- draft attention 直接读取 INT32 页表和 BF16 分页 KV，不生成 GM 窗口副本。
+  使用 AscendFlow 与独立 CPU 数值参考，已通过设备及更新输入 Graph 验证。
+  旧 Ascend C 窗口算子与独立 GM gather 已移除，通用 DMA 编译器回归独立保留。
 
 早期算子由并行代理实现；当前按用户要求由主代理独立实现与自测，设备测试显式绑定物理卡。
 每项覆盖真实 shape/dtype/layout/scale/clamp、独立 CPU 参考、小 batch（含6）、较大 batch、

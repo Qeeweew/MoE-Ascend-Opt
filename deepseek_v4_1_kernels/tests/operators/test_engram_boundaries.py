@@ -84,7 +84,7 @@ def check_engram_boundaries(library, records):
     slots = torch.randperm(batch).int()
     slots[2] = -1
     slots[5] = slots_count + 1
-    history = torch.zeros(slots_count, 8, dtype=torch.int32)
+    history = torch.zeros(slots_count, 3, dtype=torch.int32)
     history[:, :3] = torch.randint(
         0, len(arrays["token_map"]), (slots_count, 3), dtype=torch.int32
     )

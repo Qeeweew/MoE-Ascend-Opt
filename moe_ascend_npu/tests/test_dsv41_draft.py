@@ -1,6 +1,6 @@
 """Native bundled DSpark loader and full-block 910B draft attention.
 
-Set MOE_DSV41_TEST_NPU=1; set MOE_DSV41_TEST_DRAFT_CHECKPOINT=1 for the
+Set MOE_DSV41_910B=1 MOE_DSV41_TEST_NPU=1; set MOE_DSV41_TEST_DRAFT_CHECKPOINT=1 for the
 three-stage real MXFP4 checkpoint/Graph test (several GiB of CPU weights).
 """
 
@@ -31,7 +31,7 @@ class DraftReplayMetadataTest(unittest.TestCase):
             slots=torch.zeros(40, dtype=torch.int64), routed_rows=torch.zeros(1, dtype=torch.int32),
             full_slots=torch.zeros(40, dtype=torch.int64), requests=torch.zeros(8, dtype=torch.int64),
             prefix=torch.zeros(8, dtype=torch.int64))
-        backend._bucket = lambda rows: meta if rows == 40 else self.fail("wrong padded query bucket")
+        backend._bucket = lambda batch, rows: meta if (batch, rows) == (8, 40) else self.fail("wrong capture geometry")
         addresses = [tensor.data_ptr() for tensor in vars(meta).values()]
         for raw in (8, 1, 6, 0):
             for has_cpu_lengths in (True, False):
@@ -102,6 +102,7 @@ class DSparkDraftTest(unittest.TestCase):
             translate_loc_from_full_to_swa=lambda loc: loc,
             caches=caches)
         return SimpleNamespace(token_to_kv_pool=pool,
+            server_args=SimpleNamespace(max_running_requests=8),
             req_to_token_pool=SimpleNamespace(req_to_token=req), is_draft_worker=True,
             spec_algorithm=SpeculativeAlgorithm.DSPARK,
             model_config=SimpleNamespace(context_len=1024, hf_config=SimpleNamespace(model_type="deepseek_v41")))
@@ -149,11 +150,10 @@ class DSparkDraftTest(unittest.TestCase):
 
                 def verify(result):
                     meta = backend.forward_metadata
-                    window, visible = oracle_window(runner.token_to_kv_pool.caches[0].cpu(),
-                        meta.table.cpu(), meta.cu.cpu(), meta.lengths.cpu(), 256)
-                    torch.testing.assert_close(meta.gather.window.cpu(), window, rtol=0, atol=0)
-                    torch.testing.assert_close(meta.gather.visible.cpu(), visible, rtol=0, atol=0)
-                    expected = oracle_attention(q.cpu(), window, meta.cu.cpu(), visible, sinks.cpu())
+                    with torch.device("cpu"):
+                        window, visible = oracle_window(runner.token_to_kv_pool.caches[0].cpu(),
+                            meta.table.cpu(), meta.cu.cpu(), meta.lengths.cpu(), 256)
+                        expected = oracle_attention(q.cpu(), window, meta.cu.cpu(), visible, sinks.cpu())
                     torch.testing.assert_close(result.cpu().float(), expected.float(), rtol=0.02, atol=0.005)
 
                 result = execute()

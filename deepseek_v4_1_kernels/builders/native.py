@@ -32,6 +32,8 @@ COMPONENTS = (
     "fp8_weight",
     "dspark_schedule",
     "mxfp4_prefill",
+    "mxfp4_routes",
+    "mxfp4_weight",
     "mxfp4_metadata",
 )
 

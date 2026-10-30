@@ -11,17 +11,25 @@ source "${DSV41_CANN_ENV:-/usr/local/Ascend/cann-9.1.0/set_env.sh}"
 export MOE_DSV41_910B=1
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0}"
 export ASCEND_DEVICE_ID=0
-export DSV41_DRAFT_BATCH_CAPACITY="${DSV41_DRAFT_BATCH_CAPACITY:-8}"
 export DSV41_DRAFT_WINDOW_CAPACITY="${DSV41_DRAFT_WINDOW_CAPACITY:-256}"
 DSV41_PREFILL_CHUNK_SIZE="${DSV41_PREFILL_CHUNK_SIZE:-32768}"
 # Reserve space for 32K live Q/output and Graph. Even without wo_a layout
 # copies, 0.65 caused allocator retries; 0.60 passed repeated/cross-chunk runs.
 DSV41_MEM_FRACTION_STATIC="${DSV41_MEM_FRACTION_STATIC:-0.60}"
 DSV41_ENABLE_CED="${DSV41_ENABLE_CED:-1}"
+DSV41_ENABLE_DSPARK="${DSV41_ENABLE_DSPARK:-1}"
 case "${DSV41_ENABLE_CED}" in
     0|1) ;;
     *) echo "DSV41_ENABLE_CED must be 0 or 1" >&2; exit 1 ;;
 esac
+case "${DSV41_ENABLE_DSPARK}" in
+    0|1) ;;
+    *) echo "DSV41_ENABLE_DSPARK must be 0 or 1" >&2; exit 1 ;;
+esac
+DSV41_SPECULATIVE_ARGS=()
+if [[ "${DSV41_ENABLE_DSPARK}" == 1 ]]; then
+    DSV41_SPECULATIVE_ARGS+=(--speculative-algorithm DSPARK --speculative-dspark-block-size 5)
+fi
 # Check the effective scalar override before loading hundreds of GiB of weights.
 DSV41_EXTRA_ARGS=("$@")
 DSV41_FORWARD_ARGS=()
@@ -93,7 +101,7 @@ DSV41_LAUNCH_ARGS=( \
     --mm-attention-backend ascend_attn --image-processor-backend pil \
     --tool-call-parser deepseekv41 --reasoning-parser deepseek-v41 \
     --attention-backend dsv4 --cuda-graph-bs-decode 1 2 3 4 5 6 7 8 \
-    --speculative-algorithm DSPARK --speculative-dspark-block-size 5 \
+    "${DSV41_SPECULATIVE_ARGS[@]}" \
     --max-running-requests 8 \
     --chunked-prefill-size "${DSV41_PREFILL_CHUNK_SIZE}" --mem-fraction-static "${DSV41_MEM_FRACTION_STATIC}" \
     "${DSV41_PREFILL_FEATURE_ARGS[@]}" \

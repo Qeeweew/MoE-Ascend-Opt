@@ -39,7 +39,9 @@ cmake --build deepseek_v4_1_kernels/build/cmake --parallel 2
 扩展直接链接 Engram、QLI、RoPE/quant/cache scatter、Compressor、
 mHC Sinkhorn、Router、CED、FP8 解码、DSpark schedule 与 MXFP4 prefill。
 MoE 的 gather/GEMM/activate/GEMM/scatter 整专家提交也在扩展内部，直接调用链接的 kernel。
-已移除 Ascend C draft-window，保留 AscendFlow 实现与独立 CPU 参考。
+draft attention 直接读取分页 KV；已移除独立 GM draft-window gather。
+统一 native ABI 为 4，Engram history 使用紧凑 `[slots,3]` INT32；
+旧库须重新构建，不能与新 Python 接口混用。
 
 ## AscendFlow
 
@@ -48,7 +50,8 @@ MoE 的 gather/GEMM/activate/GEMM/scatter 整专家提交也在扩展内部，�
 算子在构造时准备JIT；W8A8在`bind()`取得M/N/K后准备。
 `ops`只提供这一套接口，不接受库路径，不从metadata反推构造参数。
 AscendFlow是独立Git仓库，不随主仓库复制或提交。
-对应AscendFlow提交为`8fc14a2`。本次编译器审计保留INT8、FIX直转FP16、混合FMA及必要访存支持，删除未使用的列广播FMA实验。
+对应AscendFlow提交为`f2a0b13`，包含INT8、FIX直转FP16、混合FMA、精确GM前缀DMA及同容量workspace复用。
+此前编译器审计已删除未使用的列广播FMA实验。
 同步求解、事件容量和300秒上限保持原合同，逐项依据见[INT8合同](../../AscendFlow/docs/operators/int8-gemm.md)。
 
 ```bash
@@ -109,8 +112,9 @@ HostBuffer 的 mmap/ACL 分配、NUMA VMA 策略、注册、设备映射和释�
 Tensor/view 共享所有权，DMA 退休后才解除注册；MoE staging 仍保持压缩格式和有界环形缓冲。
 
 AF metadata 继续校验 dtype、ND/NZ、shape、runtime 参数和 disjoint 合同。
-Attention 的 B/T 及 head/tile 几何专门化，页池/页表容量为 runtime 维度；mHC、elementwise
-和 projection 的 M 为 runtime 维度，不逐 batch 重编。
+Attention 的 B/T、页池和页表容量均为 runtime 维度；head/tile 几何与单请求
+window reuse 策略为 constexpr。mHC、elementwise、projection 和 W8A8 的 M
+同样为 runtime 维度，不逐 batch 重编。
 
 ## 验证
 

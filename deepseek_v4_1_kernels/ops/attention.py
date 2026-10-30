@@ -1,18 +1,14 @@
-"""Causal C0/C1/C2 and noncausal DSpark attention, with explicit BF16 gather."""
+"""Causal C0/C1/C2 and noncausal DSpark attention over paged BF16 KV."""
 
 from __future__ import annotations
 
 import torch
 import torch_npu  # noqa: F401
 
-from deepseek_v4_1_kernels.ascendflow_ops.draft_window import draft_window
 from deepseek_v4_1_kernels.ascendflow_ops.sparse_attention import sparse_mla
 from deepseek_v4_1_kernels.ascendflow_ops.swa import draft_swa, swa_mla
 from deepseek_v4_1_kernels.runtime.native import (
     check_tensor as _tensor,
-)
-from deepseek_v4_1_kernels.runtime.native import (
-    require_disjoint as _disjoint,
 )
 
 
@@ -24,9 +20,8 @@ def _empty_attention(kernel, q, out):
         or q.dtype != torch.bfloat16
         or not q.is_contiguous()
         or q.device.type != "npu"
-        or q.device.index != 0
     ):
-        raise ValueError("empty Q must match the artifact's BF16 [0,H,D] NPU-0 layout")
+        raise ValueError("empty Q must match the artifact's BF16 [0,H,D] NPU layout")
     _tensor(out, q.dtype, q.shape, q.device, "output")
     return out
 
@@ -34,8 +29,8 @@ def _empty_attention(kernel, q, out):
 class WindowAttention:
     """BF16 causal C0/SWA128, FP32 sink/statistics, shared KV, TND queries."""
 
-    def __init__(self, runtime=None, *, batch=1, tokens=6):
-        self.kernel = swa_mla.compile(runtime=runtime, B=batch, T=tokens)
+    def __init__(self, runtime=None):
+        self.kernel = swa_mla.compile(runtime=runtime)
 
     def bind(
         self,
@@ -56,6 +51,8 @@ class WindowAttention:
             raise ValueError(
                 "nonempty attention requires a positive page-table capacity"
             )
+        if cu_seqlens_q.numel() != block_table.shape[0] + 1:
+            raise ValueError("Cu must contain one boundary per request plus the terminal boundary")
         return self.kernel.bind(
             q=q,
             kv=kv,
@@ -93,12 +90,13 @@ class SparseAttention:
     compressed inputs; all thirteen source tensors remain explicit.
     """
 
-    def __init__(self, runtime=None, *, batch=1, tokens=6, ratio=1):
+    def __init__(self, runtime=None, *, ratio=1, window_reuse=False):
         if ratio not in {1, 2}:
             raise ValueError("compressed attention ratio must be 1 or 2")
         self.kernel = sparse_mla.compile(
-            runtime=runtime, B=batch, T=tokens, RATIO=ratio, DTYPE="bf16"
+            runtime=runtime, RATIO=ratio, DTYPE="bf16", WINDOW_RING=window_reuse
         )
+        self.window_reuse = window_reuse
 
     def bind(
         self,
@@ -120,6 +118,8 @@ class SparseAttention:
         if q.shape[0] == 0:
             _empty_attention(self.kernel, q, out)
             return lambda: None
+        if self.window_reuse and block_table.shape[0] != 1:
+            raise ValueError("window reuse requires a single request")
         if any(
             table.ndim != 2 or table.shape[1] < 1
             for table in (block_table, compressed_table)
@@ -127,6 +127,8 @@ class SparseAttention:
             raise ValueError(
                 "nonempty attention requires positive original/compressed page-table capacities"
             )
+        if cu_seqlens_q.numel() != block_table.shape[0] + 1:
+            raise ValueError("Cu must contain one boundary per request plus the terminal boundary")
         return self.kernel.bind(
             q=q,
             ori_kv=kv,
@@ -180,70 +182,28 @@ class SparseAttention:
 
 
 class DraftAttention:
-    """BF16 noncausal DSpark window; sink counts once, zero output for padding."""
+    """BF16 noncausal DSpark attention, directly reading paged KV."""
 
-    def __init__(self, runtime=None, *, batch=1, tokens=6, capacity=256):
-        self.kernel = draft_swa.compile(runtime=runtime, B=batch, T=tokens, S=capacity)
+    def __init__(self, runtime=None, *, capacity=256):
+        self.kernel = draft_swa.compile(runtime=runtime, S=capacity)
 
-    def bind(self, q, window, cu, visible_counts, sinks, *, out):
+    def bind(self, q, kv, table, cu, lengths, sinks, *, out):
         if q.shape[0] == 0:
             _empty_attention(self.kernel, q, out)
             return lambda: None
+        if table.ndim != 2 or table.shape[1] < 1 or cu.numel() != table.shape[0] + 1:
+            raise ValueError("draft attention requires exact request boundaries and a positive page table")
         return self.kernel.bind(
             q=q,
-            window=window,
+            kv=kv,
+            table=table,
             cu=cu,
-            visible_counts=visible_counts,
+            lengths=lengths,
             sinks=sinks,
             out=out,
         )
 
-    def __call__(self, q, window, cu, visible_counts, sinks, *, out=None):
+    def __call__(self, q, kv, table, cu, lengths, sinks, *, out=None):
         out = torch.empty_like(q) if out is None else out
-        self.bind(q, window, cu, visible_counts, sinks, out=out)()
+        self.bind(q, kv, table, cu, lengths, sinks, out=out)()
         return out
-
-
-class DraftWindow:
-    """BF16 window gather with persistent outputs, prepared before capture."""
-
-    def __init__(self, runtime=None, batch=1, *, capacity=256, device="npu:0"):
-        if batch < 0 or capacity < 128 or capacity % 128:
-            raise ValueError("nonnegative batch and128-aligned capacity required")
-        self.device = torch.device(device)
-        if self.device.type != "npu":
-            raise ValueError("requires NPU")
-        if self.device.index is None:
-            self.device = torch.device("npu", torch.npu.current_device())
-        self.batch, self.capacity = batch, capacity
-        self.window = torch.empty(
-            (batch, capacity, 512), dtype=torch.bfloat16, device=self.device
-        )
-        self.visible = torch.empty((batch, 8), dtype=torch.int32, device=self.device)
-        if batch:
-            self.kernel = draft_window.compile(runtime=runtime, B=batch, S=capacity)
-
-    def bind(self, kv, table, cu, lengths):
-        if kv.ndim != 4 or tuple(kv.shape[1:]) != (128, 1, 512):
-            raise ValueError("KV must be BF16[pages,128,1,512]")
-        _tensor(kv, torch.bfloat16, kv.shape, self.device, "kv")
-        if table.ndim != 2 or table.shape[0] != self.batch or table.shape[1] == 0:
-            raise ValueError("table must be INT32[batch,positive capacity]")
-        _tensor(table, torch.int32, table.shape, self.device, "table")
-        _tensor(cu, torch.int32, (self.batch + 1,), self.device, "cu")
-        _tensor(lengths, torch.int32, (self.batch,), self.device, "lengths")
-        _disjoint((self.window, self.visible), (kv, table, cu, lengths))
-        if self.batch:
-            return self.kernel.bind(
-                kv=kv,
-                table=table,
-                cu=cu,
-                lengths=lengths,
-                window=self.window,
-                visible=self.visible,
-            )
-        return lambda: None
-
-    def gather(self, kv, table, cu, lengths):
-        self.bind(kv, table, cu, lengths)()
-        return self.window, self.visible

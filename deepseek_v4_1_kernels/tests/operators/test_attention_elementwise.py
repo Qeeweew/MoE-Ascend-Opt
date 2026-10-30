@@ -163,8 +163,6 @@ def attention(
         cls = WindowAttention if mode == "swa" else SparseAttention
         op = cls(
             runtime,
-            batch=b,
-            tokens=t,
             **({"ratio": int(mode[1])} if mode != "swa" else {}),
         )
         for qlens in qlens_cases:
@@ -348,6 +346,61 @@ def attention(
                 )
 
 
+def dynamic_attention(runtime, records):
+    """One binary across exact B/T, with independent oracles and output guards."""
+    stream = torch.npu.Stream()
+    shapes = [(b, b, [1] * b) for b in range(1, 9)]
+    shapes += [
+        (3, 15, [0, 6, 9]),
+        (6, 193, [1, 0, 31, 7, 128, 26]),
+        (8, 257, [0, 1, 0, 7, 64, 128, 55, 2]),
+        (1, 193, [193]),
+        (1, 257, [257]),
+    ]
+    for mode in ("swa", "c1", "c2"):
+        policies = (False,) if mode == "swa" else (False, True)
+        for reuse in policies:
+            op = WindowAttention(runtime) if mode == "swa" else SparseAttention(
+                runtime, ratio=int(mode[1]), window_reuse=reuse
+            )
+            metadata = op.kernel.metadata
+            assert {p["name"] for p in metadata["parameters"]} >= {"B", "T", "CU"}
+            artifact = op.kernel.artifact_path
+            arena_bytes = None
+            for batch, tokens, counts in shapes:
+                if reuse and batch != 1:
+                    continue
+                cpu = attention_data(mode, batch, tokens, 512, "mixed", counts)
+                values = [value.npu() for value in cpu]
+                guard = torch.full((tokens * 64 * 512 + 512,), 123,
+                                   dtype=torch.bfloat16, device="npu")
+                output = guard[256:-256].view(tokens, 64, 512)
+                label = f"{mode}/reuse{reuse}/B{batch}T{tokens}"
+                with torch.npu.stream(stream):
+                    output.fill_(float("nan"))
+                    op(*values, out=output)
+                stream.synchronize()
+                records.append(compare(output, attention_oracle(mode, cpu), label + "/eager"))
+                with torch.npu.graph(graph := torch.npu.NPUGraph(), stream=stream):
+                    op(*values, out=output)
+                fresh = attention_data(mode, batch, tokens, 512, "narrow", counts)
+                with torch.npu.stream(stream):
+                    for destination, source in zip(values, fresh):
+                        destination.copy_(source)
+                    output.fill_(float("nan"))
+                    graph.replay()
+                stream.synchronize()
+                records.append(compare(output, attention_oracle(mode, fresh), label + "/graph"))
+                assert bool((guard[:256] == 123).all().cpu()), label
+                assert bool((guard[-256:] == 123).all().cpu()), label
+                assert op.kernel.artifact_path == artifact
+                if arena_bytes is None:
+                    arena_bytes = op.kernel.workspace_nbytes
+                assert op.kernel.workspace_nbytes == arena_bytes, label
+                print('PASS', label, 'eager, changed Graph, canaries, shared binary/arena', flush=True)
+                del graph
+
+
 def prefill_attention(runtime, directory, records, *, tokens, capacity):
     """Run the full deployment bucket; sample independent CPU oracle rows.
 
@@ -378,8 +431,6 @@ def prefill_attention(runtime, directory, records, *, tokens, capacity):
             cls = WindowAttention if mode == "swa" else SparseAttention
             op = cls(
                 runtime,
-                batch=capacity,
-                tokens=tokens,
                 **({"ratio": int(mode[1])} if mode != "swa" else {}),
             )
             storage = torch.full(
@@ -392,11 +443,11 @@ def prefill_attention(runtime, directory, records, *, tokens, capacity):
             for case in ("short", "full"):
                 cpu_args = attention_data(
                     mode,
-                    capacity,
+                    batch,
                     tokens,
                     tokens * 2,
                     case,
-                    counts + [0] * (capacity - batch),
+                    counts,
                     physical_blocks=(137, 139),
                 )
                 if device_args is None:
@@ -447,6 +498,7 @@ def main():
     p.add_argument("--report-dir", type=Path, default=ROOT / "runs/af-agent")
     p.add_argument("--only", choices=("all", "elementwise", "attention"), default="all")
     p.add_argument("--variant", action="store_true")
+    p.add_argument("--dynamic-shapes", action="store_true")
     p.add_argument("--large-tokens", type=int, default=0)
     p.add_argument("--max-seq", type=int, default=0)
     p.add_argument(
@@ -468,9 +520,7 @@ def main():
             for name in ("swa", "c1", "c2"):
                 build_operator(
                     name,
-                    args.output / f"b{args.batch}_t{args.large_tokens}" / name,
-                    B=args.batch,
-                    T=args.large_tokens,
+                    args.output / name,
                 )
     elif args.build:
         names = ["rms_norm", "clipped_swiglu"] if args.only == "elementwise" else []
@@ -481,11 +531,6 @@ def main():
         for name in names:
             params = {}
             suffix = ""
-            if args.large_tokens and name in {"swa", "c1", "c2"}:
-                params = {"B": 1, "T": args.large_tokens}
-            if args.variant and name in {"swa", "c1", "c2"}:
-                suffix = "-var"
-                params = {"B": 4, "T": 16}
             print("BUILD", name, params, flush=True)
             build_operator(name, args.output / (name + suffix), **params)
     health = subprocess.check_output(["npu-smi", "info"], text=True)
@@ -499,7 +544,9 @@ def main():
         if args.only in {"all", "elementwise"}:
             elementwise(runtime, args.output, records)
         if args.only in {"all", "attention"}:
-            if args.production_prefill:
+            if args.dynamic_shapes:
+                dynamic_attention(runtime, records)
+            elif args.production_prefill:
                 prefill_attention(
                     runtime,
                     args.output,

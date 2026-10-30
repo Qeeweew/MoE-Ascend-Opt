@@ -24,7 +24,6 @@ OPERATORS = {
     "mxfp4_swiglu": ("elementwise.py", "mxfp4_swiglu"),
     "swa": ("swa.py", "swa_mla"),
     "draft_swa": ("swa.py", "draft_swa"),
-    "draft_window": ("draft_window.py", "draft_window"),
     "mhc_project": ("mhc_project.py", "mhc_project"),
     "mhc_combine_norm": ("mhc.py", "mhc_combine_norm"),
     "mhc_post": ("mhc.py", "mhc_post"),
@@ -50,8 +49,8 @@ def operator_source(name):
 def build_operator(name, output, *, force=False, **parameters):
     """Build one specialization under AscendFlow's 300 s process-group limit.
 
-    Attention specializes B/T; page-table and physical pool capacities are runtime
-    dimensions inferred from input tensors.
+    Attention request/token counts, page-table and physical pool capacities are
+    runtime dimensions inferred from input tensors.
     elementwise, mHC and projections use dynamic M. Attention sources and helpers
     live under this package's ascendflow_ops directory.
     Explicit builds require this repository's AscendFlow worktree, xdsl and CANN.
@@ -69,8 +68,6 @@ def build_operator(name, output, *, force=False, **parameters):
         if str(parameters.get("DTYPE", "bf16")) != "bf16":
             raise ValueError("V4.1 attention cache and compute storage must use BF16")
         parameters["DTYPE"] = "bf16"
-        parameters.setdefault("T", 6)
-        parameters.setdefault("B", 1)
 
     # Capture local operator policy only during the explicit bounded build.
     def compile_one(directory):
@@ -102,7 +99,6 @@ NAMES = (
     "c1",
     "c2",
     "draft_swa",
-    "draft_window",
     "mhc_project",
     "mhc_combine_norm",
     "mhc_post",
@@ -145,15 +141,8 @@ def main(argv=None):
         parser.error("projection dimensions must be positive")
     if args.one:
         parameters = {}
-        if args.one in ("swa", "c1", "c2"):
-            parameters = {"B": args.batch, "T": args.tokens}
-        elif args.one == "draft_swa":
-            parameters = {"B": args.batch, "T": args.tokens, "S": args.window_capacity}
-        elif args.one == "draft_window":
-            parameters = {
-                "B": args.batch,
-                "S": args.window_capacity,
-            }
+        if args.one == "draft_swa":
+            parameters = {"S": args.window_capacity}
         elif args.one == "dense_projection":
             parameters = {
                 "K": args.k,

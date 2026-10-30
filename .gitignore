@@ -25,6 +25,7 @@ docs/benchmarks/
 
 # logs
 logs/
+/kernel_meta/
 /runs/
 /export_only_prof_dir/
 

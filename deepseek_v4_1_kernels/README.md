@@ -8,7 +8,7 @@
 | 接口 | 实现与用途 |
 |---|---|
 | `ops.WindowAttention / SparseAttention` | AscendFlow，BF16 C0/SWA、C1/C2 联合 sink softmax |
-| `ops.DraftWindow / DraftAttention` | AscendFlow，BF16分页gather与DSpark整块非因果窗口 |
+| `ops.DraftAttention` | AscendFlow，直接分页读取的 DSpark 整块非因果 attention |
 | `ops.RMSNorm / ClippedSwiGLU` | AscendFlow，FP32 统计/中间计算、BF16 handoff |
 | `ops.projection.DenseProjection / WoAProjection / SharedMLP` | AscendFlow，BF16 dense、分组 wo_a、shared MLP |
 | `ops.mhc.MHC` | AscendFlow projection/combine/post + Ascend C Sinkhorn，V4.1 delayed pre |

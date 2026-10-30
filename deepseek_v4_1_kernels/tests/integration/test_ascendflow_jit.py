@@ -36,7 +36,7 @@ def main():
     from deepseek_v4_1_kernels.ops import (
         ClippedSwiGLU,
         DenseProjection,
-        DraftWindow,
+        DraftAttention,
         MXFP4GroupedGemm,
         MXFP4LocalExperts,
         MXFP4SwiGLU,
@@ -311,7 +311,7 @@ def main():
         window_lengths = torch.tensor([[3]], dtype=torch.int32, device="npu:0")
         sinks = torch.zeros(64, dtype=torch.float32, device="npu:0")
         out = torch.empty_like(q)
-        op = WindowAttention(owner, batch=1, tokens=1)
+        op = WindowAttention(owner)
         libraries.add(op.kernel.library._name)
         invoke = op.bind(q, kv, table, cu, lengths, sinks, window_lengths, out=out)
         kc = kv.cpu()[0, :3, 0].float()
@@ -328,15 +328,10 @@ def main():
 
         check("swa_mla", invoke, q, out, attention, rtol=0.02, atol=0.01)
 
-        gather = DraftWindow(owner, batch=1, capacity=128)
-        libraries.add(gather.kernel.library._name)
-        gathered, visible = gather.gather(kv, table, cu, lengths)
-        torch.npu.synchronize()
-        torch.testing.assert_close(
-            gathered[0, :3].cpu(), kv[0, :3, 0].cpu(), rtol=0, atol=0
-        )
-        assert visible[0, 0].item() == 3 and not visible[0, 1:].any().item()
-        records.append(dict(operator="draft_window", eager=True))
+        draft = DraftAttention(owner, capacity=128)
+        libraries.add(draft.kernel.library._name)
+        check("draft_swa", draft.bind(q, kv, table, cu, lengths, sinks, out=out),
+              q, out, attention, rtol=0.02, atol=0.01)
 
         # Reject compilation inside capture, before creating a new artifact.
         from ascendflow.diagnostics import CompileError

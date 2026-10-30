@@ -97,13 +97,19 @@ class W8A8Group:
         self.weight_layout = weight_layout
         self.activation_scale_multiplier = activation_scale_multiplier
 
-    def bind(self, activation, weight, weight_scales, *, out=None):
+    def bind(self, activation, weight, weight_scales, *, out=None, scratch=None):
         import torch
 
-        m, k = activation.shape
+        batched = activation.ndim == 3
+        if activation.ndim not in (2, 3):
+            raise ValueError("activation must be [M,K] or [M,B,K]")
+        m, k = activation.shape[0], activation.shape[-1]
+        batches = activation.shape[1] if batched else 1
         if weight.ndim != 2 or weight.shape[1] != k:
             raise ValueError("weight must be [N,K] with the activation K")
-        n = weight.shape[0]
+        if weight.shape[0] % batches:
+            raise ValueError("weight rows must divide into complete batches")
+        n = weight.shape[0] // batches
         if activation.dtype != torch.bfloat16 or weight.dtype != torch.int8:
             raise ValueError("BF16 input and INT8 weight required")
         p = w8a8_policy(
@@ -114,33 +120,45 @@ class W8A8Group:
             weight_layout=self.weight_layout,
             activation_scale_multiplier=self.activation_scale_multiplier,
         )
+        p.pop("M")
         if weight_scales.dtype != torch.float16 or tuple(weight_scales.shape) != (
             k // self.group_size,
-            n,
+            batches * n,
         ):
-            raise ValueError(f"weight scales must be FP16 [K/{self.group_size},N]")
+            raise ValueError(f"weight scales must be FP16 [K/{self.group_size},B*N]")
         from deepseek_v4_1_kernels.ascendflow_ops.w8a8 import (
-            quantize_bf16_group,
-            w8a8_group,
+            quantize_bf16_group, quantize_bf16_batched, w8a8_group, w8a8_batched,
         )
 
-        self.quantize = quantize_bf16_group.compile(
-            runtime=self.runtime,
-            A=activation,
-            ROWS=min(64 if m >= 64 else 16, 8192 // self.group_size),
+        quant_entry = quantize_bf16_batched if batched else quantize_bf16_group
+        gemm_entry = w8a8_batched if batched else w8a8_group
+        quant_parameters = dict(
+            K=k, ROWS=8192 // self.group_size,
             GROUP_SIZE=self.group_size,
             ACTIVATION_SCALE_MULTIPLIER=self.activation_scale_multiplier,
         )
-        self.gemm = w8a8_group.compile(runtime=self.quantize.runtime, **p)
-        q = torch.empty((m, k), device=activation.device, dtype=torch.int8)
-        scale = torch.empty(
-            (k // self.group_size, m), device=activation.device, dtype=torch.float16
-        )
-        out = (
-            torch.empty((m, n), device=activation.device, dtype=torch.bfloat16)
-            if out is None
-            else out
-        )
+        if batched:
+            quant_parameters["BATCHES"] = p["BATCHES"] = batches
+            p.pop("IMPLEMENTATION")
+            if p["BM"] == 128:
+                p["PACK"] = min(p["PACK"], 2)
+            # All batch sizes share the general CV implementation.
+        self.quantize = quant_entry.compile(runtime=self.runtime, **quant_parameters)
+        self.gemm = gemm_entry.compile(runtime=self.quantize.runtime, **p)
+        qshape = (batches, m, k) if batched else (m, k)
+        sshape = (batches, k // self.group_size, m) if batched else (k // self.group_size, m)
+        if scratch is None:
+            q = torch.empty(qshape, device=activation.device, dtype=torch.int8)
+            scale = torch.empty(sshape, device=activation.device, dtype=torch.float16)
+        else:
+            q, scale = scratch
+            if tuple(q.shape) != qshape or tuple(scale.shape) != sshape:
+                raise ValueError("quantization scratch shape differs")
+        output_shape = (m, batches, n) if batched else (m, n)
+        if out is None:
+            out = torch.empty(output_shape, device=activation.device, dtype=torch.bfloat16)
+        if tuple(out.shape) != output_shape or out.dtype != torch.bfloat16:
+            raise ValueError("output must match the BF16 result shape")
         quant = self.quantize.bind(activation, q, scale)
         gemm = self.gemm.bind(q, weight, scale, weight_scales, out)
         return PreparedW8A8(activation, q, scale, out, quant, gemm)

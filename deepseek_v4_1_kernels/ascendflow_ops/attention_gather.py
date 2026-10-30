@@ -7,11 +7,11 @@ NEG_INF = float("-inf")
 
 @N.inline
 def query_metadata(cu_seqlens_q, seqused_ori_kv, ori_topk_length, token, B, WINDOW):
-    # upper_bound(Cu, token)-1, including empty requests. The constexpr span
-    # halves on each expansion; only ceil(log2(B)) GM loads survive.
+    # upper_bound(Cu, token)-1, including empty requests. B is a runtime
+    # dimension; only ceil(log2(B)) iterations read GM, the rest skip the load.
     batch = 0
     span = B
-    for step in N.unroll(32):
+    for step in N.serial(32):
         if span > 1:
             half = span // 2
             candidate = N.min(B - 1, batch + half)

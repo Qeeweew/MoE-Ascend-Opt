@@ -46,7 +46,7 @@ class EngramOps:
         """Read history without modifying it; return INT64 [2,T,24] layer-major.
 
         ids INT32[T], positions INT64[T], cu INT32[B+1], slots INT32[B],
-        history INT32[S,8] (first3 oldest-first, last5 zero padding), active INT32[T].
+        history INT32[S,3] (oldest-first), active INT32[T].
         Unique live slots, valid monotonic cu and consecutive per-request positions
         are caller contracts. Each hash uses only its request's accepted history.
         """
@@ -55,8 +55,8 @@ class EngramOps:
         _tensor(positions, torch.int64, (rows,), self.device, "positions")
         _tensor(cu, torch.int32, (batch + 1,), self.device, "cu")
         _tensor(slots, torch.int32, (batch,), self.device, "slots")
-        if history.ndim != 2 or history.shape[1] != 8:
-            raise ValueError("history must be padded [slots,8], first3 oldest-first")
+        if history.ndim != 2 or history.shape[1] != 3:
+            raise ValueError("history must be [slots,3], oldest-first")
         _tensor(history, torch.int32, history.shape, self.device, "history")
         _tensor(active, torch.int32, (rows,), self.device, "active")
         if parameters.device != self.device:
@@ -98,15 +98,15 @@ class EngramOps:
 
         All hashes/readers must precede commit on this stream. Live slots must be
         distinct, and 0<=accepted[b]<=cu[b+1]-cu[b]. No host sync or .item().
-        Padded slots -1 are skipped. The five padding lanes are zeroed on writes.
+        Invalid slots -1 are skipped. Each commit writes exactly three INT32s.
         """
         rows, batch = ids.numel(), slots.numel()
         _tensor(ids, torch.int32, (rows,), self.device, "ids")
         _tensor(cu, torch.int32, (batch + 1,), self.device, "cu")
         _tensor(slots, torch.int32, (batch,), self.device, "slots")
         _tensor(accepted, torch.int32, (batch,), self.device, "accepted")
-        if history.ndim != 2 or history.shape[1] != 8:
-            raise ValueError("history must be padded [slots,8]")
+        if history.ndim != 2 or history.shape[1] != 3:
+            raise ValueError("history must be [slots,3]")
         _tensor(history, torch.int32, history.shape, self.device, "history")
         args = (ids, cu, slots, accepted, history)
         _disjoint((history,), args[:-1])

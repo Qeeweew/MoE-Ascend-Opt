@@ -14,11 +14,11 @@
 | clipped SwiGLU | `ascendflow_ops/elementwise.py:clipped_swiglu` | gate 仅上界 10，up 为 [-10,10]；FP32 稳定 sigmoid，最终写 BF16 |
 | interleaved RoPE / inverse RoPE | Ascend C 独立实现 | 当前DSL仍缺UB lane permutation；见[position_quant](position_quant.md)，不以此阻塞独立算子 |
 | C1/C2 compressor、cache epilogue、mHC | 已独立实现，见各自接口文档 | attention 调用方提供已经构造好的 KV/cache/indices；模型接线另行验收 |
-| DSpark draft 非因果 SWA | `ascendflow_ops/swa.py:draft_swa` | 与 C0 共用 sink softmax 和输出归一化；使用 gather 后的完整草稿块，未来 token 可见 |
+| DSpark draft 非因果 SWA | `ascendflow_ops/swa.py:draft_swa` | 直接读取分页 KV；完整草稿块未来 token 可见，无 GM window gather |
 
 普通与 draft SWA 保留两个编译入口和各自的 KV 读取策略：`swa_mla` 直接读取分页 KV，
-按 query 计算因果右边界；`draft_swa` 接收 `draft_window` 收集的连续窗口，按 request
-共享完整可见范围。公共数学步骤内联展开，窗口语义在编译时确定，不增加运行时分支。
+按 query 计算因果右边界；`draft_swa` 按 request 直接读取完整可见范围。
+公共数学步骤内联展开，窗口语义在编译时确定。
 两个入口各自使用直接的JIT定义。
 
 ## JIT接口与离线构建
@@ -32,10 +32,10 @@ from deepseek_v4_1_kernels.builders.ascendflow import build_operator
 build_operator("rms_norm", "build/rms", D=5120)  # eps=1e-20
 build_operator("rms_norm", "build/rms-hc", D=5120, EPS=1e-6)
 build_operator("clipped_swiglu", "build/swiglu", D=2304, CLAMP=10.0)
-build_operator("swa", "build/swa", B=1, T=6)
-build_operator("draft_swa", "build/draft_swa", B=1, T=6, S=256)
-build_operator("c1", "build/c1", B=1, T=6)
-build_operator("c2", "build/c2", B=1, T=6)
+build_operator("swa", "build/swa")
+build_operator("draft_swa", "build/draft_swa", S=256)
+build_operator("c1", "build/c1")
+build_operator("c2", "build/c2")
 ```
 
 每个构建分别受编译器的 **300 秒总进程组硬上限**保护，包含 Python、分析、ASC 和 CANN。
@@ -48,8 +48,8 @@ RMSNorm 当前实现 D<=8192，D>4096 时要求 128 对齐并分成两块 FP32 r
 这是向量 reduction 指令几何，不是 batch 限制；D=5120 使用 2×2560。
 group 数默认 40，对应目标机器 40 个 AIV，空任务不读输入。
 
-attention 的 B/T 与 head/tile 几何固定在 artifact 中；物理页数、两张页表的列数均为
-运行时维度。同一个 artifact 可改变 Cu、实际请求长度、页映射、indices 和窗口缩短值，
+attention 的 B/T、Cu 长度、物理页数和页表列数均为运行时维度；head/tile 几何固定。
+同一个 artifact 可改变请求数、query 行数、Cu、页映射、indices 和窗口缩短值，
 也可用于不同逻辑上下文/物理池容量。页表只读取选中位置，不再 DMA 整行，页表列数
 不要求 8 列对齐。构建参数只包含实际constexpr；容量不是构建参数。
 实际上下文长度不必对齐，可以为零。C0 的基础页大小为 128；C1 压缩页为 128，C2 为 64。
@@ -70,9 +70,9 @@ y = norm(x_bf16, gamma_bf16, out=y_bf16)
 swiglu = ClippedSwiGLU(runtime, dimension=2304)
 z = swiglu(gate_bf16, up_bf16, out=z_bf16)
 
-swa = WindowAttention(runtime, batch=1, tokens=6)
+swa = WindowAttention(runtime)
 o = swa(q, kv, table, cu, lengths, sinks, window_lengths, out=o)
-sparse = SparseAttention(runtime, batch=1, tokens=6, ratio=2)
+sparse = SparseAttention(runtime, ratio=2)
 o = sparse(
     q,
     kv,
@@ -90,7 +90,7 @@ o = sparse(
 )
 ```
 
-所有 Tensor 是逻辑 NPU 0 上连续 ND 张量；调用进程必须显式映射物理卡。
+所有 Tensor 是同一 NPU 上连续 ND 张量；测试进程显式映射物理卡到逻辑 0。
 RMSNorm/SwiGLU 输入为 `[M,D]`，gamma 为 `[D]`。attention 的 Tensor shape/dtype
 和完整因果合同见 AscendFlow `docs/operators/sparse-mla.md`。原始/压缩 KV 都同时充当 K/V；
 每 head 的 FP32 sink 仅贡献一次 softmax 分母；重复压缩索引保留重复贡献。空选中集合输出零。
@@ -107,6 +107,12 @@ stream warmup，提供稳定的输入/输出地址，更新内容后 replay；�
 runtime。当前 stream 和跨 stream 数据就绪关系仍由调用方负责。
 
 ## 验证与性能基线
+
+2026-10-30 动态版本覆盖 B1..8、T15/193/257、空 request，独立 FP32 oracle、
+更新输入 Graph、双侧 canary 和同二进制/同 workspace 共 90 项通过。
+真实 backend 的 8192/8191/8000/7001 等长度往返无 Q staging，workspace 不随
+shape 历史增长；实际 MQALayer 的 source/consumer、accepted-prefix verify 和 Graph 通过。
+下列性能为历史固定 B/T 版本的基线，不作为本次动态版本的性能资格。
 
 ```bash
 # 独立环境，使用物理4；运行器先检查全卡健康和本卡空闲
@@ -192,10 +198,10 @@ mHC浮点部分、dense/shared/wo_a和DSpark非因果窗口均已用AscendFlow�
 RoPE / INT8 quant和byte FP8解码暂用Ascend C。本文早期step=2拒绝证据仍是当前DSL边界，
 不是这些算子尚未交付。
 
-BF16分页draft gather使用`load_index`和`valid_rows`动态行数copy，
-直接处理页表、页边界与尾部。
-本次只补通用`store_index`以精确发布INT32/INT64有效长度，不通过FP32编码整数。
-GM→UB现已支持`valid_rows`，draft gather使用实际行数逐页DMA。
+Draft attention 使用 `load_index` 与 `valid_rows` 将分页 KV 的真实片段直接读入 L1，
+在本地初始化的 tile 上处理页边界和尾部；不再生成 GM window 或 visible 暂存张量。
+历史独立 gather 所需的 `store_index` 和 GM→UB `valid_rows` 属于通用编译器能力，
+其设备回归仍独立保留，不代表该旧算子继续用于生产。
 RMS scratch按32字节向上对齐，支持D128；rsqrt与SwiGLU reciprocal使用FP32 Newton修正。
 
 mHC 嵌套 raw UB 复用的同步缺陷现已在编译器修复，见 [mHC](mhc.md)。

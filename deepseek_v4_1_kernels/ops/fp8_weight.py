@@ -16,7 +16,6 @@ from pathlib import Path
 import torch
 import torch_npu  # noqa: F401
 
-from deepseek_v4_1_kernels.paths import native_library_path
 from deepseek_v4_1_kernels.runtime.native import load_library
 
 
@@ -34,39 +33,43 @@ def _bytes(tensor, kind):
 
 
 @cache
-def _tables():
-    codes = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
-    scales = torch.tensor([2.0 ** (i - 127) for i in range(255)] + [float("nan")])
-    with torch.npu.device(0):
-        lut = torch.cat([codes, scales]).to("npu:0")
-        groups = (torch.arange(128, dtype=torch.int32) // 32 * 4).to("npu:0")
+def _tables(device):
+    codes = torch.arange(256, dtype=torch.uint8, device="cpu").view(torch.float8_e4m3fn).float()
+    scales = torch.tensor([2.0 ** (i - 127) for i in range(255)] + [float("nan")], device="cpu")
+    with torch.npu.device(device):
+        lut = torch.cat([codes, scales]).to(device)
+        groups = (torch.arange(128, dtype=torch.int32, device="cpu") // 32 * 4).to(device)
         torch.npu.synchronize()
     return lut, groups
 
 
-def _validate_out(out, shape):
+def _validate_out(out, shape, device):
     if (
         out.shape != shape
         or out.dtype != torch.bfloat16
         or not out.is_contiguous()
-        or out.device.type != "npu"
-        or out.device.index != 0
+        or out.device != device
     ):
-        raise ValueError("output must be contiguous BF16 [N,K] on logical NPU-0")
+        raise ValueError(f"output must be contiguous BF16 [N,K] on {device}")
 
 
 class FP8Weight:
-    def __init__(self, library=None):
-        self.lib = load_library(native_library_path(library))
-        self.lut, self.groups = _tables()
+    def __init__(self, library=None, *, device=None):
+        self.lib = load_library(library)
+        self.device = torch.device("npu", torch.npu.current_device()) if device is None else torch.device(device)
+        if self.device.type != "npu":
+            raise ValueError("FP8 decoding requires a selected NPU")
+        if self.device.index is None:
+            self.device = torch.device("npu", torch.npu.current_device())
+        self.lut, self.groups = _tables(self.device)
         self.last_load = None
 
     def convert(self, codes, scales, *, out=None):
         """Asynchronous current-stream decode; inputs are raw compressed NPU data."""
         codes, scales = _bytes(codes, "codes"), _bytes(scales, "scales")
-        if any(t.device.type != "npu" or t.device.index != 0 for t in (codes, scales)):
+        if any(t.device != self.device for t in (codes, scales)):
             raise ValueError(
-                "convert inputs must be on logical NPU-0; use load_cpu for CPU data"
+                f"convert inputs must be on {self.device}; use load_cpu for CPU data"
             )
         rows, cols = codes.shape
         if scales.shape != ((rows + 31) // 32, (cols + 31) // 32):
@@ -78,7 +81,7 @@ class FP8Weight:
             if out is None
             else out
         )
-        _validate_out(out, codes.shape)
+        _validate_out(out, codes.shape, self.device)
         if out.numel():
             a, b = out.data_ptr(), out.data_ptr() + out.numel() * 2
             for source in (codes, scales):
@@ -88,7 +91,7 @@ class FP8Weight:
                         "FP8 weight output must not alias compressed inputs"
                     )
             jobs = ((rows + 31) // 32) * ((cols + 127) // 128)
-            with torch.npu.device(0):
+            with torch.npu.device(self.device):
                 self.lib.fp8_weight(
                     min(40, jobs),
                     codes,
@@ -116,11 +119,11 @@ class FP8Weight:
         if scales.shape != ((rows + 31) // 32, (cols + 31) // 32):
             raise ValueError("dense scales use 32x32 blocks, not Engram per-row groups")
         out = (
-            torch.empty((rows, cols), dtype=torch.bfloat16, device="npu:0")
+            torch.empty((rows, cols), dtype=torch.bfloat16, device=self.device)
             if out is None
             else out
         )
-        _validate_out(out, codes.shape)
+        _validate_out(out, codes.shape, self.device)
         if not out.numel():
             self.last_load = {
                 "rows": rows,
@@ -163,7 +166,7 @@ class FP8Weight:
             )
             chunks += 1
         # Startup lifetime boundary: mmap/CPU views can be released on return.
-        torch.npu.current_stream(0).synchronize()
+        torch.npu.current_stream(self.device).synchronize()
         self.last_load = {
             "rows": rows,
             "cols": cols,

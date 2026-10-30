@@ -2,7 +2,7 @@
 
 CPU: python -m unittest discover -s moe_ascend_npu/tests -p test_dsv41_prefill.py
 NPU: additionally set MOE_DSV41_TEST_NPU=1, MOE_DSV41_910B=1 and map one card.
-Requires prepare_dsv41.py --enable-decoder-swa-bounded-replay artifacts.
+AscendFlow operators use JIT; native components must be built before device tests.
 HTTP: --server-url http://127.0.0.1:31087 --report <result.json>
 Use --server-policy baseline to check a server with CED disabled.
 """
@@ -18,7 +18,6 @@ from unittest.mock import patch
 import torch
 
 from moe_ascend_npu.patches.dsv41_prefill import WindowCoverage, validate_ced_config
-from scripts.prepare_dsv41 import ced_token_buckets
 
 
 MODEL = Path(os.environ.get("MOE_DSV41_MODEL", "/mnt/models/DeepSeek-V4.1-Flash-1017"))
@@ -58,11 +57,6 @@ class Contracts(unittest.TestCase):
                 validate_ced_config(invalid)
         config.kv_source_layer_ids = [2, 8, 14, 20, 24]
         self.assertEqual(validate_ced_config(config), 25)
-
-    def test_deployment_buckets_have_no_fixed_batch_limit(self):
-        self.assertEqual(ced_token_buckets(8), [128, 256, 512, 1024])
-        self.assertEqual(ced_token_buckets(9), [128, 256, 512, 1024, 1152])
-        self.assertEqual(ced_token_buckets(128), [128, 256, 512, 1024, 2048, 4096, 8192])
 
     def test_physical_coverage_and_internal_splits(self):
         coverage = WindowCoverage(2048)
@@ -169,7 +163,7 @@ class CEDNPU(unittest.TestCase):
             torch.testing.assert_close(tail.late_layer_tail.token_indices.cpu(), torch.tensor(expected))
             torch.testing.assert_close(tail.cu[:len(cu)].cpu(), torch.tensor(cu, dtype=torch.int32))
             torch.testing.assert_close(tail.window[:len(expected), 0].cpu(), torch.tensor(floors, dtype=torch.int32))
-            self.assertLessEqual(tail.t, 1024)
+            self.assertLessEqual(tail.rows, 1024)
             torch.testing.assert_close(tail.lengths.cpu(), full.lengths.cpu())
             torch.testing.assert_close(tail.cmp_lengths[1].cpu(), full.cmp_lengths[1].cpu())
             original_fields = {name: getattr(fb, name) for name in ("input_ids", "positions", "out_cache_loc", "extend_seq_lens_cpu")}
@@ -323,7 +317,7 @@ class CEDNPU(unittest.TestCase):
                 for param in index.parameters():
                     param.normal_(0, .01)
             layer = SimpleNamespace(layer_id=number, compress_ratio=1, compressor=None, indexer=index,
-                                    _dsv41_cos=cos.npu(), _dsv41_sin=sin.npu())
+                                    freqs_cis=torch.complex(cos, sin).npu())
             with torch.inference_mode():
                 raw_query = index.wq_b(low)[0].view(-1, 32, 128).cpu()
                 weights = (index.weights_proj(x)[0].float() * index.head_weight_scale).half().cpu()

@@ -48,20 +48,23 @@ def native_policy(k, n, *, policy="small", panel_k=None, block_n=None):
 class MXFP4SwiGLU:
     """FP16 [gate,up] -> FP16 activation; arithmetic stays in FP32 UB."""
 
-    def __init__(self, runtime=None, *, logical_d=V41.intermediate, limit=10.0):
-        from deepseek_v4_1_kernels.ascendflow_ops.elementwise import mxfp4_swiglu
+    def __init__(self, runtime=None, *, logical_d=V41.intermediate, limit=10.0, prefix=False):
+        from deepseek_v4_1_kernels.ascendflow_ops.elementwise import mxfp4_swiglu, mxfp4_swiglu_prefix
 
-        self.kernel = mxfp4_swiglu.compile(runtime=runtime, D=logical_d, CLAMP=limit)
+        entry = mxfp4_swiglu_prefix if prefix else mxfp4_swiglu
+        self.kernel = entry.compile(runtime=runtime, D=logical_d, CLAMP=limit)
+        self.prefix = prefix
         self.d = logical_d
         self.limit = float(limit)
 
-    def bind(self, gate_up, *, out):
-        return self.kernel.bind(GateUp=gate_up, Y=out)
+    def bind(self, gate_up, *, out, rows=None):
+        arguments = {"Rows": rows} if self.prefix else {}
+        return self.kernel.bind(GateUp=gate_up, Y=out, **arguments)
 
-    def __call__(self, gate_up, *, out=None):
+    def __call__(self, gate_up, *, out=None, rows=None):
         if out is None:
             out = gate_up.new_empty((gate_up.shape[0], self.d))
-        self.kernel(GateUp=gate_up, Y=out)
+        self.bind(gate_up, out=out, rows=rows)()
         return out
 
 
@@ -71,7 +74,7 @@ class MXFP4GroupedGemm:
     P/S2 are the plain GEMM's v2 packed payloads stacked on the expert axis.
     GroupList is device int64 cumulative exclusive ends, without a leading 0.
     The caller guarantees 0 <= ends[0] <= ... <= ends[-1] <= capacity.
-    Empty experts are skipped; unused output capacity is zero. No host readback,
+    Empty experts are skipped; unused output capacity is untouched. No host readback,
     implicit packing, dtype conversion or communication occurs at launch.
     """
 
@@ -156,15 +159,17 @@ class MXFP4LocalExperts:
                 gate_up.kernel.runtime,
                 logical_d=down.k,
                 limit=self.limit,
+                prefix=True,
             )
-        if activation_op.d != down.k or activation_op.limit != self.limit:
+        if activation_op.d != down.k or activation_op.limit != self.limit or not activation_op.prefix:
             raise ValueError("activation geometry/clamp differs from the local experts")
         self.activation_op = activation_op
 
     def bind(self, x, routing, *, gate_up, activation, out):
         """Bind two GEMMs and one activation to caller-owned stable buffers."""
         gate = self.gate_up.bind(x, *self.gate_up_weight, routing, out=gate_up)
-        activate = self.activation_op.bind(gate_up, out=activation)
+        rows = routing[1:2] if self.gate_up.uses_metadata else routing[-1:]
+        activate = self.activation_op.bind(gate_up, out=activation, rows=rows)
         down = self.down.bind(activation, *self.down_weight, routing, out=out)
 
         def invoke():

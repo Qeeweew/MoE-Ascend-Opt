@@ -48,7 +48,9 @@ down约42→10.5–10.9ms。该计时仅为单专家repack，不含模型I/O、N
 metadata header 为 `[active,total_rows,status,1]`，随后 `active` 条记录为
 `[expert,begin,rows,0]`；未使用记录无定义，消费者只读取活跃前缀。
 表只依赖实际路由，与 K/N、BM/BN无关，gate/up 和 down 共用一表。
-`out[total_rows:capacity]` 清零。M动态、无固定 batch 上限，不做 host 路由读回。
+`out[total_rows:capacity]` 保持原值，消费者不得读取未使用尾部。
+LocalExperts 的 SwiGLU 直接读取设备上的 total_rows，只访问有效前缀。
+M动态、无固定 batch 上限，不做 host 路由读回，也不为未使用尾部提交 Cube 清零。
 
 ```python
 routing = router.grouped(logits_fp32, correction_bias, valid_rows=live)
@@ -182,7 +184,10 @@ ASCEND_RT_VISIBLE_DEVICES=1 ASCEND_DEVICE_ID=0 OPENBLAS_NUM_THREADS=1 \
 旧本地EP/TP串联23项通过。普通路由130项及top-k60项与原Graph/视觉bias回归通过。
 这些历史结果不替代本轮原生K/N产物的重新验收。
 
-### TP8 原生形状验收
+### 历史 TP8 原生形状验收
+
+以下计时早于本次无效容量清理。当前版本已通过数值与Graph检查，但尚未重新
+计时；删除尾部清零和改用prefix激活后，不能直接沿用这些性能资格。
 
 旧640/512存储宽度链路及其17.3%结果已撤回：两侧共同padding的逐专家基线
 不满足原生shape要求，不能作为本实现的性能资格。原始实验数据仅保留在忽略目录。

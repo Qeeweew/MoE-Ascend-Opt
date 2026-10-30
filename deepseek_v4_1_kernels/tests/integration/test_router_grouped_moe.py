@@ -209,8 +209,12 @@ def run(args):
                                 graph.replay()
                                 stream.synchronize()
                                 expected = reference(source, kw["ids_out"], wha, whb)
+                                valid_rows = count * k
                                 torch.testing.assert_close(
-                                    actual.cpu(), expected, rtol=0.008, atol=0.004
+                                    actual[:valid_rows].cpu(),
+                                    expected[:valid_rows],
+                                    rtol=0.008,
+                                    atol=0.004,
                                 )
                                 records.append(
                                     {
@@ -241,6 +245,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--physical", required=True, type=int)
     parser.add_argument("--library-dir", required=True, type=Path)
-    parser.add_argument("--artifact", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     run(parser.parse_args())

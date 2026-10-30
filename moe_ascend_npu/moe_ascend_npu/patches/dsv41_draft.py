@@ -35,10 +35,10 @@ class DSV41DraftBackend(AttentionBackend):
         self.pool = runner.token_to_kv_pool
         self.req_pool = runner.req_to_token_pool
         self.token_to_kv_pool, self.req_to_token_pool = self.pool, self.req_pool
-        self.device = torch.device("npu:0")
+        self.device = torch.device("npu", torch.npu.current_device())
         self.runtime = default_runtime()
         self.position = PositionQuant(device=self.device)
-        self.capacity = int(os.environ.get("DSV41_DRAFT_BATCH_CAPACITY", "8"))
+        self.capacity = runner.server_args.max_running_requests
         self.window_capacity = int(os.environ.get("DSV41_DRAFT_WINDOW_CAPACITY", "256"))
         if (
             self.capacity < 1
@@ -75,10 +75,8 @@ class DSV41DraftBackend(AttentionBackend):
         requests = meta.requests[:batch]
         live = requests > 0
         cu = torch.arange(batch + 1, device=self.device, dtype=torch.int32) * block
-        meta.cu[: batch + 1].copy_(cu)
-        meta.cu[batch + 1 :].fill_(meta.rows)
-        meta.lengths.zero_()
-        meta.lengths[:batch].copy_((meta.prefix[:batch] + block).int() * live.int())
+        meta.cu.copy_(cu)
+        meta.lengths.copy_((meta.prefix + block).int() * live.int())
         meta.routed_rows.copy_((live.int().sum() * block).reshape(1))
         token_table = self.req_pool.req_to_token
         page_indices = (
@@ -88,45 +86,37 @@ class DSV41DraftBackend(AttentionBackend):
             token_table.view(-1).index_select(0, page_indices.flatten()).view(batch, -1)
         )
         pages = (self.pool.translate_loc_from_full_to_swa(full.long()) // 128).int()
-        meta.table.zero_()
-        meta.table[:batch].copy_(torch.where(live[:, None], pages, 0))
+        meta.table.copy_(torch.where(live[:, None], pages, 0))
         valid = (meta.full_slots >= 0) & live.repeat_interleave(block)
         translated = self.pool.translate_loc_from_full_to_swa(
             meta.full_slots.clamp_min(0)
         )
         meta.slots.copy_(torch.where(valid, translated, -1))
 
-    def _bucket(self, rows):
-        from deepseek_v4_1_kernels.ops import DraftAttention, DraftWindow
+    def _bucket(self, batch, rows):
+        from deepseek_v4_1_kernels.ops import DraftAttention
 
-        if rows not in self.buckets:
+        key = (batch, rows)
+        if key not in self.buckets:
 
             def empty(shape, dtype):
                 return torch.zeros(shape, dtype=dtype, device=self.device)
 
-            self.buckets[rows] = SimpleNamespace(
-                cu=empty((self.capacity + 1,), torch.int32),
-                lengths=empty((self.capacity,), torch.int32),
-                table=empty((self.capacity, self.max_seq // 128), torch.int32),
+            self.buckets[key] = SimpleNamespace(
+                cu=empty((batch + 1,), torch.int32),
+                lengths=empty((batch,), torch.int32),
+                table=empty((batch, self.max_seq // 128), torch.int32),
                 slots=empty((rows,), torch.int64),
                 full_slots=empty((rows,), torch.int64),
-                requests=empty((self.capacity,), torch.int64),
-                prefix=empty((self.capacity,), torch.int64),
+                requests=empty((batch,), torch.int64),
+                prefix=empty((batch,), torch.int64),
                 routed_rows=empty((1,), torch.int32),
-                gather=DraftWindow(
-                    self.runtime,
-                    self.capacity,
-                    capacity=self.window_capacity,
-                    device=self.device,
-                ),
                 attention=DraftAttention(
                     self.runtime,
-                    batch=self.capacity,
-                    tokens=rows,
                     capacity=self.window_capacity,
                 ),
             )
-        return self.buckets[rows]
+        return self.buckets[key]
 
     def init_forward_metadata_out_graph(self, fb, in_capture=False):
         if fb.forward_mode.is_idle():
@@ -134,7 +124,7 @@ class DSV41DraftBackend(AttentionBackend):
         batch, rows = fb.batch_size, fb.input_ids.numel()
         if batch > self.capacity:
             raise RuntimeError(
-                f"set DSV41_DRAFT_BATCH_CAPACITY>={batch}; current configured capacity is {self.capacity}"
+                f"draft batch {batch} exceeds max_running_requests={self.capacity}"
             )
         if batch <= 0 or rows % batch:
             raise ValueError("DSpark draft rows must form complete per-request blocks")
@@ -155,7 +145,7 @@ class DSV41DraftBackend(AttentionBackend):
             raise ValueError(
                 "DSpark draft cache locations do not cover real query rows"
             )
-        meta = self._bucket(rows)
+        meta = self._bucket(batch, rows)
         meta.batch, meta.block, meta.rows = batch, block, rows
         meta.requests.zero_()
         meta.prefix.zero_()
@@ -180,11 +170,9 @@ class DSV41DraftBackend(AttentionBackend):
 
     def forward(self, q, k, v, layer, forward_batch, *, attn_sink, **kwargs):
         meta = self.forward_metadata
-        window, visible = meta.gather.gather(
-            self.pool.get_swa_buffer(layer.layer_id), meta.table, meta.cu, meta.lengths
-        )
         return meta.attention(
-            q.contiguous(), window, meta.cu, visible, attn_sink.contiguous()
+            q, self.pool.get_swa_buffer(layer.layer_id), meta.table,
+            meta.cu, meta.lengths, attn_sink.contiguous()
         )
 
 
@@ -246,6 +234,9 @@ def load_draft_weights(model, weights):
         raise ValueError(f"missing V4.1 DSpark weights: {sorted(missing)[:12]}")
     for stage in model.stages:
         stage.refresh_mhc_norm_weight_cache()
+    from moe_ascend_npu.patches.dsv41_projection import compact_rope_storage
+
+    compact_rope_storage(model)
     logger.info(
         "Loaded %d native V4.1 DSpark parameters, 3 stages, E128/top3", len(loaded)
     )
@@ -274,7 +265,6 @@ def apply():
     if not enabled():
         return
     from sglang.srt.configs.model_config import ModelConfig
-    from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
     from sglang.srt.layers.attention import attention_registry
     from sglang.srt.models import deepseek_v4_dspark as module
 
@@ -284,7 +274,7 @@ def apply():
     _register_backend(attention_registry)
     if getattr(cls.load_weights, "_dsv41_native_draft", False):
         return
-    original_load, original_init = cls.load_weights, attn.__init__
+    original_load = cls.load_weights
     original_attention = attn.forward
     original_inject = cls.write_target_hidden_kv
     original_config = ModelConfig._config_draft_model
@@ -319,17 +309,11 @@ def apply():
             return load_draft_weights(model, weights)
         return original_load(model, weights)
 
-    @wraps(original_init)
-    def init(self, *args, **kwargs):
-        original_init(self, *args, **kwargs)
-        if self.is_dsv41:
-            cos, sin = Dsv4NpuRoPE.for_freqs(self.freqs_cis)._contig_real_imag()
-            self.register_buffer("_dsv41_cos", cos, persistent=False)
-            self.register_buffer("_dsv41_sin", sin, persistent=False)
-
     def rotate(self, x, positions, *, inverse=False):
-        op = position_operator()
-        trig = op.gather_cos_sin(self._dsv41_cos, self._dsv41_sin, positions.long())
+        op = position_operator(x.device)
+        from moe_ascend_npu.patches.dsv41_projection import gather_rope
+
+        trig = gather_rope(self.freqs_cis, positions.long())
         return op.rope(x.contiguous(), trig.cos, trig.sin, inverse=inverse)
 
     @wraps(original_attention)
@@ -387,7 +371,7 @@ def apply():
                 "V4.1 draft injection requires aligned hidden, positions and SWA locations"
             )
         main = model.project_target_hidden(main_hidden)
-        op = position_operator()
+        op = position_operator(main.device)
         for stage in model.stages:
             layer = stage.self_attn
             kv = rotate(layer, layer.kv_norm(layer.wkv(main)[0]), positions)
@@ -400,7 +384,6 @@ def apply():
     cls.uses_own_vocab_modules = False
     cls.load_weights = load
     cls.write_target_hidden_kv = inject
-    attn.__init__ = init
     attn.forward = forward
     logger.info(
         "V4.1 DSpark native mtp loader and BF16 noncausal draft backend installed"

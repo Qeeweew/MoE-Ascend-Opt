@@ -17,6 +17,57 @@ from moe_ascend_npu.patches.dsv41_weights import enabled
 logger = logging.getLogger(__name__)
 
 
+def gather_rope(freqs_cis, positions):
+    """Gather from CUDA's compact complex64 table without full-length copies."""
+    from deepseek_v4_1_kernels.ops.position_quant import RopeTables
+
+    table = torch.view_as_real(freqs_cis).flatten(-2)
+    valid = (positions >= 0) & (positions < table.shape[0])
+    rows = table.index_select(0, positions.clamp(0, table.shape[0] - 1))
+    cos = torch.where(valid[:, None], rows[:, 0::2], 1.0).contiguous()
+    sin = torch.where(valid[:, None], rows[:, 1::2], 0.0).contiguous()
+    return RopeTables(cos, sin, valid.int(), None)
+
+
+def prime_rope(attentions, forward_batch, positions):
+    memo = {}
+    for attn in attentions:
+        key = id(attn.freqs_cis)
+        if key not in memo:
+            memo[key] = (positions, gather_rope(attn.freqs_cis, positions.long()))
+    forward_batch._dsv41_rope_memo = memo
+
+
+def compact_rope_storage(model):
+    """Drop NPU adapter/legacy full-table copies after model construction."""
+    from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
+
+    before = torch.npu.memory_allocated()
+    seen = set()
+    for module in model.modules():
+        freqs = getattr(module, "freqs_cis", None)
+        if not isinstance(freqs, torch.Tensor) or freqs.device.type != "npu":
+            continue
+        seen.add(freqs.untyped_storage().data_ptr())
+        owner = getattr(module, "rotary_emb", None)
+        if owner is not None:
+            for name in tuple(owner._buffers):
+                if "cos_sin_cache" in name or name.startswith("_npu_interleaved_rope_"):
+                    delattr(owner, name)
+            for name in ("cos_cached_total", "sin_cached_total"):
+                if hasattr(owner, name):
+                    setattr(owner, name, None)
+        cached = Dsv4NpuRoPE._instances.get(id(freqs))
+        if cached is not None:
+            cached._real_imag = None
+            cached._tables.clear()
+        for name in ("_dsv41_cos", "_dsv41_sin"):
+            if name in module._buffers:
+                delattr(module, name)
+    logger.info("V4.1 compact RoPE: %d shared frequency tables; released %.3f GiB full-table copies",
+                len(seen), (before - torch.npu.memory_allocated()) / 2**30)
+
+
 @cache
 def compressor_projection():
     from deepseek_v4_1_kernels.ops import DenseProjection
@@ -32,10 +83,10 @@ def wo_a_operator():
 
 
 @cache
-def position_operator():
+def position_operator(device):
     from deepseek_v4_1_kernels.ops import PositionQuant
 
-    return PositionQuant(device="npu:0")
+    return PositionQuant(device=device)
 
 
 def prepare_compressor(module):
@@ -84,9 +135,14 @@ def apply():
     original_post_load = DeepseekV4ForCausalLM.post_load_weights
     original_rotary = Dsv4NpuRoPE.apply_rotary_mul_inplace
     original_rope_positions = MQALayer._get_npu_rope_position_cache
+    deepseek_v4.prime_rope_cos_sin = prime_rope
 
     @wraps(original_wo_a)
     def wo_a(o, weight, *args, **kwargs):
+        if enabled() and weight.dtype == torch.int8:
+            from moe_ascend_npu.patches.dsv41_w8a8 import project_wo_a
+
+            return project_wo_a(o, weight)
         if (
             enabled()
             and o.device.type == "npu"
@@ -105,7 +161,13 @@ def apply():
         if enabled() and self.is_dsv41 and positions.device.type == "npu":
             # V4.1's GPU reference reads FP32 complex frequencies. BF16
             # activation storage does not imply truncating the trig tables.
-            dtype = torch.float32
+            memo = getattr(forward_batch, "_dsv41_rope_memo", {})
+            entry = memo.get(id(self.freqs_cis))
+            trig = (entry[1] if entry is not None and entry[0] is positions else
+                    gather_rope(self.freqs_cis, positions.long()))
+            cos = trig.cos.repeat_interleave(2, dim=-1).view(-1, 1, 1, 64)
+            sin = trig.sin.repeat_interleave(2, dim=-1).view(-1, 1, 1, 64)
+            return cos, -sin if inverse else sin
         return original_rope_positions(self, forward_batch, positions, dtype, inverse)
 
     @wraps(original_rotary)
@@ -121,7 +183,7 @@ def apply():
         # getter retains FP32 table precision before the BF16 output rounding.
         cos = cos4.reshape(rows, 64)[:, ::2].float().contiguous()
         sin = sin4.reshape(rows, 64)[:, ::2].float().contiguous()
-        op = position_operator()
+        op = position_operator(q_rope.device)
         for value in (q_rope, kv_rope):
             if value is None:
                 continue
@@ -248,6 +310,7 @@ def apply():
                     and module.norm.weight.device.type == "npu"
                 ):
                     prepare_compressor(module)
+            compact_rope_storage(model)
         return result
 
     prepare._dsv41_910b_projection = True

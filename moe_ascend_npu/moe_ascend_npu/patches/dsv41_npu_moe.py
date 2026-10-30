@@ -1,0 +1,368 @@
+"""Resident rank-INT4 experts for V4.1: attention DP, routed-expert NPU TP.
+
+The official decoder owns the DP gather/scatter and TP completion. This module
+owns bounded checkpoint repacking, routing, local projections and token combine.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from functools import cache, wraps
+
+import torch
+from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
+
+logger = logging.getLogger(__name__)
+
+
+@cache
+def live_dp_counts(device, ranks):
+    """Stable real-row counts, separate from the padded collective sizes."""
+    if torch.npu.is_current_stream_capturing():
+        raise RuntimeError("prepare DP row counts before Graph capture")
+    return torch.ones(ranks, dtype=torch.int64, device=device)
+
+
+@cache
+def projections(experts, hidden, width, policy):
+    from ascendflow.runtime.torch import default_runtime
+
+    from deepseek_v4_1_kernels.ops import MXFP4GroupedGemm
+    from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import native_policy
+
+    runtime = default_runtime()
+    result, packing = [], []
+    for k, n in ((hidden, 2 * width), (width, hidden)):
+        params = native_policy(k, n, policy=policy)
+        result.append(MXFP4GroupedGemm(runtime, logical_k=k, logical_n=n, experts=experts, policy=policy, metadata=True))
+        packing.append((params["PANEL_K"], min(params["BN"], 128)))
+    return tuple(result), tuple(packing)
+
+
+@cache
+def activation(width):
+    from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import MXFP4SwiGLU
+
+    return MXFP4SwiGLU(logical_d=width, prefix=True)
+
+
+@cache
+def weight_packer(k, n, panel_k, block_n, device):
+    from deepseek_v4_1_kernels.ops import MXFP4WeightPacker
+
+    return MXFP4WeightPacker(k, n, panel_k=panel_k, block_n=block_n, device=device)
+
+
+class ResidentMXFP4Method(FusedMoEMethodBase):
+    fuse_routed_scaling_factor_in_topk = True
+
+    def create_weights(
+        self,
+        layer,
+        num_experts,
+        hidden_size,
+        intermediate_size_per_partition,
+        params_dtype,
+        **attrs,
+    ):
+        if (
+            layer.moe_ep_size != 1
+            or layer.num_fused_shared_experts
+            or attrs.get("with_bias", False)
+        ):
+            raise ValueError(
+                "resident V4.1 MXFP4 requires EP1, separate shared experts and no bias"
+            )
+        self.e, self.h, self.i = (
+            num_experts,
+            hidden_size,
+            intermediate_size_per_partition,
+        )
+        self.global_i = attrs["moe_intermediate_size"]
+        self.rank, self.tp = layer.moe_tp_rank, layer.moe_tp_size
+        if self.global_i != self.tp * self.i or self.i % 32 or self.h % 64:
+            raise ValueError(
+                "resident expert TP must preserve group32 scales and fractal columns"
+            )
+        self.device = torch.device("npu", torch.npu.current_device())
+        self.loaded = [[False] * 6 for _ in range(self.e)]
+        self.pending, self.pending_expert = {}, None
+        self.locals = {}
+        # Only compressed final payloads persist. The loader consumes one raw
+        # expert at a time and never retains an unpacked weight tensor.
+        for name, shape, dtype in (
+            ("af_p13", (self.e, self.h * 2 * self.i // 8), torch.int32),
+            ("af_s13", (self.e, self.h * 2 * self.i // 32), torch.float16),
+            ("af_p2", (self.e, self.h * self.i // 8), torch.int32),
+            ("af_s2", (self.e, self.h * self.i // 32), torch.float16),
+        ):
+            layer.register_buffer(
+                name,
+                torch.empty(shape, dtype=dtype, device=self.device),
+                persistent=False,
+            )
+        for name in (
+            "w13_weight",
+            "w13_weight_scale_inv",
+            "w2_weight",
+            "w2_weight_scale_inv",
+        ):
+            param = torch.nn.Parameter(
+                torch.empty((0,), dtype=torch.uint8, device="cpu"), requires_grad=False
+            )
+            param.weight_loader = self.weight_loader
+            layer.register_parameter(name, param)
+        self.layer = layer
+        _, self.packing = projections(self.e, self.h, self.i, "small")
+        if projections(self.e, self.h, self.i, "large")[1] != self.packing:
+            raise ValueError(
+                "small/large resident projections must share packed layouts"
+            )
+
+    def create_moe_runner(self, layer, moe_runner_config):
+        if (
+            not moe_runner_config.is_gated
+            or moe_runner_config.activation != "silu"
+            or moe_runner_config.apply_router_weight_on_input
+        ):
+            raise ValueError("resident MXFP4 requires output-weighted gated SiLU")
+        self.limit = float(moe_runner_config.swiglu_limit)
+        self.runner = None
+
+    def weight_loader(
+        self, param, loaded_weight, weight_name, shard_id, expert_id, **kwargs
+    ):
+        if (
+            shard_id not in ("w1", "w3", "w2")
+            or not 0 <= expert_id < self.e
+            or loaded_weight.element_size() != 1
+        ):
+            raise ValueError("invalid resident MXFP4 checkpoint projection")
+        scale = "scale" in weight_name
+        projection = {"w1": 0, "w3": 1, "w2": 2}[shard_id]
+        slot = 2 * projection + int(scale)
+        if (
+            self.pending_expert not in (None, expert_id)
+            or self.loaded[expert_id][slot]
+            or slot in self.pending
+        ):
+            raise ValueError(
+                "resident MXFP4 requires complete, unique expert-major checkpoint input"
+            )
+        raw = loaded_weight.view(torch.uint8)
+        if raw.device.type != "cpu":
+            raise ValueError("load raw MXFP4 bytes directly from the CPU checkpoint")
+        expected = (
+            (self.global_i, self.h // (32 if scale else 2))
+            if projection < 2
+            else (self.h, self.global_i // (32 if scale else 2))
+        )
+        if tuple(raw.shape) != expected:
+            raise ValueError(
+                f"MXFP4 {shard_id} source shape {tuple(raw.shape)} != {expected}"
+            )
+        lo, hi = self.rank * self.i, (self.rank + 1) * self.i
+        shard = (
+            raw[lo:hi]
+            if projection < 2
+            else raw[:, lo // (32 if scale else 2) : hi // (32 if scale else 2)]
+        )
+        self.pending_expert = expert_id
+        self.pending[slot] = shard.contiguous()
+        if len(self.pending) == 6:
+            c = torch.cat((self.pending[0], self.pending[2]))
+            s = torch.cat((self.pending[1], self.pending[3]))
+            for pair, k, n, target, packing in (
+                (
+                    (c, s),
+                    self.h,
+                    2 * self.i,
+                    (self.layer.af_p13, self.layer.af_s13),
+                    self.packing[0],
+                ),
+                (
+                    (self.pending[4], self.pending[5]),
+                    self.i,
+                    self.h,
+                    (self.layer.af_p2, self.layer.af_s2),
+                    self.packing[1],
+                ),
+            ):
+                converter = weight_packer(k, n, *packing, self.device)
+                converter.load_cpu(
+                    *pair, packed=target[0][expert_id], s2=target[1][expert_id]
+                )
+            self.loaded[expert_id] = [True] * 6
+            self.pending.clear()
+            self.pending_expert = None
+            if self.rank == 0 and (expert_id + 1) % 128 == 0:
+                logger.info(
+                    "Resident MXFP4 checkpoint: layer %d, experts %d/%d loaded",
+                    self.layer.layer_id,
+                    expert_id + 1,
+                    self.e,
+                )
+        return True
+
+    def process_weights_after_loading(self, layer):
+        from deepseek_v4_1_kernels.ops import MXFP4LocalExperts
+
+        if self.pending or not all(all(parts) for parts in self.loaded):
+            raise RuntimeError("incomplete resident MXFP4 expert weights")
+        for policy in ("small", "large"):
+            (up, down), _ = projections(self.e, self.h, self.i, policy)
+            self.locals[policy] = MXFP4LocalExperts(
+                up,
+                down,
+                (layer.af_p13, layer.af_s13),
+                (layer.af_p2, layer.af_s2),
+                limit=self.limit,
+                activation_op=activation(self.i),
+            )
+        logger.info(
+            "Resident MXFP4 layer %s: rank %d/%d, %d experts, H%d/J%d, %.3f GiB compressed NPU weights",
+            layer.layer_id,
+            self.rank,
+            self.tp,
+            self.e,
+            self.h,
+            self.i,
+            sum(
+                getattr(layer, n).numel() * getattr(layer, n).element_size()
+                for n in ("af_p13", "af_s13", "af_p2", "af_s2")
+            )
+            / 2**30,
+        )
+
+    def apply(self, layer, dispatch_output):
+        raise RuntimeError("resident MXFP4 uses the V4.1 native routing entry")
+
+    def routed(self, x, routing):
+        if x.shape[0] == 0:
+            return torch.empty_like(x)
+        from deepseek_v4_1_kernels.ops.mxfp4_routes import MXFP4Routes
+
+        if not hasattr(self, "routes"):
+            self.routes = MXFP4Routes(device=x.device)
+        sorted_x, inverse = self.routes.gather(x, routing)
+        policy = "large" if sorted_x.shape[0] >= self.e * 128 else "small"
+        values = self.locals[policy](sorted_x, routing.metadata)
+        return self.routes.combine(values, inverse, routing)
+
+
+def apply():
+    if os.environ.get("MOE_DSV41_NPU_EXPERTS") != "1":
+        return
+    from sglang.srt.layers.moe.utils import post_experts_all_reduce
+    from sglang.srt.models.deepseek_v2 import DeepseekV2MoE, MoEOutput
+
+    original = DeepseekV2MoE.forward
+    if getattr(original, "_dsv41_resident_mxfp4", False):
+        return
+
+    @wraps(original)
+    def forward(
+        self,
+        hidden_states,
+        forward_batch=None,
+        gemm_output_zero_allocator=None,
+        input_ids=None,
+        input_ids_global=None,
+        skip_shared_experts=False,
+        return_moe_output=False,
+    ):
+        method = self.experts.quant_method
+        if not isinstance(method, ResidentMXFP4Method):
+            return original(
+                self,
+                hidden_states,
+                forward_batch,
+                gemm_output_zero_allocator,
+                input_ids,
+                input_ids_global,
+                skip_shared_experts,
+                return_moe_output,
+            )
+        from sglang.srt.runtime_context import get_parallel
+
+        from deepseek_v4_1_kernels.ops import Router
+
+        if self._enable_a2a_moe or self.is_hash or self.moe_ep_size != 1:
+            raise ValueError(
+                "resident V4.1 supports TP experts without EP/hash routing"
+            )
+        if not hasattr(self, "_dsv41_resident_router"):
+            self._dsv41_resident_router = Router(device=hidden_states.device)
+        logits = self.gate(hidden_states, gemm_output_zero_allocator).float()
+        alternate = getattr(self.gate, "e_score_correction_bias_vl", None)
+        image_mask = None
+        if alternate is not None and input_ids_global is not None:
+            image_mask = (
+                (input_ids_global.reshape(-1) == self.config.image_token_id)
+                .int()
+                .contiguous()
+            )
+        parallel = get_parallel()
+        valid = (
+            forward_batch.moe_num_token_non_padded()
+            if forward_batch is not None and parallel.attn_dp_size == 1
+            else None
+        )
+        dp_args = {}
+        if (
+            forward_batch is not None
+            and parallel.attn_dp_size > 1
+            and forward_batch.dp_padding_mode.is_max_len()
+        ):
+            from sglang.srt.layers.dp_attention import _DpGatheredBufferWrapper
+
+            counts = live_dp_counts(hidden_states.device, parallel.attn_dp_size)
+            stride = _DpGatheredBufferWrapper.get_local_dp_buffer_len()
+            if stride * counts.numel() != hidden_states.shape[0]:
+                raise ValueError(
+                    f"resident TP MoE DP chunks: stride={stride}, ranks={counts.numel()}, "
+                    f"rows={hidden_states.shape[0]}"
+                )
+            dp_args = {"dp_counts": counts, "dp_stride": stride}
+        routing = self._dsv41_resident_router.grouped(
+            logits,
+            self.gate.e_score_correction_bias,
+            factor=self.routed_scaling_factor,
+            valid_rows=valid.reshape(1) if valid is not None else None,
+            alternate_bias=alternate if image_mask is not None else None,
+            image_mask=image_mask,
+            **dp_args,
+        )
+        routed = method.routed(hidden_states, routing)
+        shared = (
+            self._forward_shared_experts(hidden_states, gemm_output_zero_allocator)
+            if (
+                not skip_shared_experts
+                and hasattr(self, "shared_experts")
+                and hidden_states.shape[0]
+            )
+            else None
+        )
+        if return_moe_output:
+            return MoEOutput(
+                routed,
+                shared,
+                self.experts,
+                self.routed_scaling_factor,
+                self._shared_expert_tp1,
+            )
+        if shared is not None and not self._shared_expert_tp1:
+            routed = routed + shared
+        if self.reduce_results:
+            routed = post_experts_all_reduce(routed)
+        if (
+            shared is not None
+            and self._shared_expert_tp1
+            and self._adds_replicated_output()
+        ):
+            routed = routed + shared
+        return routed
+
+    forward._dsv41_resident_mxfp4 = True
+    DeepseekV2MoE.forward = forward

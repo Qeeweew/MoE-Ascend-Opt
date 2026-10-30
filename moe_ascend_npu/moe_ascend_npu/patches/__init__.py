@@ -73,6 +73,9 @@ def apply_patches():
         dsv41_dspark.apply()
         dsv41_graph.apply()
         dsv41_prefill.apply()
+        if os.environ.get("MOE_DSV41_NPU_EXPERTS") == "1":
+            from moe_ascend_npu.patches import dsv41_npu_moe
+            dsv41_npu_moe.apply()
     logger.info("moe_ascend_npu: all SGLang monkey patches applied.")
 
 

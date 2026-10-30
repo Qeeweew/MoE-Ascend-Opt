@@ -9,7 +9,7 @@ from __future__ import annotations
 from ascendflow import jit
 from ascendflow import language as N
 
-from deepseek_v4_1_kernels.ascendflow_ops.attention_gather import query_metadata
+from deepseek_v4_1_kernels.ascendflow_ops.attention_gather import copy_window_pages, query_metadata
 from deepseek_v4_1_kernels.ascendflow_ops.sparse_attention import pv_tile, qk_tiles
 
 NEG_INF = float("-inf")
@@ -74,24 +74,25 @@ def swa_mla(
     q: N.Tensor((T, H, D), N.bf16),
     kv: N.Tensor((BLOCKS, 128, 1, D), N.bf16),
     block_table: N.Tensor((B, TABLE_PAGES), N.i32),
-    cu_seqlens_q: N.Tensor((B + 1,), N.i32),
+    cu_seqlens_q: N.Tensor((CU,), N.i32),
     seqused_kv: N.Tensor((B,), N.i32),
     window_lengths: N.Tensor((T, 1), N.i32),
     sinks: N.Tensor((H,), N.f32),
     attention_out: N.Tensor((T, H, D), N.bf16, access="write", write_disjoint=True),
     BLOCKS: N.i64,
     TABLE_PAGES: N.i64,
-    B: N.constexpr = 1,
-    T: N.constexpr = 6,
+    CU: N.i64(minimum=2),
+    B: N.i64(minimum=1),
+    T: N.i64(minimum=1),
     H: N.constexpr = 64,
     D: N.constexpr = 512,
     GROUPS: N.constexpr = 20,
     SCALE: N.constexpr = 0.04419417382415922,
 ):
-    with N.Kernel(N.min(GROUPS, T * (H // 64)), kind="mixed") as group:
-        assert B > 0 and T > 0 and H % 64 == 0, "nonempty full-head TND tiles"
+    with N.Kernel(GROUPS, kind="mixed") as group:
+        assert H % 64 == 0, "complete head tiles"
         assert D % 256 == 0 and SCALE > 0.0, "window geometry"
-        WORKERS = N.min(GROUPS, T * (H // 64))
+        WORKERS = GROUPS
         Score = N.alloc_workspace((WORKERS, 2, 64, 128), N.f32, name="Score")
         P = N.alloc_workspace((WORKERS, 2, 64, 128), N.bf16, name="P")
         PV = N.alloc_workspace((WORKERS, 2, 64, D), N.f32, name="PV")
@@ -128,7 +129,7 @@ def swa_mla(
         l1 = (q1, kv1, resident)
         l0 = (a0, b0, c0)
         for task in N.Dataflow(
-            N.ceildiv(T * (H // 64) - group, WORKERS),
+            N.ceildiv(N.max(0, T * (H // 64) - group), WORKERS),
             issue_order={"cube": ("pv", "qk"), "vector": ("softmax", "finish")},
         ):
             owner = group + task * WORKERS
@@ -203,10 +204,10 @@ def swa_mla(
 
 
 @N.inline
-def draft_metadata(cu, counts, token, B):
+def draft_metadata(cu, lengths, token, B, COLUMNS, S):
     batch = 0
     span = B
-    for step in N.unroll(32):
+    for step in N.serial(32):
         if span > 1:
             half = span // 2
             candidate = N.min(B - 1, batch + half)
@@ -216,28 +217,33 @@ def draft_metadata(cu, counts, token, B):
             span = span - half
     begin = N.load_index(cu[batch : batch + 1])
     end = N.load_index(cu[batch + 1 : batch + 2])
-    count = N.load_index(counts[batch, :1])
-    visible = N.max(0, count)
-    if token < begin or token >= end:
+    length = N.load_index(lengths[batch : batch + 1])
+    count = end - begin
+    first = N.max(0, length - count - 128)
+    visible = N.max(0, length - first)
+    if token < begin or token >= end or length < count or visible > S or length > COLUMNS * 128:
         visible = 0
-    return batch, visible
+    return batch, first, visible
 
 
 @N.inline
-def draft_qk(q1, kv, score, a1, a0, b0, c0, batch, S, D):
+def draft_qk(q1, kv, table, score, a1, a0, b0, c0, batch, first, visible, COLUMNS, S, D):
     for part in N.unroll(D // 128):
         N.copy(q1[:, part * 128 : (part + 1) * 128], a0.slot(part))
     for tile in N.serial(S // 128):
         for panel in N.Pipelined(D // 256, issue_order=("load", "operand", "dot")):
             d = panel * 256
             with N.Stage(0, name="load"):
-                loaded = N.copy(
-                    kv[batch, tile * 128 : (tile + 1) * 128, d : d + 256], a1.at(panel)
+                rows = N.min(128, N.max(0, visible - tile * 128))
+                copy_window_pages(
+                    kv, table, a1.at(panel), batch=batch,
+                    length=first + tile * 128 + rows, visible=rows, feature=d,
+                    PAGE=128, C=256, TABLE_PAGES=COLUMNS,
                 )
             with N.Stage(1, name="operand"):
                 for part in N.unroll(2):
                     N.copy(
-                        loaded[:, part * 128 : (part + 1) * 128],
+                        a1.at(panel)[:, part * 128 : (part + 1) * 128],
                         b0.slot(part),
                         transpose=True,
                     )
@@ -253,19 +259,22 @@ def draft_qk(q1, kv, score, a1, a0, b0, c0, batch, S, D):
 
 
 @N.inline
-def draft_pv(kv, p, products, p1, v1, a0, b0, c0, batch, S, D):
+def draft_pv(kv, table, p, products, p1, v1, a0, b0, c0, batch, first, visible, COLUMNS, S, D):
     for column in N.serial(D // 256):
         d = column * 256
         for tile in N.Pipelined(S // 128, issue_order=("load", "operand", "dot")):
             with N.Stage(0, name="load"):
                 pp = N.copy(p[:, tile * 128 : (tile + 1) * 128], p1.at(tile))
-                vv = N.copy(
-                    kv[batch, tile * 128 : (tile + 1) * 128, d : d + 256], v1.at(tile)
+                rows = N.min(128, N.max(0, visible - tile * 128))
+                copy_window_pages(
+                    kv, table, v1.at(tile), batch=batch,
+                    length=first + tile * 128 + rows, visible=rows, feature=d,
+                    PAGE=128, C=256, TABLE_PAGES=COLUMNS,
                 )
             with N.Stage(1, name="operand"):
                 N.copy(pp, a0.at(tile))
                 for part in N.unroll(2):
-                    N.copy(vv[:, part * 128 : (part + 1) * 128], b0.slot(part))
+                    N.copy(v1.at(tile)[:, part * 128 : (part + 1) * 128], b0.slot(part))
             with N.Stage(2, name="dot"):
                 for part in N.unroll(2):
                     N.matmul(
@@ -280,21 +289,25 @@ def draft_pv(kv, p, products, p1, v1, a0, b0, c0, batch, S, D):
 @jit(disjoint_external=True)
 def draft_swa(
     q: N.Tensor((T, 64, 512), N.bf16),
-    window: N.Tensor((B, S, 512), N.bf16),
-    cu: N.Tensor((B + 1,), N.i32),
-    visible_counts: N.Tensor((B, 8), N.i32),
+    kv: N.Tensor((PAGES, 128, 1, 512), N.bf16),
+    table: N.Tensor((B, COLUMNS), N.i32),
+    cu: N.Tensor((CU,), N.i32),
+    lengths: N.Tensor((B,), N.i32),
     sinks: N.Tensor((64,), N.f32),
     out: N.Tensor((T, 64, 512), N.bf16, access="write", write_disjoint=True),
-    B: N.constexpr = 1,
-    T: N.constexpr = 6,
+    PAGES: N.i64(minimum=1),
+    COLUMNS: N.i64(minimum=1),
+    CU: N.i64(minimum=2),
+    B: N.i64(minimum=1),
+    T: N.i64(minimum=1),
     S: N.constexpr = 256,
     GROUPS: N.constexpr = 20,
 ):
-    with N.Kernel(N.min(GROUPS, T), kind="mixed") as group:
-        assert B > 0 and T > 0 and S > 0 and S % 128 == 0, (
+    with N.Kernel(GROUPS, kind="mixed") as group:
+        assert S > 0 and S % 128 == 0, (
             "complete DSpark window panels"
         )
-        WORKERS = N.min(GROUPS, T)
+        WORKERS = GROUPS
         Score = N.alloc_workspace((WORKERS, 2, 64, S), N.f32, name="Score")
         P = N.alloc_workspace((WORKERS, 2, 64, S), N.bf16, name="P")
         PV = N.alloc_workspace((WORKERS, 2, 64, 512), N.f32, name="PV")
@@ -322,19 +335,23 @@ def draft_swa(
         refine = N.alloc_ub((8,), N.f32)
         ones = N.alloc_ub((8,), N.f32)
         update_broadcast = N.alloc_ub((8, 8), N.f32)
+        with N.Cube():
+            for bank in N.unroll(2):
+                N.fill(kv1.slot(bank), 0.0)
         with N.Vector():
             N.fill(ones, 1.0)
         for task in N.Dataflow(
-            N.ceildiv(T - group, WORKERS),
+            N.ceildiv(N.max(0, T - group), WORKERS),
             issue_order={"cube": ("pv", "qk"), "vector": ("softmax", "finish")},
         ):
             token = group + task * WORKERS
             with N.Cube(), N.Stage(0, name="qk"):
-                batch, visible = draft_metadata(cu, visible_counts, token, B)
+                batch, first, visible = draft_metadata(cu, lengths, token, B, COLUMNS, S)
                 N.copy(q[token, :, :], q1)
-                draft_qk(q1, window, scores.at(task), kv1, a0, b0, c0, batch, S, 512)
+                draft_qk(q1, kv, table, scores.at(task), kv1, a0, b0, c0,
+                         batch, first, visible, COLUMNS, S, 512)
             with N.Vector() as sid, N.Stage(1, name="softmax"):
-                batch, visible = draft_metadata(cu, visible_counts, token, B)
+                batch, first, visible = draft_metadata(cu, lengths, token, B, COLUMNS, S)
                 window_softmax(
                     scores.at(task),
                     probabilities.at(task),
@@ -348,9 +365,10 @@ def draft_swa(
                     0.04419417382415922,
                 )
             with N.Cube(), N.Stage(1, name="pv"):
-                batch, visible = draft_metadata(cu, visible_counts, token, B)
+                batch, first, visible = draft_metadata(cu, lengths, token, B, COLUMNS, S)
                 draft_pv(
-                    window,
+                    kv,
+                    table,
                     probabilities.at(task),
                     products.at(task),
                     p1,
@@ -359,6 +377,9 @@ def draft_swa(
                     b0,
                     c0,
                     batch,
+                    first,
+                    visible,
+                    COLUMNS,
                     S,
                     512,
                 )

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import torch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from moe_ascend_npu.patches.dsv41_projection import gather_rope
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +33,7 @@ class DSV41AttentionBackend(AttentionBackend):
         self.req_to_token_pool = self.req_pool
         self.device = torch.device(runner.device)
         if self.device.index is None:
-            self.device = torch.device("npu", 0)
+            self.device = torch.device("npu", torch.npu.current_device())
         self.data_type = self.kv_cache_dtype = torch.bfloat16
         self.runtime = default_runtime()
         self.position = PositionQuant(device=self.device)
@@ -44,18 +45,8 @@ class DSV41AttentionBackend(AttentionBackend):
         chunk = args.chunked_prefill_size
         if self.batch_capacity is None or chunk is None or min(self.batch_capacity, chunk) <= 0:
             raise ValueError("V4.1 attention requires explicit positive max_running_requests and chunked_prefill_size")
-        draft_block = args.speculative_dspark_block_size or 0
-        tokens = {(draft_block + 1) * b for b in range(1, self.batch_capacity + 1)}
-        tokens.update((128, chunk, min(self.batch_capacity * 128, chunk)))
-        tail = 128
-        while tail <= min(self.batch_capacity * 128, chunk):
-            tokens.add(tail)
-            tail *= 2
-        self.shapes = [(self.batch_capacity, t) for t in sorted(tokens)]
         self.buckets = {}
         self.operators = {}
-        self.prefill_q = None
-        self.prefill_tail_q = None
         self.sources = {}
         self.request_prefixes = {}
         self.pool.register_request_state_owner(self)
@@ -98,40 +89,28 @@ class DSV41AttentionBackend(AttentionBackend):
         key = (batch, rows, decode)
         if key in self.buckets:
             return self.buckets[key]
-        available = [(b, t) for b, t in self.shapes if b >= batch and t >= rows]
-        if not available:
-            raise RuntimeError(
-                f"query exceeds configured V4.1 attention capacity for B={batch}, T={rows}"
-            )
-        b, t = min(available, key=lambda x: (x[1] * x[0], x[1], x[0]))
-        if decode == "tail" and t > 2 * max(128, rows):
-            raise RuntimeError(
-                f"CED tail B={batch}, T={rows} exceeds configured tail geometry T={t}"
-            )
+        if min(batch, rows) <= 0 or max(batch, rows) >= 2**31:
+            raise ValueError("attention requires positive INT32 request/token counts")
         eager = decode is False or decode == "tail"
         if eager:
-            # Prefill runs eagerly. Retaining every actual (B, rows) shape
-            # duplicates the 8192-token bucket and its QLI buffers indefinitely.
-            # Decode/verify metadata owns captured addresses and stays pinned.
+            # Keep one eager metadata generation. Decode/verify metadata owns
+            # captured addresses and stays pinned; kernels are shared below.
             for old_key in tuple(self.buckets):
                 if old_key[2] == decode:
                     old = self.buckets.pop(old_key)
                     if self.forward_metadata is old:
                         self.forward_metadata = None
                     del old
-        shape = (b, t)
-        if shape not in self.operators:
-            # Like CUDA's backend-owned prefill workspace, JIT operators
-            # must survive metadata changes. Recreating them also recreates AF
-            # arenas that TorchRuntime retains until shutdown.
-            self.operators[shape] = SimpleNamespace(
-                swa=WindowAttention(self.runtime, batch=b, tokens=t),
+        window_reuse = batch == 1
+        if window_reuse not in self.operators:
+            self.operators[window_reuse] = SimpleNamespace(
+                swa=WindowAttention(self.runtime),
                 sparse={
-                    r: SparseAttention(self.runtime, batch=b, tokens=t, ratio=r)
+                    r: SparseAttention(self.runtime, ratio=r, window_reuse=window_reuse)
                     for r in (1, 2)
                 },
             )
-        operators = self.operators[shape]
+        operators = self.operators[window_reuse]
 
         def empty(shape, dtype):
             return torch.zeros(shape, dtype=dtype, device=self.device)
@@ -139,27 +118,22 @@ class DSV41AttentionBackend(AttentionBackend):
         meta = SimpleNamespace(
             batch=batch,
             rows=rows,
-            b=b,
-            t=t,
-            eager_prefill=eager,
-            tail_prefill=decode == "tail",
-            cu=empty((b + 1,), torch.int32),
-            lengths=empty((b,), torch.int32),
+            cu=empty((batch + 1,), torch.int32),
+            lengths=empty((batch,), torch.int32),
             requests=empty((batch,), torch.int32),
             accepted=empty((batch,), torch.int32),
-            table=empty((b, self.max_seq // 128), torch.int32),
-            compressed_table=empty((b, self.max_seq // 128), torch.int32),
-            cmp_lengths={r: empty((b,), torch.int32) for r in (1, 2)},
-            residual={r: empty((b,), torch.int32) for r in (1, 2)},
+            table=empty((batch, self.max_seq // 128), torch.int32),
+            compressed_table=empty((batch, self.max_seq // 128), torch.int32),
+            cmp_lengths={r: empty((batch,), torch.int32) for r in (1, 2)},
+            residual={r: empty((batch,), torch.int32) for r in (1, 2)},
             indices={
-                r: torch.full((t, 1, 512), -1, dtype=torch.int32, device=self.device)
+                r: torch.full((rows, 1, 512), -1, dtype=torch.int32, device=self.device)
                 for r in (1, 2)
             },
-            window=empty((t, 1), torch.int32),
+            window=empty((rows, 1), torch.int32),
             swa_slots=empty((rows,), torch.int64),
             full_slots=empty((rows,), torch.int64),
             starts=empty((batch,), torch.int64),
-            q=None,
             swa=operators.swa,
             sparse=operators.sparse,
             plans={},
@@ -167,8 +141,7 @@ class DSV41AttentionBackend(AttentionBackend):
             candidates=None,
             late_layer_tail=None,
         )
-        # QLI uses actual rows and requests. AF may pad its query grid; padded
-        # rows have separate output storage and are never returned to the model.
+        # QLI and attention use the same exact request and query extents.
         cu = torch.tensor([0] * batch + [rows], dtype=torch.int32, device="cpu")
         lengths = torch.full((batch,), rows, dtype=torch.int32, device="cpu")
         pages = torch.zeros(
@@ -263,18 +236,8 @@ class DSV41AttentionBackend(AttentionBackend):
             self.pool.translate_loc_from_full_to_swa(full_pages.long()) // 128
         ).int()
 
-        def pad(x, n):
-            return torch.cat(
-                (
-                    x,
-                    torch.zeros(
-                        (n - x.shape[0], *x.shape[1:]), dtype=x.dtype, device=x.device
-                    ),
-                )
-            )
-
-        meta.cu.copy_(torch.cat((cu, cu[-1:].expand(meta.b - batch))))
-        meta.lengths.copy_(pad(lengths, meta.b))
+        meta.cu.copy_(cu)
+        meta.lengths.copy_(lengths)
         # NPU req pool reserves row zero for Graph padding. Give every padded
         # request a private state slot, and never commit its fabricated query.
         dummy = requests == 0
@@ -304,15 +267,27 @@ class DSV41AttentionBackend(AttentionBackend):
         meta.starts.copy_(
             lengths.long() - torch.tensor(counts, dtype=torch.int64, device="cpu")
         )
-        meta.table.copy_(pad(swa_pages, meta.b))
-        meta.compressed_table.copy_(pad(pages, meta.b))
-        meta.full_slots.copy_(fb.out_cache_loc[:rows].long())
-        meta.swa_slots.copy_(
-            self.pool.translate_loc_from_full_to_swa(fb.out_cache_loc[:rows].long())
-        )
+        meta.table.copy_(swa_pages)
+        meta.compressed_table.copy_(pages)
+        # Replay views use captured query buffers but retain the runtime's
+        # unpadded cache locations. An idle DP rank therefore has no locations.
+        # Keep dummy queries in the collective without letting them write KV.
+        slots = fb.out_cache_loc.long()
+        slot_rows = slots.numel()
+        if slot_rows > rows:
+            raise ValueError("V4.1 cache locations exceed captured query rows")
+        meta.full_slots.fill_(-1)
+        meta.swa_slots.fill_(-1)
+        if slot_rows:
+            live = torch.repeat_interleave(
+                ~dummy, torch.tensor(counts, dtype=torch.int64, device="cpu")
+            )[:slot_rows].to(self.device)
+            meta.full_slots[:slot_rows].copy_(torch.where(live, slots, -1))
+            translated = self.pool.translate_loc_from_full_to_swa(slots)
+            meta.swa_slots[:slot_rows].copy_(torch.where(live, translated, -1))
         for r in (1, 2):
-            meta.cmp_lengths[r].copy_(pad(lengths // r, meta.b))
-            meta.residual[r].copy_(pad(lengths % r, meta.b))
+            meta.cmp_lengths[r].copy_(lengths // r)
+            meta.residual[r].copy_(lengths % r)
         self.forward_metadata = meta
         if self.ced_enabled:
             # CPU coverage bookkeeping happens outside decode/verify capture.
@@ -337,11 +312,10 @@ class DSV41AttentionBackend(AttentionBackend):
             .cumsum(0)
             .int()
         )
-        tail.cu.copy_(torch.cat((tail_cu, tail_cu[-1:].expand(tail.b - tail.batch))))
+        tail.cu.copy_(tail_cu)
         for name in ("lengths", "table", "compressed_table"):
             target = getattr(tail, name)
-            target.zero_()
-            target[: full.batch].copy_(getattr(full, name)[: full.batch])
+            target.copy_(getattr(full, name))
         tail.requests.copy_(full.requests)
         tail.accepted.copy_(torch.tensor(tail_counts, dtype=torch.int32, device="cpu"))
         tail.accepted.masked_fill_(full.accepted == 0, 0)
@@ -484,9 +458,7 @@ class DSV41AttentionBackend(AttentionBackend):
             )
             completion, rope_positions, _status = source.commit(prepared, meta.accepted)
             slots = torch.where(completion >= 0, meta.full_slots // r, -1).long()
-            trig = self.position.gather_cos_sin(
-                layer._dsv41_cos, layer._dsv41_sin, rope_positions
-            )
+            trig = gather_rope(layer.freqs_cis, rope_positions)
             if layer.indexer is not None and layer.indexer.owns_k:
                 index = layer.indexer
                 key = index.k_norm(index.wk(prepared.latent))
@@ -510,9 +482,7 @@ class DSV41AttentionBackend(AttentionBackend):
             index = layer.indexer
             q, _ = index.wq_b(q_lora)
             q = q.view(-1, 32, 128).contiguous()
-            trig = self.position.gather_cos_sin(
-                layer._dsv41_cos, layer._dsv41_sin, positions.long()
-            )
+            trig = gather_rope(layer.freqs_cis, positions.long())
             codes, qscale = self.position.quantize_query(q, cos=trig.cos, sin=trig.sin)
             weight, _ = index.weights_proj(x)
             weight = (weight.float() * index.head_weight_scale).half().contiguous()
@@ -534,24 +504,9 @@ class DSV41AttentionBackend(AttentionBackend):
         self, q, k, v, layer, forward_batch, *, compress_ratio, attn_sink, **kwargs
     ):
         m = self.forward_metadata
-        if q.shape[0] == m.t:
-            query = q.contiguous()
-        else:
-            # Only padded query grids need staging. A full 8192-token input
-            # already has the artifact's shape; copying it wastes 512 MiB.
-            if m.q is None:
-                if m.eager_prefill:
-                    name = "prefill_tail_q" if m.tail_prefill else "prefill_q"
-                    staging = getattr(self, name)
-                    if staging is None or staging.shape[0] < m.t:
-                        staging = q.new_empty((m.t, 64, 512))
-                        setattr(self, name, staging)
-                    m.q = staging[: m.t]
-                else:
-                    m.q = q.new_empty((m.t, 64, 512))
-                m.q.zero_()
-            m.q[: q.shape[0]].copy_(q)
-            query = m.q
+        if q.shape[0] != m.rows:
+            raise ValueError("attention Q rows must match the runtime metadata")
+        query = q
         cache = self.pool.get_swa_buffer(layer.layer_id)
         sinks = attn_sink.contiguous()
         if compress_ratio == 0:
@@ -572,7 +527,7 @@ class DSV41AttentionBackend(AttentionBackend):
                 m.window,
                 sinks,
             )
-        return out[: q.shape[0]]
+        return out
 
 
 def apply():
@@ -590,20 +545,4 @@ def apply():
 
     create._dsv41_910b = True
     attention_registry.ATTENTION_BACKENDS["dsv4"] = create
-    init = MQALayer.__init__
-
-    def init_layer(self, *args, **kwargs):
-        init(self, *args, **kwargs)
-        if self.is_dsv41:
-            # Complex frequency tables are load-time constants. No NPU complex
-            # gathers or fake FP4 rounding are used on the BF16 cache path.
-            from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
-
-            cos, sin = Dsv4NpuRoPE.for_freqs(
-                self.freqs_cis, self.rotary_emb
-            )._contig_real_imag()
-            self.register_buffer("_dsv41_cos", cos, persistent=False)
-            self.register_buffer("_dsv41_sin", sin, persistent=False)
-
-    MQALayer.__init__ = init_layer
     logger.info("V4.1 910B BF16 attention / INT8 Indexer backend installed")

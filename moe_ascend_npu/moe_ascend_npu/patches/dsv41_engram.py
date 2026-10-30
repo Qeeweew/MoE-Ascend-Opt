@@ -27,12 +27,37 @@ def _ops(device):
 class _CompressedHostTable:
     layout = "per_rank"
 
-    def __init__(self, rows, device):
+    def __init__(self, rows, device, *, group=None, layer_id=0):
         from deepseek_v4_1_kernels.ops import EngramTable, HostBuffer
 
-        self.codes = HostBuffer((rows, 256), device=device)
+        self.group = group
+        self.layout = "shared" if group is not None else "per_rank"
+        self.inodes = None
+        if group is None:
+            self.codes = HostBuffer((rows, 256), device=device)
+        else:
+            fds, owner = [], None
+            try:
+                if group.rank_in_group == 0:
+                    for suffix, width in (("codes", 256), ("scales", 8)):
+                        fd = os.memfd_create(f"dsv41-engram-{layer_id}-{suffix}", os.MFD_CLOEXEC)
+                        fds.append(fd)
+                        os.ftruncate(fd, rows * width)
+                    owner = (os.getpid(), fds)
+                pid, originals = group.broadcast_object(owner, src=0)
+                if group.rank_in_group != 0:
+                    for fd in originals:
+                        fds.append(os.open(f"/proc/{pid}/fd/{fd}", os.O_RDWR))
+                self.inodes = tuple(os.fstat(fd).st_ino for fd in fds)
+                self.codes = HostBuffer.from_shared_fd(fds[0], (rows, 256), device=device)
+                self.scales = HostBuffer.from_shared_fd(fds[1], (rows, 8), device=device)
+                group.barrier()
+            finally:
+                for fd in fds:
+                    os.close(fd)
         try:
-            self.scales = HostBuffer((rows, 8), device=device)
+            if group is None:
+                self.scales = HostBuffer((rows, 8), device=device)
             self.operator = EngramTable(self.codes, self.scales, device=device)
         except BaseException:
             if hasattr(self, "scales"):
@@ -52,13 +77,16 @@ def _embedding_init(self, num_embeddings, dim, layer_id):
     from sglang.srt.runtime_context import get_parallel
 
     nn.Module.__init__(self)
-    if get_parallel().tp_size != 1:
-        raise ValueError("910B V4.1 Engram host integration requires model TP=1")
     if dim != 256:
         raise ValueError("V4.1 Engram requires 256-byte FP8 rows")
-    self.dim, self.tp_size = dim, 1
-    self.rows, self.row_start = num_embeddings, 0
-    self.host_table = _CompressedHostTable(num_embeddings, torch.npu.current_device())
+    parallel = get_parallel()
+    self.dim, self.tp_size = dim, parallel.tp_size
+    self.row_start = num_embeddings * parallel.tp_rank // self.tp_size
+    self.rows = num_embeddings * (parallel.tp_rank + 1) // self.tp_size - self.row_start
+    self.host_table = _CompressedHostTable(
+        num_embeddings, torch.npu.current_device(), layer_id=layer_id,
+        group=parallel.tp_group if self.tp_size > 1 else None,
+    )
     self.weight = nn.Parameter(
         self.host_table.codes.tensor.view(torch.float8_e4m3fn), requires_grad=False
     )
@@ -68,9 +96,10 @@ def _embedding_init(self, num_embeddings, dim, layer_id):
     self.weight.weight_loader = self._load_rows
     self.scale.weight_loader = self._load_rows
     logger.info(
-        "V4.1 layer %d Engram: registered %.3f GiB compressed host table",
+        "V4.1 layer %d Engram: %.3f GiB compressed host table, layout=%s, rank=%d/%d, inodes=%s",
         layer_id,
         num_embeddings * 264 / 2**30,
+        self.host_table.layout, parallel.tp_rank, self.tp_size, self.host_table.inodes,
     )
 
 
@@ -82,7 +111,8 @@ def _load_rows(self, param, loaded_weight):
             f"Engram table shape {tuple(loaded_weight.shape)} != {tuple(param.shape)}"
         )
     # copy_ across FP8 dtypes could convert values. This contract copies bytes.
-    param.data.view(torch.uint8).copy_(loaded_weight.contiguous().view(torch.uint8))
+    rows = slice(self.row_start, self.row_start + self.rows)
+    param.data[rows].view(torch.uint8).copy_(loaded_weight[rows].contiguous().view(torch.uint8))
     self.host_table.loaded.add("weight" if param is self.weight else "scale")
     self.host_table.dirty = True
 
@@ -90,6 +120,8 @@ def _load_rows(self, param, loaded_weight):
 def _finish_load(self, label):
     if self.host_table.loaded != {"weight", "scale"}:
         raise RuntimeError(f"incomplete Engram table {label}: {self.host_table.loaded}")
+    if self.host_table.group is not None:
+        self.host_table.group.barrier()
     self.host_table.dirty = False
 
 
@@ -106,11 +138,9 @@ def _init_history(self, num_req_slots, device):
     if device.index is None:
         device = torch.device("npu", torch.npu.current_device())
     self._dsv41_history = torch.zeros(
-        (num_req_slots + 1, 8), device=device, dtype=torch.int32
+        (num_req_slots + 1, 3), device=device, dtype=torch.int32
     )
-    # Preserve SGLang's public [slots,3] history contract. The native operator
-    # reads its padded backing; scheduler writes into this strided view.
-    self.history = self._dsv41_history[:, :3]
+    self.history = self._dsv41_history
     self.pad_row = num_req_slots
     self._dsv41_parameters = HashParameters(
         self.token_map.cpu(),

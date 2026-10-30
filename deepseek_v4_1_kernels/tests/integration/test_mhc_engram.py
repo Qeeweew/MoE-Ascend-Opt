@@ -376,7 +376,7 @@ def run_engram(runtime, options, records):
     packed_cpu, specification = sparse_projection_weight()
     packed = packed_cpu.npu()
     del packed_cpu
-    history = torch.zeros(3, 8, dtype=torch.int32)
+    history = torch.zeros(3, 3, dtype=torch.int32)
     history[:, :3] = torch.arange(9).reshape(3, 3) + 100
     cpu = engram_inputs(0, history)
     dev = {key: value.npu() for key, value in cpu.items()}
