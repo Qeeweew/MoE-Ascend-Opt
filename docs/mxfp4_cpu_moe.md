@@ -248,6 +248,30 @@ clamp 和路由加权。覆盖空 M、1..17/64/257/2051 行、CPU TP=1/2/4/8、
 
 ## 性能复现
 
+真实服务的 CPU callback 可用 `NANOVLLM_MXFP4_PROFILE=/absolute/path/prefix`
+显式开启测量，输出 `prefix.<pid>.csv`；默认关闭。每行记录实际活跃专家、有效路由、
+压缩权重字节数、CPU MoE 时间、NUMA/worker 数及主机单调时钟，Graph replay 同样记录。
+字节数为每次调用中每个活跃专家的三个压缩投影各计一次，包含单字节scale；
+不代表重复读取、cache miss 或实际DRAM流量。
+CPU时间包含INT8量化、路由整理、专家计算、SwiGLU和CPU规约，
+不含启动repack、NPU top-k、BF16输入转FP32、共享专家或D2H/H2D。
+CSV写入位于CPU计时之外，仍会影响端到端墙钟；精确性能对照应说明是否开启。
+
+使用同机流式客户端排除首token和并发请求的收尾阶段：
+
+```bash
+python scripts/benchmark_dsv41_decode.py --tokens 128 --rounds 3 \
+  --concurrency 1 2 4 8 --profile-prefix /absolute/path/prefix \
+  --output deepseek_v4_1_kernels/runs/decode/http.json
+```
+
+每个并发配置先预热一轮；所有请求greedy、`ignore_eos=true`，固定prompt组合。
+`--chat`使用官方V4.1编码器包装用户消息，`--prompt-offset 1`从解释类prompt开始，
+`--prompt-offset 2`从代码类prompt开始；裸文本短prompt与chat结果分开报告。
+CPU有效权重带宽按总权重字节数除以总CPU时间计算，另报告除以decode墙钟的值。
+CPU统计仅选择“最后一个请求收到首token”到“第一个请求生成结束”之间的完整callback；
+profile与客户端需位于同机，使用相同单调时钟。DSpark target和draft分别统计。
+
 ```bash
 g++ -O3 -std=c++17 -march=armv8.2-a+dotprod+fp16 -pthread -I Int8-gemm \
   Int8-gemm/mxfp4_gemm.cpp Int8-gemm/mxfp4_moe.cpp \

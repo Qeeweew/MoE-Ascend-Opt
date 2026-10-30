@@ -6,11 +6,13 @@
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <arm_neon.h>
 #include <cstdio>
+#include <cstdlib>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <unistd.h>
 
 namespace {
 struct Pinned {
@@ -57,6 +59,35 @@ int64_t now_ns() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// Opt-in measurements of the real callback path, including Graph replay.
+// One CSV per process; no device synchronization or input copies are added.
+// elapsed_ms is measured by the engine before logging and excludes transport.
+class CallbackProfile {
+    std::mutex mutex;
+    std::FILE* file = nullptr;
+public:
+    CallbackProfile() {
+        const char* prefix = std::getenv("NANOVLLM_MXFP4_PROFILE");
+        if (!prefix || !*prefix) return;
+        const auto path = std::string(prefix) + "." + std::to_string(getpid()) + ".csv";
+        file = std::fopen(path.c_str(), "w");
+        TORCH_CHECK(file, "cannot open MXFP4 callback profile: ", path);
+        std::fprintf(file, "start_ns,end_ns,engine,rows,topk,active_experts,routes,weight_bytes,cpu_ms,nodes,workers\n");
+        std::fflush(file);
+    }
+    ~CallbackProfile() { if (file) std::fclose(file); }
+    bool enabled() const { return file != nullptr; }
+    void record(const MXFP4MoEContext& ctx, int64_t start, int64_t end, const mxfp4::MoeStats& stats) {
+        std::lock_guard<std::mutex> lock(mutex);
+        std::fprintf(file, "%lld,%lld,%p,%d,%d,%d,%d,%zu,%.9f,%d,%d\n",
+                     static_cast<long long>(start), static_cast<long long>(end),
+                     static_cast<void*>(ctx.handle->engine.get()), ctx.m, ctx.topk,
+                     stats.active_experts, stats.routes, stats.streamed_weight_bytes,
+                     stats.elapsed_ms, stats.nodes, stats.active_threads);
+        std::fflush(file);
+    }
+};
+
 void compute_callback(void* pointer) noexcept {
     auto& ctx = *static_cast<MXFP4MoEContext*>(pointer);
     try {
@@ -72,8 +103,11 @@ void compute_callback(void* pointer) noexcept {
             }
             input = ctx.input_float.data();
         }
-        ctx.handle->engine->forward(ctx.m, ctx.topk, input, static_cast<const int32_t*>(ctx.ids.data),
-                                    static_cast<const float*>(ctx.weights.data), static_cast<float*>(ctx.output.data));
+        static CallbackProfile profile;
+        const int64_t begin = profile.enabled() ? now_ns() : 0;
+        const auto stats = ctx.handle->engine->forward(ctx.m, ctx.topk, input, static_cast<const int32_t*>(ctx.ids.data),
+                                                      static_cast<const float*>(ctx.weights.data), static_cast<float*>(ctx.output.data));
+        if (profile.enabled()) profile.record(ctx, begin, now_ns(), stats);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "MXFP4 MoE callback failed: %s\n", e.what());
         std::terminate();  // Never propagate an exception across the CANN C callback ABI.

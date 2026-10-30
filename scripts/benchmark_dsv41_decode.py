@@ -1,0 +1,186 @@
+"""Measure streaming decode and optionally summarize native CPU MoE CSVs.
+
+Run the server with NANOVLLM_MXFP4_PROFILE=/absolute/path/prefix, then pass
+--profile-prefix with that prefix. Client and server must share CLOCK_MONOTONIC.
+The steady interval starts after every request has received its first token
+and ends when the first request finishes, excluding prefill and the ragged tail.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import csv
+import json
+from pathlib import Path
+import statistics
+import threading
+import time
+import urllib.request
+
+
+PROMPTS = [
+    "The capital of France is",
+    "Explain how a CPU cache affects memory bandwidth, with a concrete example.",
+    "Write a Python function that merges two sorted lists. Explain its complexity.",
+    "Describe the difference between prefill and decode in language model inference.",
+    "What causes seasons on Earth? Give a clear explanation.",
+    "Explain why database indexes speed up lookups and slow down writes.",
+    "Give a step-by-step method for debugging a slow web service.",
+    "Explain matrix multiplication using a small numerical example.",
+]
+
+
+def request(url, path, body=None):
+    req = urllib.request.Request(
+        url + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=180) as response:
+        return json.load(response)
+
+
+def generate(url, text, tokens, barrier=None):
+    body = {
+        "text": text,
+        "stream": True,
+        "sampling_params": {
+            "temperature": 0,
+            "max_new_tokens": tokens,
+            "ignore_eos": True,
+        },
+    }
+    req = urllib.request.Request(
+        url + "/generate", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    if barrier is not None:
+        barrier.wait()
+    start = time.monotonic_ns()
+    events, final = [], None
+    with urllib.request.urlopen(req, timeout=300) as response:
+        for line in response:
+            if not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                break
+            final = json.loads(data)
+            assert "error" not in final, final
+            count = final.get("meta_info", {}).get("completion_tokens", 0)
+            if count and (not events or count > events[-1][1]):
+                events.append([time.monotonic_ns(), count])
+    assert final is not None and events, final
+    assert final["meta_info"]["completion_tokens"] == tokens, final
+    assert (final["meta_info"].get("finish_reason") or {}).get("type") != "abort", final
+    elapsed = (events[-1][0] - events[0][0]) / 1e9
+    return {
+        "start_ns": start, "events": events,
+        "ttft_ms": (events[0][0] - start) / 1e6,
+        "decode_tokens_per_second": (tokens - events[0][1]) / elapsed,
+        "tpot_ms": elapsed * 1000 / (tokens - events[0][1]),
+        "response": final,
+    }
+
+
+def summarize_profile(prefix, begin, end):
+    groups = {}
+    for path in prefix.parent.glob(prefix.name + ".*.csv"):
+        with path.open() as source:
+            for row in csv.DictReader(source):
+                if not (begin <= int(row["start_ns"]) and int(row["end_ns"]) <= end):
+                    continue
+                key = "target" if int(row["topk"]) == 6 else "draft"
+                groups.setdefault(key, []).append(row)
+    result = {}
+    for key, rows in groups.items():
+        cpu_ms = sum(float(row["cpu_ms"]) for row in rows)
+        weight_bytes = sum(int(row["weight_bytes"]) for row in rows)
+        routes = sum(int(row["routes"]) for row in rows)
+        unique = sum(int(row["active_experts"]) for row in rows)
+        result[key] = {
+            "calls": len(rows), "engines": len({row["engine"] for row in rows}),
+            "rows_histogram": dict(Counter(int(row["rows"]) for row in rows)),
+            "nodes": sorted({int(row["nodes"]) for row in rows}),
+            "workers": sorted({int(row["workers"]) for row in rows}),
+            "cpu_ms_sum": cpu_ms, "cpu_ms_per_call": cpu_ms / len(rows),
+            "cpu_ms_median": statistics.median(float(row["cpu_ms"]) for row in rows),
+            "cpu_ms_p90": sorted(float(row["cpu_ms"]) for row in rows)[int(.9 * (len(rows) - 1))],
+            "active_experts_per_call": unique / len(rows),
+            "routes_per_call": routes / len(rows),
+            "routes_per_unique_expert": routes / unique if unique else None,
+            "weight_bytes_sum": weight_bytes,
+            "effective_weight_GBps": weight_bytes / cpu_ms / 1e6,
+            "weight_GBps_over_wall": weight_bytes / (end - begin),
+            "cpu_fraction_of_wall": cpu_ms * 1e6 / (end - begin),
+        }
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", default="http://127.0.0.1:31086")
+    parser.add_argument("--concurrency", type=int, nargs="+", default=[1, 2, 4, 8])
+    parser.add_argument("--tokens", type=int, default=128)
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--prompt-offset", type=int, default=0)
+    parser.add_argument("--chat", action="store_true", help="Use the official V4.1 chat encoder")
+    parser.add_argument("--profile-prefix", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if args.tokens < 2 or args.rounds < 1 or any(n < 1 for n in args.concurrency):
+        parser.error("tokens >= 2, rounds >= 1 and positive concurrency are required")
+    report = {"server_info": request(args.url, "/server_info"),
+              "prompt_offset": args.prompt_offset, "chat": args.chat,
+              "tokens": args.tokens, "cases": []}
+    assert not report["server_info"].get("disable_cuda_graph", False)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+
+    def save():
+        args.output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+
+    save()
+    prompts = PROMPTS
+    if args.chat:
+        from sglang.srt.entrypoints.openai.encoding_dsv41 import encode_messages
+
+        prompts = [encode_messages([{"role": "user", "content": text}], thinking_mode="chat")
+                   for text in PROMPTS]
+    for concurrency in args.concurrency:
+        # Warm the exact prompt mix and batch size before measured requests.
+        for iteration in range(args.rounds + 1):
+            barrier = threading.Barrier(concurrency)
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                futures = [pool.submit(generate, args.url, prompts[(i + args.prompt_offset) % len(prompts)],
+                                       args.tokens, barrier) for i in range(concurrency)]
+                requests = [future.result() for future in futures]
+            begin = max(row["events"][0][0] for row in requests)
+            end = min(row["events"][-1][0] for row in requests)
+            assert end > begin, "no common steady decode interval"
+            completed = sum(
+                max(count for timestamp, count in row["events"] if timestamp <= end)
+                - max(count for timestamp, count in row["events"] if timestamp <= begin)
+                for row in requests
+            )
+            case = {
+                "concurrency": concurrency, "iteration": iteration, "warmup": iteration == 0,
+                "steady_start_ns": begin, "steady_end_ns": end,
+                "aggregate_decode_tokens_per_second": completed * 1e9 / (end - begin),
+                "per_request_decode_tokens_per_second": statistics.mean(row["decode_tokens_per_second"] for row in requests),
+                "per_request_tpot_ms": statistics.mean(row["tpot_ms"] for row in requests),
+                "requests": requests,
+            }
+            if args.profile_prefix:
+                case["cpu_moe"] = summarize_profile(args.profile_prefix, begin, end)
+                assert case["cpu_moe"].get("target", {}).get("calls", 0), "missing CPU profile"
+            report["cases"].append(case)
+            save()
+            print(json.dumps({k: v for k, v in case.items() if k != "requests"}), flush=True)
+    report["status"] = "passed"
+    save()
+
+
+if __name__ == "__main__":
+    main()
