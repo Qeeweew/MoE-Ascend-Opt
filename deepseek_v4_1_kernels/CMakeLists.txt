@@ -30,7 +30,7 @@ find_library(TORCH_NPU_LIBRARY torch_npu PATHS "${torch_npu_root}/lib" REQUIRED 
 find_library(FFI_LIBRARY ffi REQUIRED)
 find_library(NUMA_LIBRARY numa REQUIRED)
 
-set(DSV41_COMPONENTS "engram;qli;engram_ops;position_quant;compressor;mhc;router;ced;fp8_weight;dspark_schedule;mxfp4_prefill;mxfp4_metadata" CACHE STRING "Native components")
+set(DSV41_COMPONENTS "engram;qli;engram_ops;position_quant;compressor;router;ced;fp8_weight;dspark_schedule;mxfp4_prefill;mxfp4_metadata" CACHE STRING "Native components")
 set(device_sources)
 set(host_sources native/library.cpp extension/native_ops.cpp extension/routes.cpp extension/mxfp4_weight.cpp
   extension/host_memory.cpp extension/prefill.cpp)

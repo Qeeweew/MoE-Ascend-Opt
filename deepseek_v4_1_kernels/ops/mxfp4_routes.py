@@ -17,7 +17,7 @@ class MXFP4Routes(NativeOperator):
         super().__init__(device)
         self.library = load_library()
 
-    def gather(self, x, routing):
+    def gather(self, x, routing, *, out=None, inverse=None):
         self._check(x, torch.bfloat16, name="input")
         if x.ndim != 2 or routing.ids.ndim != 2 or routing.ids.shape[0] != x.shape[0]:
             raise ValueError("route gather requires matching token rows")
@@ -25,8 +25,19 @@ class MXFP4Routes(NativeOperator):
         k = routing.ids.shape[1]
         self._check(routing.order, torch.int64, (m * k,), "order")
         self._check(routing.metadata, torch.int64, name="metadata")
-        sorted_x = torch.empty((m * k, h), dtype=torch.float16, device=self.device)
-        inverse = torch.empty((m * k,), dtype=torch.int64, device=self.device)
+        sorted_x = (
+            torch.empty((m * k, h), dtype=torch.float16, device=self.device)
+            if out is None
+            else out
+        )
+        inverse = (
+            torch.empty((m * k,), dtype=torch.int64, device=self.device)
+            if inverse is None
+            else inverse
+        )
+        self._check(sorted_x, torch.float16, (m * k, h), "sorted input")
+        self._check(inverse, torch.int64, (m * k,), "inverse")
+        require_disjoint((sorted_x, inverse), (x, routing.order, routing.metadata))
         args = (x, routing.order, routing.metadata, sorted_x, inverse)
         record_inputs(
             self, args, torch.npu.current_stream(self.device), attribute="_gather_last"

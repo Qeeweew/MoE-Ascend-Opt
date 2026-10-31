@@ -52,6 +52,13 @@ metadata header 为 `[active,total_rows,status,1]`，随后 `active` 条记录�
 LocalExperts 的 SwiGLU 直接读取设备上的 total_rows，只访问有效前缀。
 M动态、无固定 batch 上限，不做 host 路由读回，也不为未使用尾部提交 Cube 清零。
 
+`MXFP4Routes.gather(x, routing, out=..., inverse=...)` 可绑定调用方的完整容量
+FP16 `[M*topk,H]` 与 INT64 `[M*topk]` 缓冲；输出与输入/metadata必须不重叠。
+Resident SGLang 入口按设备、执行流和本地 H/J 复用 gather、两次GEMM与激活
+的内部暂存，各层在同一流上串行使用。combine的模型输出仍单独分配。
+扩容发生在Graph捕获外；只保留已被Graph引用的旧代际，避免eager大shape历史
+累计占用显存。八卡回归覆盖扩容后的旧Graph replay，不能复用到跨流并发写同一暂存。
+
 ```python
 routing = router.grouped(logits_fp32, correction_bias, valid_rows=live)
 # 由现有dispatch/gather提供按routing.order排列的FP16行。

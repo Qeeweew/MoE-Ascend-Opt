@@ -9,8 +9,8 @@ from pathlib import Path
 import torch
 import torch_npu  # noqa: F401
 from ascendflow import TorchRuntime
+
 from deepseek_v4_1_kernels.ops.mhc import MHC, Triplet, Workspace
-from deepseek_v4_1_kernels.paths import ROOT
 from deepseek_v4_1_kernels.tests.references.mhc import (
     check_bf16,
     check_coeff,
@@ -38,7 +38,7 @@ def run(args):
     generator = torch.Generator().manual_seed(41417)
     count, largest_relative = 0, 0.0
     with TorchRuntime() as runtime:
-        op = MHC(runtime, native_library=args.native_library)
+        op = MHC(runtime)
         for m in (
             0,
             1,
@@ -49,7 +49,11 @@ def run(args):
             6,
             7,
             8,
+            9,
+            16,
+            32,
             33,
+            128,
             129,
             255,
             256,
@@ -107,6 +111,29 @@ def run(args):
                 check_combine(actual_head, updated.cpu(), pre.cpu(), weight),
             )
             count += 1
+            op.post_combine(nx, nr, pre, post, comb, nw, updated=updated, out=out)
+            largest_relative = max(
+                largest_relative,
+                check_bf16(
+                    updated,
+                    post_reference(x, r, oracle.post, oracle.comb),
+                    fp32=post_reference(x, r, post.cpu(), comb.cpu(), torch.float32),
+                ),
+                check_combine(out, updated.cpu(), pre.cpu(), weight),
+            )
+            count += 2
+            op.stats_post(nx, nr, nf, ns, nb, workspace=workspace, out=updated)
+            check_coeff(workspace.triplet, oracle)
+            check_coeff(workspace.triplet, oracle32)
+            largest_relative = max(
+                largest_relative,
+                check_bf16(
+                    updated,
+                    post_reference(x, r, oracle.post, oracle.comb),
+                    fp32=post_reference(x, r, post.cpu(), comb.cpu(), torch.float32),
+                ),
+            )
+            count += 2
             check_guards(
                 (
                     projection_storage,
@@ -188,6 +215,17 @@ def run(args):
                     torch.float32,
                 ),
             )
+            fused, triplet = op.stats_post(nx, nr, nf, ns, nb)
+            check_coeff(triplet, oracle)
+            check_coeff(triplet, oracle32)
+            check_bf16(
+                fused,
+                post_reference(x, r, oracle.post, oracle.comb),
+                max(1.0, amplitude),
+                fp32=post_reference(
+                    x, r, triplet.post.cpu(), triplet.comb.cpu(), torch.float32
+                ),
+            )
             count += 1
         # V4.1 lag: current pre must not replace the preceding connection's pre.
         r, fn, scale, base, previous, weight, x = data(1, generator)
@@ -207,6 +245,34 @@ def run(args):
             combine_reference(r, torch.full_like(previous, 0.500001), weight),
         )
         count += 1
+        # The small-M selection is a performance policy, not a kernel batch
+        # limit. Exercise its row-tile loop beyond BM and poison all outputs.
+        for vm in (9, 129, 257):
+            r, fn, *_ = data(vm, generator)
+            vr, vf = r.npu(), fn.npu()
+            padded = (vm + op.BM - 1) // op.BM * op.BM
+            vp, vp_storage = guarded((10, padded, 32), torch.float32)
+            vs, vs_storage = guarded((10, padded), torch.float32)
+            op.vector_project_kernel(
+                Residual=vr.flatten(1), Fn=vf, Projection=vp, SquareSum=vs
+            )
+            torch.testing.assert_close(
+                vp.cpu().double().sum(0)[:vm, :24],
+                r.double().flatten(1) @ fn.double().t(),
+                rtol=2e-4,
+                atol=5e-5,
+            )
+            torch.testing.assert_close(
+                vs.cpu().double().sum(0)[:vm],
+                r.double().flatten(1).square().sum(-1),
+                rtol=2e-6,
+                atol=1e-5,
+            )
+            assert torch.count_nonzero(vp[:, :, 24:]) == 0
+            assert torch.count_nonzero(vp[:, vm:]) == 0
+            assert torch.count_nonzero(vs[:, vm:]) == 0
+            check_guards((vp_storage, vs_storage))
+            count += 1
         # Nondefault stream; Graph updates fn, scale/base, previous_pre, x/R.
         cpu = data(6, generator)
         nr, nf, ns, nb, np, nw, nx = inputs = [value.npu() for value in cpu]
@@ -219,8 +285,16 @@ def run(args):
 
         def chain():
             result = op.pre(nr, nf, ns, nb, nw, np, workspace=workspace, out=output)
-            op.post(nx, nr, result.triplet.post, result.triplet.comb, out=updated)
-            op.head(updated, result.triplet.pre, nw, out=head)
+            op.post_combine(
+                nx,
+                nr,
+                result.triplet.pre,
+                result.triplet.post,
+                result.triplet.comb,
+                nw,
+                updated=updated,
+                out=head,
+            )
 
         with torch.npu.stream(stream):
             for _ in range(3):
@@ -280,22 +354,34 @@ def run(args):
             count += 1
         del graph
 
-        # Mixed C/V path: a partial tile and enough tiles to reuse a group.
+        # Both vector/Cube policies, a partial tile and ring reuse.
         # Update every input after capture; addresses and the internal ring
         # remain stable across replay on a nondefault stream.
-        for gm in (1, 6, 8, 257, 641, 2561):
+        for gm in (1, 6, 8, 9, 33, 257, 641, 2561):
             values = data(gm, generator)
             gr, gf, gs, gb = [v.npu() for v in values[:4]]
+            gx = values[-1].npu()
+            gu = torch.empty_like(gr)
             gw = op.workspace(gr)
-            tensors = (gr, gf, gs, gb, gw.projection, gw.square_sum, *gw.triplet)
+            tensors = (
+                gr,
+                gf,
+                gs,
+                gb,
+                gx,
+                gu,
+                gw.projection,
+                gw.square_sum,
+                *gw.triplet,
+            )
             pointers = [v.data_ptr() for v in tensors]
             stream.wait_stream(torch.npu.current_stream())
             with torch.npu.stream(stream):
-                op.stats(gr, gf, gs, gb, workspace=gw)
+                op.stats_post(gx, gr, gf, gs, gb, workspace=gw, out=gu)
             stream.synchronize()
             mixed_graph = torch.npu.NPUGraph()
             with torch.npu.graph(mixed_graph, stream=stream):
-                op.stats(gr, gf, gs, gb, workspace=gw)
+                op.stats_post(gx, gr, gf, gs, gb, workspace=gw, out=gu)
             for amplitude in (0.0, 1e-8, 1.0, 1e4):
                 values = data(gm, generator, amplitude)
                 if amplitude == 1.0:
@@ -304,12 +390,27 @@ def run(args):
                         [1000.0, -1000.0, -1000.0, -1000.0] * 4
                     )
                 with torch.npu.stream(stream):
-                    for target, source in zip((gr, gf, gs, gb), values[:4]):
+                    for target, source in zip(
+                        (gr, gf, gs, gb, gx), (*values[:4], values[-1])
+                    ):
                         target.copy_(source)
                 mixed_graph.replay()
                 stream.synchronize()
                 check_coeff(gw.triplet, stats_reference(*values[:4]))
                 check_coeff(gw.triplet, stats_reference(*values[:4], torch.float32))
+                oracle = stats_reference(*values[:4])
+                check_bf16(
+                    gu,
+                    post_reference(values[-1], values[0], oracle.post, oracle.comb),
+                    max(1.0, amplitude),
+                    fp32=post_reference(
+                        values[-1],
+                        values[0],
+                        gw.triplet.post.cpu(),
+                        gw.triplet.comb.cpu(),
+                        torch.float32,
+                    ),
+                )
                 assert pointers == [v.data_ptr() for v in tensors]
                 count += 1
             del mixed_graph
@@ -364,7 +465,6 @@ def run(args):
             mapping = json.loads(
                 (args.model / "model.safetensors.index.json").read_text()
             )["weight_map"]
-            r = data(257, generator)[0]
             for layer in (0, 20, 39):
                 for connection in ("attn", "ffn"):
                     prefix = f"layers.{layer}.hc_{connection}_"
@@ -376,12 +476,14 @@ def run(args):
                         ) as handle:
                             tensors.append(handle.get_tensor(name).float())
                     fn, scale, base = tensors
-                    result = op.stats(*(v.npu() for v in (r, fn, scale, base)))
-                    check_coeff(result, stats_reference(r, fn, scale, base))
-                    check_coeff(
-                        result, stats_reference(r, fn, scale, base, torch.float32)
-                    )
-                    count += 1
+                    for cm in (1, 6, 8, 33, 257):
+                        r = data(cm, generator)[0]
+                        result = op.stats(*(v.npu() for v in (r, fn, scale, base)))
+                        check_coeff(result, stats_reference(r, fn, scale, base))
+                        check_coeff(
+                            result, stats_reference(r, fn, scale, base, torch.float32)
+                        )
+                        count += 1
 
         # Explicitly reject forbidden output/workspace aliases and dtype errors.
         def rejects(call):
@@ -410,17 +512,37 @@ def run(args):
         rejects(lambda: op.stats(nr1, nf, ns, nb, workspace=bad))
         rejects(lambda: op.stats(nr, nf.bfloat16(), ns, nb))
         rejects(lambda: op.head(nr, None, nw))
-        count += 5
+        rejects(
+            lambda: op.post_combine(
+                nx,
+                nr,
+                workspace.triplet.pre,
+                workspace.triplet.post,
+                workspace.triplet.comb,
+                nw,
+                updated=nr,
+            )
+        )
+        rejects(
+            lambda: op.post_combine(
+                nx,
+                nr,
+                workspace.triplet.pre,
+                workspace.triplet.post,
+                workspace.triplet.comb,
+                nw,
+                out=nx,
+            )
+        )
+        rejects(lambda: op.stats_post(nx, nr, nf, ns, nb, out=nr))
+        rejects(lambda: op.stats_post(nx.float(), nr, nf, ns, nb))
+        count += 9
     print(f"PASS {count} mHC cases; largest BF16 relative L2={largest_relative:.3g}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--artifacts", type=Path, default=ROOT / "build/af")
     parser.add_argument(
         "--model", type=Path, help="also check real mHC weights at layers 0/20/39"
-    )
-    parser.add_argument(
-        "--native-library", type=Path, default=ROOT / "build/native/libdsv41_kernels.so"
     )
     run(parser.parse_args())

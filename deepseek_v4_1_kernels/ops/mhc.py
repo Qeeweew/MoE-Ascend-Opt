@@ -15,13 +15,17 @@ from deepseek_v4_1_kernels.ascendflow_ops.mhc import (
     mhc_collapse,
     mhc_combine_norm,
     mhc_post,
+    mhc_post_combine_norm,
+    mhc_reduce_stats,
+    mhc_stats_post,
 )
-from deepseek_v4_1_kernels.ascendflow_ops.mhc_project import mhc_project
+from deepseek_v4_1_kernels.ascendflow_ops.mhc_project import (
+    mhc_project,
+    mhc_project_vector,
+)
 from deepseek_v4_1_kernels.config import V41
-from deepseek_v4_1_kernels.paths import native_library_path
 from deepseek_v4_1_kernels.runtime.native import (
     check_tensor,
-    load_library,
     require_disjoint,
 )
 
@@ -64,19 +68,30 @@ class MHC:
     GROUPS = 20
     SLOTS = 2
 
-    def __init__(self, runtime=None, *, native_library=None, rms_eps=1e-20):
+    def __init__(self, runtime=None, *, rms_eps=1e-20):
+        self.rms_eps = float(rms_eps)
+        if not self.rms_eps > 0:
+            raise ValueError("mHC RMS epsilon must be positive")
         self.project_kernel = mhc_project.compile(runtime=runtime, D=V41.hidden)
         self.runtime = self.project_kernel.runtime
+        self.vector_project_kernel = mhc_project_vector.compile(
+            runtime=self.runtime, D=V41.hidden
+        )
         self.combine_kernel = mhc_combine_norm.compile(
             runtime=self.runtime, D=V41.hidden
         )
         self.post_kernel = mhc_post.compile(runtime=self.runtime, D=V41.hidden)
+        self.post_combine_kernel = mhc_post_combine_norm.compile(
+            runtime=self.runtime, D=V41.hidden
+        )
         self.collapse_kernel = mhc_collapse.compile(runtime=self.runtime, D=V41.hidden)
-        self.lib = load_library(native_library_path(native_library))
-        self.rms_eps = float(rms_eps)
+        self.stats_kernel = mhc_reduce_stats.compile(
+            runtime=self.runtime, D=V41.hidden, RMS_EPS=self.rms_eps
+        )
+        self.stats_post_kernel = mhc_stats_post.compile(
+            runtime=self.runtime, D=V41.hidden, RMS_EPS=self.rms_eps
+        )
         self._rings = {}
-        if self.rms_eps <= 0:
-            raise ValueError("mHC RMS epsilon must be positive")
 
     @staticmethod
     def k_splits(m):
@@ -102,12 +117,7 @@ class MHC:
             torch.empty((splits, rows), dtype=torch.float32, device=device),
         )
 
-    def stats(self, residual, fn, scale, base, *, workspace=None):
-        """Full FP32 fn projection + RMS + pre/post/20-step Sinkhorn.
-
-        A caller-owned workspace gives stable addresses and allocation-free
-        Graph replay. Keep it, inputs and operator/runtime alive with the Graph.
-        """
+    def _stats_workspace(self, residual, fn, scale, base, workspace):
         m, device = _residual(residual)
         check_tensor(residual, torch.bfloat16, (m, 4, V41.hidden), device, "residual")
         check_tensor(fn, torch.float32, (24, V41.mhc_width), device, "fn")
@@ -132,28 +142,72 @@ class MHC:
         ):
             check_tensor(value, torch.float32, shape, device, name)
         require_disjoint((projection, squares, *triplet), (residual, fn, scale, base))
+        return workspace
+
+    def stats(self, residual, fn, scale, base, *, workspace=None):
+        """FP32 projection + RMS + pre/post/20-step Sinkhorn, all AscendFlow.
+
+        Keep caller-owned workspace, inputs and operator alive with the Graph.
+        """
+        workspace = self._stats_workspace(residual, fn, scale, base, workspace)
+        projection, triplet, squares = workspace
+        m = residual.shape[0]
         if m == 0:
             return triplet
         self._project(residual, fn, projection, squares)
-        with torch.npu.device(device):
-            self.lib.mhc_reduce_stats(
-                min(40, m),
-                projection,
-                squares,
-                scale,
-                base,
-                triplet.pre,
-                triplet.post,
-                triplet.comb,
-                m,
-                rows,
-                splits,
-                residual.shape[1] * residual.shape[2],
-                self.rms_eps,
-            )
+        self.stats_kernel(
+            Projection=projection,
+            SquareSum=squares,
+            Scale=scale,
+            Base=base,
+            Pre=triplet.pre,
+            Post=triplet.post,
+            Comb=triplet.comb,
+        )
         return triplet
 
+    def stats_post(self, x, residual, fn, scale, base, *, workspace=None, out=None):
+        """Projection then fused statistics/post without cross-core barriers.
+
+        Each hidden-dimension tile recomputes the tiny triplet independently.
+        A unique tile publishes each triplet row; all BF16 state tiles are disjoint.
+        """
+        workspace = self._stats_workspace(residual, fn, scale, base, workspace)
+        m, device = _residual(residual)
+        check_tensor(x, torch.bfloat16, (m, V41.hidden), device, "x")
+        out = torch.empty_like(residual) if out is None else out
+        check_tensor(out, torch.bfloat16, (m, 4, V41.hidden), device, "out")
+        projection, triplet, squares = workspace
+        require_disjoint(
+            (projection, squares, *triplet, out), (x, residual, fn, scale, base)
+        )
+        if m:
+            self._project(residual, fn, projection, squares)
+            self.stats_post_kernel(
+                Projection=projection,
+                SquareSum=squares,
+                Scale=scale,
+                Base=base,
+                X=x,
+                Residual=residual,
+                Pre=triplet.pre,
+                Post=triplet.post,
+                Comb=triplet.comb,
+                Out=out,
+            )
+        return out, triplet
+
     def _project(self, residual, fn, projection, squares):
+        if residual.shape[0] == 0:
+            return
+        if residual.shape[0] <= 8:
+            self.vector_project_kernel(
+                Residual=residual.view(residual.shape[0], V41.mhc_width),
+                Fn=fn,
+                Projection=projection,
+                SquareSum=squares,
+            )
+            return
         # The generic runtime binds scalars per shape. Own the static rings
         # here so changing M does not retain another 40 MiB arena each time.
         stream = torch.npu.current_stream(residual.device)
@@ -169,8 +223,6 @@ class MHC:
                 torch.empty((*shape, 32), dtype=torch.float32, device=residual.device),
             )
         inputs, products = self._rings[key]
-        projection.zero_()
-        squares.zero_()
         self.project_kernel(
             Residual=residual.view(residual.shape[0], V41.mhc_width),
             Fn=fn,
@@ -251,6 +303,37 @@ class MHC:
         if last_pre is None:
             raise ValueError("V4.1 head requires the last connection's pre")
         return self.combine(residual, last_pre, norm_weight, out=out)
+
+    def post_combine(
+        self, x, residual, pre, post, comb, norm_weight, *, updated=None, out=None
+    ):
+        """Materialize post and the next connection's normalized input together."""
+        m, device = _residual(residual)
+        for value, dtype, shape, name in (
+            (x, torch.bfloat16, (m, V41.hidden), "x"),
+            (pre, torch.float32, (m, 4), "pre"),
+            (post, torch.float32, (m, 4), "post"),
+            (comb, torch.float32, (m, 4, 4), "comb"),
+            (norm_weight, torch.float32, (V41.hidden,), "norm_weight"),
+        ):
+            check_tensor(value, dtype, shape, device, name)
+        updated = torch.empty_like(residual) if updated is None else updated
+        out = x.new_empty((m, V41.hidden)) if out is None else out
+        check_tensor(updated, torch.bfloat16, (m, 4, V41.hidden), device, "updated")
+        check_tensor(out, torch.bfloat16, (m, V41.hidden), device, "out")
+        require_disjoint((updated, out), (x, residual, pre, post, comb, norm_weight))
+        if m:
+            self.post_combine_kernel(
+                X=x,
+                Residual=residual,
+                Pre=pre,
+                Post=post,
+                Comb=comb.view(m, 16),
+                NormWeight=norm_weight,
+                Updated=updated,
+                Out=out,
+            )
+        return updated, out
 
     def collapse(self, residual, last_pre, *, out=None):
         """FP32 upstream head state -> BF16 rows, with its norm left separate."""

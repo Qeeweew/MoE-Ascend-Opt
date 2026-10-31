@@ -2,7 +2,7 @@
 
 For each K partition the Cube keeps Fn in L1 while streaming token tiles.
 Two AIVs losslessly convert BF16 inputs, accumulate RMS square sums and merge
-Cube products. Projection/SquareSum are caller-cleared, padded FP32 outputs;
+Cube products. Projection/SquareSum are fully overwritten padded FP32 outputs;
 the input and product rings are reused across all M and K iterations.
 A runtime K split fills otherwise idle Cube groups when there are few row
 tiles; the same dataflow computes every split, including SPLITS=1.
@@ -80,12 +80,16 @@ def mhc_project(
             ):
                 row = (row_group + task * tile_groups) * BM
                 with N.Vector() as lane, N.Stage(0, name="prepare"):
-                    N.copy(
-                        SquareSum[
-                            split, row + lane * (BM // 2) : row + (lane + 1) * (BM // 2)
-                        ],
-                        square_sum,
-                    )
+                    if panel_task == 0:
+                        N.fill(square_sum, 0.0)
+                    else:
+                        N.copy(
+                            SquareSum[
+                                split,
+                                row + lane * (BM // 2) : row + (lane + 1) * (BM // 2),
+                            ],
+                            square_sum,
+                        )
                     vector_k = panel * PK
                     for block in N.Pipelined(
                         BM // 2 // VR, issue_order=("publish", "cast", "load")
@@ -164,14 +168,17 @@ def mhc_project(
                                 )
                     N.copy(c0, products.at(task))
                 with N.Vector() as lane, N.Stage(1, name="merge"):
-                    N.copy(
-                        Projection[
-                            split,
-                            row + lane * (BM // 2) : row + (lane + 1) * (BM // 2),
-                            :,
-                        ],
-                        projection_sum,
-                    )
+                    if panel_task == 0:
+                        N.fill(projection_sum, 0.0)
+                    else:
+                        N.copy(
+                            Projection[
+                                split,
+                                row + lane * (BM // 2) : row + (lane + 1) * (BM // 2),
+                                :,
+                            ],
+                            projection_sum,
+                        )
                     for merge_row in N.serial(BM // 2 // MR):
                         merge_start = lane * (BM // 2) + merge_row * MR
                         N.copy(
@@ -193,3 +200,74 @@ def mhc_project(
                             :,
                         ],
                     )
+
+
+@jit(disjoint_external=True)
+def mhc_project_vector(
+    Residual: N.Tensor((M, (4 * D)), N.bf16),
+    Fn: N.Tensor((24, (4 * D)), N.f32),
+    Projection: N.Tensor((SPLITS, ROWS, 32), N.f32, access="write"),
+    SquareSum: N.Tensor((SPLITS, ROWS), N.f32, access="write"),
+    M: N.i64,
+    ROWS: N.i64,
+    D: N.constexpr,
+    SPLITS: N.constexpr = 10,
+    PK: N.constexpr = 2048,
+    BM: N.constexpr = 128,
+):
+    """Small-M IEEE FP32 GEMV, preserving the general path's K-split ABI.
+
+    Each vector core owns eight columns of one K split. Fn remains FP32;
+    BF16 residuals convert losslessly before products and tree reductions.
+    Column and row padding has a single writer and is initialized here.
+    Rows are tiled without a batch limit. The wrapper selects this geometry
+    for small M; the ten-way K partition is fixed to V4.1's width.
+    """
+    with N.Kernel(((4 * D) // PK) * 3, kind="vector") as group:
+        assert SPLITS * PK == 4 * D
+        split = group // 3
+        column = (group % 3) * 8
+        weights = N.alloc_ub((8, PK), N.f32)
+        raw = N.alloc_ub((PK,), N.bf16)
+        value = N.alloc_ub((PK,), N.f32)
+        products = N.alloc_ub((8, PK), N.f32)
+        partial = N.alloc_ub((8 * (PK // 8 + PK // 64),), N.f32)
+        output = N.alloc_ub((BM, 8), N.f32)
+        squares = N.alloc_ub((BM,), N.f32)
+        stat = N.alloc_ub((8,), N.f32)
+        N.copy(Fn[column : column + 8, split * PK : (split + 1) * PK], weights)
+        for tile in N.serial(N.ceildiv(M, BM)):
+            N.fill(output, 0.0)
+            N.fill(squares, 0.0)
+            for row in N.serial(N.min(BM, M - tile * BM)):
+                N.copy(Residual[tile * BM + row, split * PK : (split + 1) * PK], raw)
+                N.cast(raw, out=value)
+                # dav-2201's column-broadcast repeat stride cannot encode K2048.
+                # Whole contiguous row multiplies keep that hardware limit explicit.
+                for feature in N.unroll(8):
+                    N.mul(weights[feature, :], value, out=products[feature, :])
+                N.reduce_sum(
+                    products,
+                    axis=1,
+                    out=output[row, :],
+                    scratch=partial,
+                    order="block8_then_packed_merge",
+                )
+                if group % 3 == 0:
+                    N.mul(value, value, out=products[0, :])
+                    N.reduce_sum(
+                        products[0, :],
+                        axis=0,
+                        out=stat[:1],
+                        scratch=partial[: PK // 64],
+                        order="r64_then_native_merge",
+                    )
+                    N.store_scalar(N.load_scalar(stat[:1]), out=squares[row : row + 1])
+            N.copy(
+                output,
+                Projection[split, tile * BM : (tile + 1) * BM, column : column + 8],
+            )
+            if group % 3 == 0:
+                N.copy(squares, SquareSum[split, tile * BM : (tile + 1) * BM])
+                N.fill(output, 0.0)
+                N.copy(output, Projection[split, tile * BM : (tile + 1) * BM, 24:32])

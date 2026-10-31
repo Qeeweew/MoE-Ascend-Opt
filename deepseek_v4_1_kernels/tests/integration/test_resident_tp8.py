@@ -19,19 +19,21 @@ def worker(rank, output, checkpoint):
     import torch
     import torch.distributed as dist
     import torch_npu  # noqa: F401
+    from moe_ascend_npu.patches.dsv41_npu_moe import (
+        ResidentMXFP4Method,
+        expert_scratch,
+        projections,
+    )
+    from moe_ascend_npu.patches.dsv41_npu_moe import (
+        activation as activation_op,
+    )
+
     from deepseek_v4_1_kernels.ops import MXFP4LocalExperts, Router
     from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import (
         checkpoint as read,
     )
     from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import (
         weight,
-    )
-    from moe_ascend_npu.patches.dsv41_npu_moe import (
-        ResidentMXFP4Method,
-        projections,
-    )
-    from moe_ascend_npu.patches.dsv41_npu_moe import (
-        activation as activation_op,
     )
 
     torch.set_num_threads(1)
@@ -118,13 +120,22 @@ def worker(rank, output, checkpoint):
     counts = torch.full((8,), 6, dtype=torch.int64, device=device)
     router = Router(device=device)
 
-    def run():
+    def run(scatter=False):
         routing = router.grouped(logits, bias, dp_counts=counts, dp_stride=6)
         value = method.routed(gathered, routing)
-        dist.all_reduce(value)
+        if scatter:
+            local_value = torch.empty_like(local)
+            dist.reduce_scatter_tensor(local_value, value)
+            value = local_value
+        else:
+            dist.all_reduce(value)
         return value, routing
 
     result, routing = run()
+    scattered, _ = run(scatter=True)
+    torch.testing.assert_close(
+        scattered, result[rank * 6 : (rank + 1) * 6], rtol=0.025, atol=0.02
+    )
     host_x = gathered.cpu().float().numpy().astype(np.float16)
     expected_local = torch.zeros((48, 5120), dtype=torch.float32)
     ids, coefficients = routing.ids.cpu().long(), routing.weights.cpu()
@@ -146,9 +157,25 @@ def worker(rank, output, checkpoint):
     expected = expected_local.bfloat16().to(device)
     dist.all_reduce(expected)
     torch.testing.assert_close(result.cpu(), expected.cpu(), rtol=0.025, atol=0.02)
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        run()
+        run(scatter=True)
+    stream.synchronize()
     graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
+    with torch.npu.graph(graph, stream=stream):
         captured, captured_routing = run()
+        captured_scattered, _ = run(scatter=True)
+    arena = expert_scratch(device, stream.npu_stream, 5120, 288)
+    old_storage = arena.buffers[0].data_ptr()
+    # An eager prefill may outgrow decode's arena. Only captured generations
+    # must persist; a later eager growth must not retain another large arena.
+    arena.get(4096)
+    assert arena.retired[-1][0].data_ptr() == old_storage
+    retired = len(arena.retired)
+    arena.get(8192)
+    assert len(arena.retired) == retired
     for host_counts in ([6] * 8, [0, 1, 2, 3, 4, 5, 6, 0]):
         counts.copy_(torch.tensor(host_counts, dtype=torch.int64))
         graph.replay()
@@ -156,6 +183,12 @@ def worker(rank, output, checkpoint):
         ref = expected.cpu()
         ref[~valid] = 0
         torch.testing.assert_close(captured.cpu(), ref, rtol=0.025, atol=0.02)
+        torch.testing.assert_close(
+            captured_scattered.cpu(),
+            ref[rank * 6 : (rank + 1) * 6],
+            rtol=0.025,
+            atol=0.02,
+        )
         assert captured_routing.metadata.cpu()[1].item() == sum(host_counts) * 6
     (output / f"rank-{rank}.json").write_text(
         json.dumps(
@@ -167,6 +200,8 @@ def worker(rank, output, checkpoint):
                 native_width=288,
                 hccl=True,
                 graph=True,
+                reduce_scatter=True,
+                scratch_growth_preserves_graph=True,
             )
         )
         + "\n"

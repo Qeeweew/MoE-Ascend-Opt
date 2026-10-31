@@ -84,6 +84,19 @@ PYTHONPATH=Int8-gemm/build/lib:moe_ascend_npu:.:"${PYTHONPATH:-}" \
 `compiler/test_nested_raw.py`。CPU 反例与同步回归属于 AscendFlow 自身的
 `tests/sync/test_nested_cell_channels.py`；不再保留一个无验收入口的悬置复现。
 
+`operators:mhc`覆盖小M向量投影与较大M的Cube/AIV路径，包括M8/9策略边界、
+向量kernel跨128行tile、每个K分片的独立参考、全部padding/canary、8K/32K采样、
+更新Fn/输入/scale/base的Graph，以及真实层0/20/39权重。另检查融合post→combine/norm
+的两处BF16边界、输出canary、非默认stream和更新输入Graph。
+统计归并与Sinkhorn全部为AscendFlow；`stats_post`额外验证分块重算系数、唯一triplet
+writer、饱和输入、BF16 post、无batch上限的行循环与改输入Graph，不依赖native库。
+性能入口`benchmarks.mhc`支持`--weight-copies 80 --calls 80`，循环独立Fn地址，
+结果记录实际JIT库身份。
+
+`operators:w8a8_tails`使用JIT验证G128/G256、ND/NZ、1/3/5/9组K、M尾行、
+M32769及B1/3/8/21，包含非默认stream和更新输入/权重/scale后的Graph。
+精确fixture另检查FP32跨组小量累加与INT8 -128极值；性能对照单独保存在`runs/`。
+
 `operators:router_grouped` 验证top-k直接输出GMM metadata、稳定分桶、主/draft形状与Graph；
 `operators:mxfp4_swiglu` 验证独立FP16输入输出、FP32核内计算，含真实TP维度和32K；
 直接模块入口的`--dims`检查原生FP16输入/输出尺寸，并同时验证metadata指定有效
@@ -109,6 +122,22 @@ PYTHONPATH=Int8-gemm/build/lib:moe_ascend_npu:.:"${PYTHONPATH:-}" \
 
 多卡入口直接以完整模块名执行，参数见 `--help`；通用单卡 runner 不负责多卡映射。
 部署与范围见[八卡指南](../../docs/deepseek_v41_dp8_tp8.md)。
+
+普通 decode 的设备元数据与共享 RoPE 回归位于补丁包测试中，需显式绑定单张物理卡：
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 ASCEND_DEVICE_ID=0 MOE_DSV41_910B=1 \
+  python moe_ascend_npu/tests/test_dsv41_decode_metadata.py
+ASCEND_RT_VISIBLE_DEVICES=0 ASCEND_DEVICE_ID=0 MOE_DSV41_910B=1 MOE_DSV41_TEST_NPU=1 \
+  python moe_ascend_npu/tests/test_dsv41_projection.py
+```
+
+元数据回归不需要 CPU 长度镜像，覆盖 B1/6/8/33/70、DP 空洞、全空闲、
+重新激活、页表变化和稳定地址 Graph。真实 C0/C1/C2 状态与 attention 数值
+仍通过 `test_dsv41_attention.py --actual-mqa` 的独立参考检查。
+`integration.test_resident_tp8` 同时验证 all-reduce 与 reduce-scatter 的 eager、
+更新 DP 有效行 Graph，以及暂存扩容后的旧Graph replay和未捕获旧代际释放；
+它只加载真实 layer 0 的前六个专家。
 
 W8A8 group128/256独立资格（先用`builders.w8a8 --group-size 128/256`
 显式选择分组并构建对应shape与ND/NZ布局）：

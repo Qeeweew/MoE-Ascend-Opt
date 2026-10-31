@@ -28,6 +28,7 @@ logs/
 /kernel_meta/
 /runs/
 /export_only_prof_dir/
+/fusion_result.json
 
 # python cache
 __pycache__/

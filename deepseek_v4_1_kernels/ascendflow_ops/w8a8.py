@@ -10,14 +10,25 @@ from __future__ import annotations
 from ascendflow import jit
 from ascendflow import language as T
 
-# ruff: noqa: F821
+# ruff: noqa: E712, F821
 
 
 @T.inline
-def _quantize_group(A, Q, S, M, K, ROWS, GROUPS, GROUP_SIZE, ACTIVATION_SCALE_MULTIPLIER, group, BATCHES, BATCHED):
-    assert K > 0 and K % GROUP_SIZE == 0, (
-        "positive M and group-aligned K required"
-    )
+def _quantize_group(
+    A,
+    Q,
+    S,
+    M,
+    K,
+    ROWS,
+    GROUPS,
+    GROUP_SIZE,
+    ACTIVATION_SCALE_MULTIPLIER,
+    group,
+    BATCHES,
+    BATCHED,
+):
+    assert K > 0 and K % GROUP_SIZE == 0, "positive M and group-aligned K required"
     assert GROUP_SIZE == 128 or GROUP_SIZE == 256, "group128/256 required"
     assert ROWS % 16 == 0 and ROWS * GROUP_SIZE <= 8192, (
         "rows need bounded complete Vector groups"
@@ -47,7 +58,9 @@ def _quantize_group(A, Q, S, M, K, ROWS, GROUPS, GROUP_SIZE, ACTIVATION_SCALE_MU
             target = Q[batch, :, :] if BATCHED else Q
             scales = S[batch, :, :] if BATCHED else S
             for tile in T.Pipelined(
-                T.ceildiv(T.max(T.ceildiv(M, ROWS) * (K // GROUP_SIZE) - worker, 0), workers),
+                T.ceildiv(
+                    T.max(T.ceildiv(M, ROWS) * (K // GROUP_SIZE) - worker, 0), workers
+                ),
                 issue_order=("store", "load", "compute"),
             ):
                 index = worker + tile * workers
@@ -58,7 +71,9 @@ def _quantize_group(A, Q, S, M, K, ROWS, GROUPS, GROUP_SIZE, ACTIVATION_SCALE_MU
                     if mvalid != ROWS:
                         T.fill(raw.at(tile), 0)
                     T.copy(
-                        source[row : row + ROWS, kg * GROUP_SIZE : (kg + 1) * GROUP_SIZE],
+                        source[
+                            row : row + ROWS, kg * GROUP_SIZE : (kg + 1) * GROUP_SIZE
+                        ],
                         raw.at(tile),
                         valid_rows=mvalid,
                     )
@@ -89,12 +104,13 @@ def _quantize_group(A, Q, S, M, K, ROWS, GROUPS, GROUP_SIZE, ACTIVATION_SCALE_MU
                 with T.Stage(2, name="store"):
                     T.copy(
                         q,
-                        target[row : row + ROWS, kg * GROUP_SIZE : (kg + 1) * GROUP_SIZE],
+                        target[
+                            row : row + ROWS, kg * GROUP_SIZE : (kg + 1) * GROUP_SIZE
+                        ],
                         valid_rows=mvalid,
                     )
-                    T.copy(
-                        stored, scales[kg, row : row + ROWS], valid=mvalid
-                    )
+                    T.copy(stored, scales[kg, row : row + ROWS], valid=mvalid)
+
 
 @jit(disjoint_external=True)
 def quantize_bf16_group(
@@ -109,14 +125,29 @@ def quantize_bf16_group(
     ACTIVATION_SCALE_MULTIPLIER: T.constexpr = 1.0,
 ):
     with T.Kernel(GROUPS, kind="vector") as group:
-        _quantize_group(A, Q, S, M, K, ROWS, GROUPS, GROUP_SIZE, ACTIVATION_SCALE_MULTIPLIER, group, 1, False)
+        _quantize_group(
+            A,
+            Q,
+            S,
+            M,
+            K,
+            ROWS,
+            GROUPS,
+            GROUP_SIZE,
+            ACTIVATION_SCALE_MULTIPLIER,
+            group,
+            1,
+            False,
+        )
 
 
 @jit(disjoint_external=True)
 def quantize_bf16_batched(
     A: T.Tensor((M, BATCHES, K), T.bf16),
     Q: T.Tensor((BATCHES, M, K), T.i8, access="write", write_disjoint=True),
-    S: T.Tensor((BATCHES, K // GROUP_SIZE, M), T.f16, access="write", write_disjoint=True),
+    S: T.Tensor(
+        (BATCHES, K // GROUP_SIZE, M), T.f16, access="write", write_disjoint=True
+    ),
     M: T.i64(minimum=1),
     BATCHES: T.constexpr = 8,
     K: T.constexpr = 4096,
@@ -126,11 +157,24 @@ def quantize_bf16_batched(
     ACTIVATION_SCALE_MULTIPLIER: T.constexpr = 128.0,
 ):
     with T.Kernel(GROUPS, kind="vector") as group:
-        _quantize_group(A, Q, S, M, K, ROWS, GROUPS, GROUP_SIZE, ACTIVATION_SCALE_MULTIPLIER, group, BATCHES, True)
+        _quantize_group(
+            A,
+            Q,
+            S,
+            M,
+            K,
+            ROWS,
+            GROUPS,
+            GROUP_SIZE,
+            ACTIVATION_SCALE_MULTIPLIER,
+            group,
+            BATCHES,
+            True,
+        )
 
 
 @T.inline
-def _gemm_general(
+def _gemm_blocked(
     A,
     W,
     AS,
@@ -154,34 +198,49 @@ def _gemm_general(
     BATCHES,
     BATCHED,
 ):
+    """One panel pipeline, with exact row/group tails and batched views.
+
+    Column tiles handle row tails; BM128 uses complete rows selected by policy.
+    The two AIVs split columns for short rows and rows for BM128. This keeps
+    the original small-M parallelism and the full-row DMA/bank phase of the
+    larger tile without separate GEMM algorithms or a K-panel divisibility
+    requirement. K tails only shorten the last panel's unrolled group loop.
+    """
     assert GROUP_SIZE == 128 or GROUP_SIZE == 256, "group128/256 required"
-    assert BRIDGE_SLOTS == 2 or BRIDGE_SLOTS == 3 or BRIDGE_SLOTS == 4, (
-        "two to four independent GM bridge slots required"
-    )
-    assert N % BN == 0 and (K % GROUP_SIZE == 0), (
-        "positive M, tiled N, group-aligned K required"
-    )
-    assert BM >= 16 and BM <= 128 and (BM % 16 == 0), "BM16..128 required"
+    assert BRIDGE_SLOTS >= 2 and BRIDGE_SLOTS <= 4, "two to four bridge slots required"
+    assert N % BN == 0 and K % GROUP_SIZE == 0, "tiled N and group-aligned K required"
+    assert BM >= 16 and BM <= 128 and BM % 16 == 0, "BM16..128 required"
     assert BN == 128 or BN == 256, "BN128/256 required"
-    assert PACK > 0 and PACK * GROUP_SIZE <= 2048, "bounded K-panel required"
-    VM = BM
-    VN = BN // 2
-    PART_WIDTH = VN
+    assert PACK > 0 and PACK * GROUP_SIZE <= 2048, "bounded K panel required"
+    ROW_SPLIT = BM == 128
+    assert ROW_SPLIT == False or BN == 128, "BM128 uses full BN128 row DMA"
+    VM = BM // 2 if ROW_SPLIT else BM
+    VN = BN if ROW_SPLIT else BN // 2
     a1 = T.alloc_l1((BM, PACK * GROUP_SIZE), T.i8, slots=2)
     b1 = T.alloc_l1((BN, PACK * GROUP_SIZE), T.i8, slots=2)
     a0 = T.alloc_l0a((BM, GROUP_SIZE), T.i8, slots=2)
     b0 = T.alloc_l0b((GROUP_SIZE, BN), T.i8, slots=B0_SLOTS)
     c0 = T.alloc_l0c((BM, BN), T.i32, slots=C0_SLOTS)
-    bridge = T.alloc_workspace((GROUPS, BRIDGE_SLOTS, PACK * BM, BN), T.f16)
-    part = T.alloc_ub((PACK * VM, PART_WIDTH), T.f16, slots=PART_SLOTS)
-    a_scale = T.alloc_ub((PACK, VM), T.f16, slots=2)
-    w_scale = T.alloc_ub((PACK, VN), T.f16, slots=2)
-    coefficients_storage = T.alloc_ub((VM, VN), T.f16)
-    coefficients = coefficients_storage[0:VM, :]
-    scaled_w = T.alloc_ub((VN,), T.f16)
-    total = T.alloc_ub((VM, VN), T.f32)
-    output = T.alloc_ub((VM, VN), OUT_DTYPE)
-    broadcast = T.alloc_ub((VM, 16), T.f16)
+    if ROW_SPLIT:
+        row_bridge = T.alloc_workspace((GROUPS, BRIDGE_SLOTS, PACK, BM, BN), T.f16)
+        row_part = T.alloc_ub((PACK, VM, BN), T.f16, slots=PART_SLOTS)
+        a_scale = T.alloc_ub((PACK, VM), T.f16, slots=2)
+        w_scale = T.alloc_ub((PACK, VN), T.f16, slots=2)
+        row_sw = T.alloc_ub((2, BN), T.f16)
+        row_coeff = T.alloc_ub((VM + 1, BN), T.f16)
+        broadcast = T.alloc_ub((VM, 16), T.f16)
+        row_total = T.alloc_ub((2, VM, 64), T.f32)
+        row_output = T.alloc_ub((VM, 64), OUT_DTYPE)
+    else:
+        col_bridge = T.alloc_workspace((GROUPS, BRIDGE_SLOTS, PACK * BM, BN), T.f16)
+        col_part = T.alloc_ub((PACK * VM, VN), T.f16, slots=PART_SLOTS)
+        a_scale = T.alloc_ub((PACK, VM), T.f16, slots=2)
+        w_scale = T.alloc_ub((PACK, VN), T.f16, slots=2)
+        col_coeff = T.alloc_ub((VM, VN), T.f16)
+        col_sw = T.alloc_ub((VN,), T.f16)
+        col_total = T.alloc_ub((VM, VN), T.f32)
+        col_output = T.alloc_ub((VM, VN), OUT_DTYPE)
+        broadcast = T.alloc_ub((VM, 16), T.f16)
     SPAN = T.min(BATCHES, GROUPS)
     for wave in T.serial(T.ceildiv(BATCHES, GROUPS)):
         batch_id = wave * GROUPS + group % SPAN
@@ -193,297 +252,256 @@ def _gemm_general(
             source_as = AS[batch_id, :, :] if BATCHED else AS
             source_ws = WS[:, batch_id * N : (batch_id + 1) * N] if BATCHED else WS
             destination = C[:, batch_id, :] if BATCHED else C
-            for tile in T.serial(T.ceildiv(T.max(T.ceildiv(M, BM) * (N // BN) - worker, 0), workers)):
+            for tile in T.serial(
+                T.ceildiv(
+                    T.max(
+                        (M // BM if ROW_SPLIT else T.ceildiv(M, BM)) * (N // BN)
+                        - worker,
+                        0,
+                    ),
+                    workers,
+                )
+            ):
                 index = worker + tile * workers
                 row = index // (N // BN) * BM
-                mvalid = T.min(BM, M - row)
+                mvalid = BM if ROW_SPLIT else T.min(BM, M - row)
                 col = index % (N // BN) * BN
                 with T.Vector():
-                    T.fill(total, 0)
-                    for scale_slot in T.unroll(2):
-                        T.fill(a_scale.at(scale_slot), 0)
-                for kgbase, batches, groups_valid in T.tile_ranges(K // GROUP_SIZE, PACK):
-                    for batch in T.Dataflow(
-                        batches,
+                    if ROW_SPLIT:
+                        T.fill(row_total[0, :, :], 0)
+                        T.fill(row_total[1, :, :], 0)
+                    else:
+                        T.fill(col_total, 0)
+                        for slot in T.unroll(2):
+                            T.fill(a_scale.at(slot), 0)
+                for kgbase, panels, valid_groups in T.tile_ranges(
+                    K // GROUP_SIZE, PACK
+                ):
+                    for panel in T.Dataflow(
+                        panels,
                         issue_order={"vector": ("reduce", "partial")}
-                        if PART_SLOTS == 1 or BM <= 32
+                        if ROW_SPLIT or PART_SLOTS == 1 or BM <= 32
                         else {},
                     ):
-                        generation = kgbase // PACK + batch
-                        kg = kgbase + batch * PACK
+                        generation = kgbase // PACK + panel
+                        kg = kgbase + panel * PACK
                         with T.Cube(), T.Stage(0, name="import"):
                             with T.CopyGroup(name="int8_panels"):
-                                av = T.copy(
-                                    source_a[
-                                        row : row + BM,
-                                        kg * GROUP_SIZE : (kg + groups_valid) * GROUP_SIZE,
-                                    ],
-                                    a1.at(generation),
-                                    pad_value=0,
-                                    valid_rows=mvalid,
-                                )
+                                if ROW_SPLIT and valid_groups == PACK:
+                                    av = T.copy(
+                                        source_a[
+                                            row : row + BM,
+                                            kg * GROUP_SIZE : (kg + valid_groups)
+                                            * GROUP_SIZE,
+                                        ],
+                                        a1.at(generation),
+                                    )
+                                else:
+                                    av = T.copy(
+                                        source_a[
+                                            row : row + BM,
+                                            kg * GROUP_SIZE : (kg + valid_groups)
+                                            * GROUP_SIZE,
+                                        ],
+                                        a1.at(generation),
+                                        pad_value=0,
+                                        valid_rows=mvalid,
+                                    )
                                 wv = T.copy(
                                     source_w[
                                         col : col + BN,
-                                        kg * GROUP_SIZE : (kg + groups_valid) * GROUP_SIZE,
+                                        kg * GROUP_SIZE : (kg + valid_groups)
+                                        * GROUP_SIZE,
                                     ],
                                     b1.at(generation),
                                     pad_value=0,
                                 )
                         with T.Cube(), T.Stage(1, name="cube"):
-                            for part_index in T.unroll(groups_valid):
+                            for p in T.unroll(valid_groups):
                                 aa = T.copy(
-                                    av[
-                                        :,
-                                        part_index * GROUP_SIZE : (part_index + 1)
-                                        * GROUP_SIZE,
-                                    ],
-                                    a0.at(part_index),
+                                    av[:, p * GROUP_SIZE : (p + 1) * GROUP_SIZE],
+                                    a0.at(p),
                                 )
                                 ww = T.copy(
-                                    wv[
-                                        :,
-                                        part_index * GROUP_SIZE : (part_index + 1)
-                                        * GROUP_SIZE,
-                                    ],
-                                    b0.at(part_index),
+                                    wv[:, p * GROUP_SIZE : (p + 1) * GROUP_SIZE],
+                                    b0.at(p),
                                     transpose=True,
                                 )
-                                T.matmul(
-                                    aa,
-                                    ww,
-                                    accum=c0.at(part_index),
-                                    unit_flag=3,
-                                )
-                                T.copy(
-                                    c0.at(part_index),
-                                    bridge[
-                                        group,
-                                        generation % BRIDGE_SLOTS,
-                                        part_index * BM : (part_index + 1) * BM,
-                                        :,
-                                    ],
-                                    dequant_scale=2.0 / GROUP_SIZE,
-                                    unit_flag=3,
-                                )
-                        with T.Vector() as sid, T.Stage(2, name="partial"):
-                            vector_row = row
-                            vector_valid = mvalid
-                            vector_col = col + sid * VN
-                            with T.CopyGroup(name="vector_batch"):
-                                T.copy(
-                                    bridge[
-                                        group,
-                                        generation % BRIDGE_SLOTS,
-                                        : groups_valid * BM,
-                                        sid * VN : (sid + 1) * VN,
-                                    ],
-                                    part.at(generation)[: groups_valid * VM, :VN],
-                                )
-                                for part_index in T.unroll(groups_valid):
+                                T.matmul(aa, ww, accum=c0.at(p), unit_flag=3)
+                                if ROW_SPLIT:
                                     T.copy(
-                                        source_as[
-                                            kg + part_index,
-                                            vector_row : vector_row + VM,
+                                        c0.at(p),
+                                        row_bridge[
+                                            group, generation % BRIDGE_SLOTS, p, :, :
                                         ],
-                                        a_scale.at(generation)[
-                                            part_index,
-                                            :VM,
-                                        ],
-                                        valid=vector_valid,
+                                        dequant_scale=2.0 / GROUP_SIZE,
+                                        unit_flag=3,
                                     )
-                                    T.copy(
-                                        source_ws[
-                                            kg + part_index,
-                                            vector_col : vector_col + VN,
-                                        ],
-                                        w_scale.at(generation)[part_index, :],
-                                    )
-                        with T.Vector() as sid, T.Stage(3, name="reduce"):
-                            for part_index in T.unroll(groups_valid):
-                                if ACTIVATION_SCALE_MULTIPLIER == GROUP_SIZE / 2.0:
-                                    ws64 = w_scale.at(generation)[part_index, :]
                                 else:
-                                    ws64 = T.mul(
-                                        w_scale.at(generation)[part_index, :],
-                                        GROUP_SIZE / (2.0 * ACTIVATION_SCALE_MULTIPLIER),
-                                        out=scaled_w,
+                                    T.copy(
+                                        c0.at(p),
+                                        col_bridge[
+                                            group,
+                                            generation % BRIDGE_SLOTS,
+                                            p * BM : (p + 1) * BM,
+                                            :,
+                                        ],
+                                        dequant_scale=2.0 / GROUP_SIZE,
+                                        unit_flag=3,
                                     )
-                                coeff = T.mul(
-                                    ws64[None, :],
-                                    a_scale.at(generation)[part_index, :VM][:, None],
-                                    out=coefficients,
-                                    scratch=broadcast,
-                                )
-                                T.fma(
-                                    part.at(generation)[
-                                        part_index * VM : (part_index + 1) * VM, :VN
-                                    ],
-                                    coeff,
-                                    accum=total,
-                                )
-                            if kg + groups_valid == K // GROUP_SIZE:
-                                result = T.cast(total, out=output)
-                                output_row = row
-                                output_valid = mvalid
-                                output_col = col + sid * VN
-                                T.copy(
-                                    result,
-                                    destination[
-                                        output_row : output_row + VM,
-                                        output_col : output_col + VN,
-                                    ],
-                                    valid_rows=output_valid,
-                                )
-
-@T.inline
-def _gemm_bulk(
-    A, W, AS, WS, C, group, M, N, K, GROUPS, GROUP_SIZE, ACTIVATION_SCALE_MULTIPLIER
-):
-    BM = 128
-    BN = 128
-    PACK = 4
-    BUFFERS = 2
-    BRIDGE_SLOTS = 2
-    assert GROUP_SIZE == 128 or GROUP_SIZE == 256, "group128/256 required"
-    assert BM == 128 and BN == 128 and PACK == 4 and BUFFERS == 2, (
-        "BM128/BN128/PACK4 double-buffered bulk geometry required"
-    )
-    assert BRIDGE_SLOTS == 2 or BRIDGE_SLOTS == 3 or BRIDGE_SLOTS == 4, (
-        "two to four independent GM bridge slots required"
-    )
-    assert (
-        N % BN == 0 and K > 0 and K % (GROUP_SIZE * PACK) == 0
-    ), "positive full BM128/BN128 tiles and complete K panels required"
-    VM = BM // 2
-    a1 = T.alloc_l1((BM, PACK * GROUP_SIZE), T.i8, slots=2)
-    b1 = T.alloc_l1((BN, PACK * GROUP_SIZE), T.i8, slots=2)
-    a0 = T.alloc_l0a((BM, GROUP_SIZE), T.i8, slots=2)
-    b0 = T.alloc_l0b((GROUP_SIZE, BN), T.i8, slots=2)
-    c0 = T.alloc_l0c((BM, BN), T.i32, slots=2)
-    bridge = T.alloc_workspace((GROUPS, BRIDGE_SLOTS, PACK, BM, BN), T.f16)
-    part = T.alloc_ub((PACK, VM, BN), T.f16, slots=BUFFERS)
-    asc = T.alloc_ub((PACK, VM), T.f16, slots=BUFFERS)
-    wsc = T.alloc_ub((PACK, BN), T.f16, slots=BUFFERS)
-    sw = T.alloc_ub((2, BN), T.f16)
-    coeff = T.alloc_ub((VM + 1, BN), T.f16)
-    brcb = T.alloc_ub((VM, 16), T.f16)
-    z = T.alloc_ub((2, VM, 64), T.f32)
-    out = T.alloc_ub((VM, 64), T.bf16)
-    tile_count = T.ceildiv(T.max((M // BM) * (N // BN) - group, 0), GROUPS)
-    PANELS = K // GROUP_SIZE // PACK
-    for tile in T.serial(tile_count):
-        ix = group + tile * GROUPS
-        row = ix // (N // BN) * BM
-        col = ix % (N // BN) * BN
-        with T.Vector():
-            T.fill(z[0, :, :], 0)
-            T.fill(z[1, :, :], 0)
-        for generation in T.Dataflow(
-            PANELS,
-            issue_order={"vector": ("reduce", "partial")},
-        ):
-            kg = generation
-            with T.Cube(), T.Stage(0, name="import"):
-                with T.CopyGroup():
-                    av = T.copy(
-                        A[
-                            row : row + BM,
-                            kg * PACK * GROUP_SIZE : (kg + 1) * PACK * GROUP_SIZE,
-                        ],
-                        a1.at(generation),
-                    )
-                    wv = T.copy(
-                        W[
-                            col : col + BN,
-                            kg * PACK * GROUP_SIZE : (kg + 1) * PACK * GROUP_SIZE,
-                        ],
-                        b1.at(generation),
-                    )
-            with T.Cube(), T.Stage(1, name="cube"):
-                for p in T.unroll(PACK):
-                    aa = T.copy(av[:, p * GROUP_SIZE : (p + 1) * GROUP_SIZE], a0.at(p))
-                    bb = T.copy(
-                        wv[:, p * GROUP_SIZE : (p + 1) * GROUP_SIZE],
-                        b0.at(p),
-                        transpose=True,
-                    )
-                    T.matmul(aa, bb, accum=c0.at(p), unit_flag=3)
-                    T.copy(
-                        c0.at(p),
-                        bridge[group, generation % BRIDGE_SLOTS, p, :, :],
-                        dequant_scale=2.0 / GROUP_SIZE,
-                        unit_flag=3,
-                    )
-            with T.Vector() as sid, T.Stage(2, name="partial"):
-                with T.CopyGroup():
-                    T.copy(
-                        bridge[
-                            group,
-                            generation % BRIDGE_SLOTS,
-                            :,
-                            sid * VM : (sid + 1) * VM,
-                            :,
-                        ],
-                        part.at(generation),
-                    )
-                    for p in T.unroll(PACK):
-                        T.copy(
-                            AS[kg * PACK + p, row + sid * VM : row + (sid + 1) * VM],
-                            asc.at(generation)[p, :],
-                        )
-                    if ACTIVATION_SCALE_MULTIPLIER == GROUP_SIZE / 2.0:
-                        T.copy(
-                            WS[kg * PACK : (kg + 1) * PACK, col + 64 : col + BN],
-                            wsc.at(generation)[:, :64],
-                        )
-                        T.copy(
-                            WS[kg * PACK : (kg + 1) * PACK, col : col + 64],
-                            wsc.at(generation)[:, 64:],
-                        )
-                    else:
-                        T.copy(
-                            WS[kg * PACK : (kg + 1) * PACK, col : col + BN],
-                            wsc.at(generation),
-                        )
-            with T.Vector() as sid, T.Stage(3, name="reduce"):
-                for p in T.unroll(PACK):
-                    if ACTIVATION_SCALE_MULTIPLIER == GROUP_SIZE / 2.0:
-                        scaled = wsc.at(generation)[p, :]
-                    else:
-                        T.mul(
-                            wsc.at(generation)[p, 64:],
-                            GROUP_SIZE / (2.0 * ACTIVATION_SCALE_MULTIPLIER),
-                            out=sw[0, :64],
-                        )
-                        T.mul(
-                            wsc.at(generation)[p, :64],
-                            GROUP_SIZE / (2.0 * ACTIVATION_SCALE_MULTIPLIER),
-                            out=sw[0, 64:],
-                        )
-                        scaled = sw[0, :]
-                    T.brcb(asc.at(generation)[p, :], out=brcb)
-                    T.mul_row_blocks(scaled, brcb, out=coeff[:VM, :])
-                    T.fma(
-                        part.at(generation)[p, :, :64],
-                        coeff[:VM, 64:],
-                        accum=z[0, :, :],
-                    )
-                    T.fma(
-                        part.at(generation)[p, :, 64:],
-                        coeff[:VM, :64],
-                        accum=z[1, :, :],
-                    )
-        with T.Vector() as sid:
-            for half in T.unroll(2):
-                result = T.cast(z[half, :, :], out=out)
-                T.copy(
-                    result,
-                    C[
-                        row + sid * VM : row + (sid + 1) * VM,
-                        col + half * 64 : col + (half + 1) * 64,
-                    ],
-                )
+                        with T.Vector() as sid, T.Stage(2, name="partial"):
+                            vector_row = row + sid * VM if ROW_SPLIT else row
+                            vector_valid = VM if ROW_SPLIT else mvalid
+                            vector_col = col if ROW_SPLIT else col + sid * VN
+                            with T.CopyGroup(name="vector_batch"):
+                                if ROW_SPLIT:
+                                    T.copy(
+                                        row_bridge[
+                                            group,
+                                            generation % BRIDGE_SLOTS,
+                                            :valid_groups,
+                                            sid * VM : (sid + 1) * VM,
+                                            :,
+                                        ],
+                                        row_part.at(generation)[:valid_groups, :, :],
+                                    )
+                                else:
+                                    T.copy(
+                                        col_bridge[
+                                            group,
+                                            generation % BRIDGE_SLOTS,
+                                            : valid_groups * BM,
+                                            sid * VN : (sid + 1) * VN,
+                                        ],
+                                        col_part.at(generation)[
+                                            : valid_groups * VM, :VN
+                                        ],
+                                    )
+                                for p in T.unroll(valid_groups):
+                                    if ROW_SPLIT:
+                                        T.copy(
+                                            source_as[
+                                                kg + p, vector_row : vector_row + VM
+                                            ],
+                                            a_scale.at(generation)[p, :VM],
+                                        )
+                                    else:
+                                        T.copy(
+                                            source_as[
+                                                kg + p, vector_row : vector_row + VM
+                                            ],
+                                            a_scale.at(generation)[p, :VM],
+                                            valid=vector_valid,
+                                        )
+                                    if ROW_SPLIT == False:
+                                        T.copy(
+                                            source_ws[
+                                                kg + p, vector_col : vector_col + VN
+                                            ],
+                                            w_scale.at(generation)[p, :],
+                                        )
+                                if ROW_SPLIT:
+                                    if ACTIVATION_SCALE_MULTIPLIER == GROUP_SIZE / 2.0:
+                                        T.copy(
+                                            source_ws[
+                                                kg : kg + valid_groups,
+                                                col + 64 : col + BN,
+                                            ],
+                                            w_scale.at(generation)[:valid_groups, :64],
+                                        )
+                                        T.copy(
+                                            source_ws[
+                                                kg : kg + valid_groups, col : col + 64
+                                            ],
+                                            w_scale.at(generation)[:valid_groups, 64:],
+                                        )
+                                    else:
+                                        for p in T.unroll(valid_groups):
+                                            T.copy(
+                                                source_ws[
+                                                    kg + p, vector_col : vector_col + VN
+                                                ],
+                                                w_scale.at(generation)[p, :],
+                                            )
+                        with T.Vector() as sid, T.Stage(3, name="reduce"):
+                            for p in T.unroll(valid_groups):
+                                if ROW_SPLIT:
+                                    if ACTIVATION_SCALE_MULTIPLIER == GROUP_SIZE / 2.0:
+                                        scaled = w_scale.at(generation)[p, :]
+                                    else:
+                                        T.mul(
+                                            w_scale.at(generation)[p, 64:],
+                                            GROUP_SIZE
+                                            / (2.0 * ACTIVATION_SCALE_MULTIPLIER),
+                                            out=row_sw[0, :64],
+                                        )
+                                        T.mul(
+                                            w_scale.at(generation)[p, :64],
+                                            GROUP_SIZE
+                                            / (2.0 * ACTIVATION_SCALE_MULTIPLIER),
+                                            out=row_sw[0, 64:],
+                                        )
+                                        scaled = row_sw[0, :]
+                                    T.brcb(a_scale.at(generation)[p, :], out=broadcast)
+                                    T.mul_row_blocks(
+                                        scaled, broadcast, out=row_coeff[:VM, :]
+                                    )
+                                    T.fma(
+                                        row_part.at(generation)[p, :, :64],
+                                        row_coeff[:VM, 64:],
+                                        accum=row_total[0, :, :],
+                                    )
+                                    T.fma(
+                                        row_part.at(generation)[p, :, 64:],
+                                        row_coeff[:VM, :64],
+                                        accum=row_total[1, :, :],
+                                    )
+                                else:
+                                    if ACTIVATION_SCALE_MULTIPLIER == GROUP_SIZE / 2.0:
+                                        ws = w_scale.at(generation)[p, :]
+                                    else:
+                                        ws = T.mul(
+                                            w_scale.at(generation)[p, :],
+                                            GROUP_SIZE
+                                            / (2.0 * ACTIVATION_SCALE_MULTIPLIER),
+                                            out=col_sw,
+                                        )
+                                    coeff = T.mul(
+                                        ws[None, :],
+                                        a_scale.at(generation)[p, :VM][:, None],
+                                        out=col_coeff[0:VM, :],
+                                        scratch=broadcast,
+                                    )
+                                    T.fma(
+                                        col_part.at(generation)[
+                                            p * VM : (p + 1) * VM, :
+                                        ],
+                                        coeff,
+                                        accum=col_total,
+                                    )
+                            if ROW_SPLIT == False:
+                                if kg + valid_groups == K // GROUP_SIZE:
+                                    result = T.cast(col_total, out=col_output)
+                                    T.copy(
+                                        result,
+                                        destination[
+                                            row : row + VM,
+                                            col + sid * VN : col + (sid + 1) * VN,
+                                        ],
+                                        valid_rows=mvalid,
+                                    )
+                if ROW_SPLIT:
+                    with T.Vector() as sid:
+                        output_row = row + sid * VM
+                        for half in T.unroll(2):
+                            result = T.cast(row_total[half, :, :], out=row_output)
+                            T.copy(
+                                result,
+                                destination[
+                                    output_row : output_row + VM,
+                                    col + half * 64 : col + (half + 1) * 64,
+                                ],
+                            )
 
 
 @T.inline
@@ -492,9 +510,7 @@ def _gemm_macro(
 ):
     BRIDGE_SLOTS = 4
     assert GROUP_SIZE == 128 or GROUP_SIZE == 256, "group128/256 required"
-    assert N > 0 and N % 256 == 0, (
-        "complete 256x256 macro tiles required"
-    )
+    assert N > 0 and N % 256 == 0, "complete 256x256 macro tiles required"
     assert K > 0 and K % GROUP_SIZE == 0, "group-aligned positive K required"
     assert BRIDGE_SLOTS == 2 or BRIDGE_SLOTS == 3 or BRIDGE_SLOTS == 4, (
         "two to four GM bridge slots required"
@@ -512,7 +528,7 @@ def _gemm_macro(
     part = T.alloc_ub((VM, BN), T.f16, slots=2)
     asc = T.alloc_ub((256,), T.f16, slots=2)
     wsc = T.alloc_ub((2, BN), T.f16, slots=2)
-    # Retain the bulk kernel's coefficient/FP32 bank phase.
+    # Keep the coefficient and FP32 accumulator bank phases separate.
     sw = T.alloc_ub((2, BN), T.f16)
     coeff = T.alloc_ub((VM + 1, BN), T.f16)
     brcb = T.alloc_ub((VM, 16), T.f16)
@@ -646,7 +662,7 @@ def w8a8_group(
     GROUP_SIZE: T.constexpr = 128,
     ACTIVATION_SCALE_MULTIPLIER: T.constexpr = 1.0,
     BRIDGE_SLOTS: T.constexpr = 2,
-    IMPLEMENTATION: T.constexpr = "general",
+    IMPLEMENTATION: T.constexpr = "blocked",
 ):
     with T.Kernel(GROUPS, kind="mixed") as group:
         if IMPLEMENTATION == "tiled":
@@ -664,23 +680,8 @@ def w8a8_group(
                 GROUP_SIZE,
                 ACTIVATION_SCALE_MULTIPLIER,
             )
-        elif IMPLEMENTATION == "bulk":
-            _gemm_bulk(
-                A,
-                W,
-                AS,
-                WS,
-                C,
-                group,
-                M,
-                N,
-                K,
-                GROUPS,
-                GROUP_SIZE,
-                ACTIVATION_SCALE_MULTIPLIER,
-            )
         else:
-            _gemm_general(
+            _gemm_blocked(
                 A,
                 W,
                 AS,
@@ -730,8 +731,27 @@ def w8a8_batched(
     BRIDGE_SLOTS: T.constexpr = 2,
 ):
     with T.Kernel(GROUPS, kind="mixed") as group:
-        _gemm_general(
-            A, W, AS, WS, C, group, M, N, K, GROUPS, GROUP_SIZE,
-            ACTIVATION_SCALE_MULTIPLIER, BM, BN, "bf16", PACK, PART_SLOTS,
-            C0_SLOTS, B0_SLOTS, BRIDGE_SLOTS, BATCHES, True,
+        _gemm_blocked(
+            A,
+            W,
+            AS,
+            WS,
+            C,
+            group,
+            M,
+            N,
+            K,
+            GROUPS,
+            GROUP_SIZE,
+            ACTIVATION_SCALE_MULTIPLIER,
+            BM,
+            BN,
+            "bf16",
+            PACK,
+            PART_SLOTS,
+            C0_SLOTS,
+            B0_SLOTS,
+            BRIDGE_SLOTS,
+            BATCHES,
+            True,
         )

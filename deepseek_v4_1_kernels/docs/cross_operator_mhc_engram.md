@@ -69,12 +69,10 @@ ASCEND_RT_VISIBLE_DEVICES=2 ASCEND_DEVICE_ID=0 \
 ```
 
 参数 `--only mhc|engram` 可分开运行；`--rows` 改变第一条链的测试 shape。
-该测试只加载已有产物，不在线编译。需要：
+mHC 通过工具链 JIT 在 Graph 捕获前准备；native 组件需显式构建。测试使用：
 
-- `build/native/` 中的 mhc、router、engram、engram_ops、ced。
-- `build/af/` 的 mhc_project / mhc_combine_norm / mhc_post / clipped_swiglu。
-- `build/projection-agent/` 的 dense-up / dense-down。
-- `build/integration-projection-router/dense_projection.so`：K5120 / N384 / FP32。
+- `build/native/` 中的 router、engram、engram_ops、ced；mHC 全部使用 AscendFlow JIT。
+- AscendFlow 工具链与 JIT 缓存；mHC/shared MLP/router projection 的报告记录实际 JIT 库身份。
 - `build/integration-projection-engram/dense_projection.so`：K6144 / N25600 / BF16。
 
 路径均可用参数覆盖。默认记录写入 `runs/integration/mhc_engram.json`，

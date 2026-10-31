@@ -31,7 +31,7 @@ def main():
 
     native = native_library_path()
     library = load_library(native)
-    required = ("mhc_reduce_stats", "router_plan", "mxfp4_prefill_expert")
+    required = ("router_plan", "mxfp4_prefill_expert")
     for entry in required:
         getattr(library, entry)
     for dependency in ("ascendflow", "xdsl", "z3"):

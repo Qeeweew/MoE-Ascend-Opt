@@ -237,25 +237,6 @@ void fp8_weight(int64_t blocks, const at::Tensor &codes, const at::Tensor &scale
                             ptr(lut), ptr(groups), rows, cols);
 }
 #endif
-#ifdef DSV41_MHC
-void mhc_reduce_stats(int64_t blocks, const at::Tensor &projection, const at::Tensor &squares,
-                      const at::Tensor &scale, const at::Tensor &base, const at::Tensor &pre,
-                      const at::Tensor &post, const at::Tensor &comb, int64_t rows,
-                      int64_t padded_rows, int64_t splits, int64_t width, double rms_eps) {
-    c10_npu::NPUGuard guard(projection.device());
-    auto stream = c10_npu::getCurrentNPUStream(projection.get_device());
-    track(projection, stream);
-    track(squares, stream);
-    track(scale, stream);
-    track(base, stream);
-    track(pre, stream);
-    track(post, stream);
-    track(comb, stream);
-    dsv41_mhc_reduce_stats_launch(stream.stream(), u32(blocks), ptr(projection), ptr(squares),
-                                  ptr(scale), ptr(base), ptr(pre), ptr(post), ptr(comb), rows,
-                                  padded_rows, splits, width, f32(rms_eps));
-}
-#endif
 #ifdef DSV41_MXFP4_PREFILL
 void mxfp4_decode(int64_t blocks, const at::Tensor &packed, const at::Tensor &gateup,
                   const at::Tensor &down, const at::Tensor &metadata, int64_t segments) {
@@ -521,12 +502,6 @@ void register_native(torch::Library &m) {
     m.def("fp8_weight(int blocks, Tensor codes, Tensor scales, Tensor(a!) out, Tensor lut, Tensor "
           "groups, int rows, int cols) -> ()",
           &fp8_weight);
-#endif
-#ifdef DSV41_MHC
-    m.def("mhc_reduce_stats(int blocks, Tensor projection, Tensor squares, Tensor scale, Tensor "
-          "base, Tensor(a!) pre, Tensor(a!) post, Tensor(a!) comb, int rows, int padded_rows, int "
-          "splits, int width, float rms_eps) -> ()",
-          &mhc_reduce_stats);
 #endif
 #ifdef DSV41_MXFP4_PREFILL
     m.def("mxfp4_decode(int blocks, Tensor packed, Tensor(a!) gateup, Tensor(a!) down, Tensor "

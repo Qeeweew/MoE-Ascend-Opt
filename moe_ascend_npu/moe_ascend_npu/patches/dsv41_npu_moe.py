@@ -35,7 +35,16 @@ def projections(experts, hidden, width, policy):
     result, packing = [], []
     for k, n in ((hidden, 2 * width), (width, hidden)):
         params = native_policy(k, n, policy=policy)
-        result.append(MXFP4GroupedGemm(runtime, logical_k=k, logical_n=n, experts=experts, policy=policy, metadata=True))
+        result.append(
+            MXFP4GroupedGemm(
+                runtime,
+                logical_k=k,
+                logical_n=n,
+                experts=experts,
+                policy=policy,
+                metadata=True,
+            )
+        )
         packing.append((params["PANEL_K"], min(params["BN"], 128)))
     return tuple(result), tuple(packing)
 
@@ -45,6 +54,47 @@ def activation(width):
     from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import MXFP4SwiGLU
 
     return MXFP4SwiGLU(logical_d=width, prefix=True)
+
+
+class ExpertScratch:
+    """Serial layers share intermediate activations on one execution stream.
+
+    Graphs keep their old generation when an eager prefill grows the arena.
+    The combined model output remains independently allocated by the caller.
+    """
+
+    def __init__(self, device, hidden, width):
+        self.device, self.hidden, self.width = device, hidden, width
+        self.capacity, self.buffers, self.retired = 0, None, []
+        self.captured = False
+
+    def get(self, rows):
+        capturing = torch.npu.is_current_stream_capturing()
+        if rows > self.capacity:
+            if capturing:
+                raise RuntimeError("warm resident expert scratch before Graph capture")
+            capacity = max(rows, 2 * self.capacity)
+            buffers = tuple(
+                torch.empty(shape, dtype=dtype, device=self.device)
+                for shape, dtype in (
+                    ((capacity, self.hidden), torch.float16),
+                    ((capacity,), torch.int64),
+                    ((capacity, 2 * self.width), torch.float16),
+                    ((capacity, self.width), torch.float16),
+                    ((capacity, self.hidden), torch.float16),
+                )
+            )
+            if self.buffers is not None and self.captured:
+                self.retired.append(self.buffers)
+            self.capacity, self.buffers = capacity, buffers
+            self.captured = False
+        self.captured |= capturing
+        return tuple(value[:rows] for value in self.buffers)
+
+
+@cache
+def expert_scratch(device, stream, hidden, width):
+    return ExpertScratch(device, hidden, width)
 
 
 @cache
@@ -245,9 +295,20 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
 
         if not hasattr(self, "routes"):
             self.routes = MXFP4Routes(device=x.device)
-        sorted_x, inverse = self.routes.gather(x, routing)
+        rows = routing.ids.numel()
+        arena = expert_scratch(
+            x.device, torch.npu.current_stream(x.device).npu_stream, self.h, self.i
+        )
+        sorted_x, inverse, gate_up, activated, values = arena.get(rows)
+        self.routes.gather(x, routing, out=sorted_x, inverse=inverse)
         policy = "large" if sorted_x.shape[0] >= self.e * 128 else "small"
-        values = self.locals[policy](sorted_x, routing.metadata)
+        self.locals[policy](
+            sorted_x,
+            routing.metadata,
+            gate_up=gate_up,
+            activation=activated,
+            out=values,
+        )
         return self.routes.combine(values, inverse, routing)
 
 

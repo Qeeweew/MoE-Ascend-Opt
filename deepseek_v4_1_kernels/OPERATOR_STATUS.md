@@ -11,14 +11,14 @@ AscendFlow 缺失能力暂用 Ascend C；小型通用编译器特性单独验证
 | RMSNorm / clipped SwiGLU | AscendFlow；FP32统计与Newton修正、主eps1e-20、clamp10 | 主代理102项基础组合通过；D128索引串联通过；scratch按32B对齐 |
 | RoPE / Index quant / scatter | Ascend C；RoPE尾64维strided DMA/双缓冲/跨head trig广播；Q FP16 scale / K FP32 codes、重复slot last-wins | 原132数值组+22 cache gather组、新增56项tile/8K/32K/跨2GiB与Graph、真实SGLang两项串联通过；32K主RoPE27.79→1.73ms；重构前32K server已复测，见prefill记录；[接口](docs/position_quant.md) |
 | C1/C2 compressor | Ascend C ABI2；C2 FP32 pool→BF16 norm、even RoPE anchor、只提交accepted prefix | 主代理272项通过；[接口](docs/compressor.md) |
-| mHC pre/post/head | AscendFlow IEEE FP32 Cube/AIV统一投影；动态K分区、L1驻留Fn、固定ring；Ascend C Sinkhorn保留完整FP32与lag语义 | 统一路径158项通过，含8K/32K采样、真实0/20/39层权重、更新输入Graph与跨长度ring复用；32K server、32769-token跨块和target/draft Graph1..8通过，未单独隔离mHC收益；[接口](docs/mhc.md) |
+| mHC pre/post/head | 全部AscendFlow：FP32向量/Cube投影、归并/RMS/20轮Sinkhorn、分块stats/post与post→下一combine/norm融合；保留lag与BF16边界，无SyncAll | 独立算子313项、shared/router串联60项、真实0/20/39层、8K/32K统计采样及checkpoint状态机Graph通过；本次八卡16K单流、8/64并发和实际融合task验收通过。完整任务质量及全模型prefill性能无回退未验收；[接口](docs/mhc.md) |
 | Engram host gather | Ascend C；主机E4M3/E8M0→命中行BF16 | 全编码、32项、实际2.06GiB/跨2GiB和Graph通过；[接口](docs/engram.md) |
 | Engram hash/history/gate | Ascend C；真实tokenizer/prime/multipliers、整数hash、accepted commit；history紧凑INT32 `[slots,3]`，native ABI4 | 本轮36项及真实SGLang checkpoint/hash/history/gate Graph通过；未重新验收全量host表加载 |
 | BF16 dense / grouped wo_a | AscendFlow；显式BF16/F32输出、wo_a直接读取checkpoint布局 | wo_a新增54项通过，含8K/32K Graph及零额外layout allocation；真实SGLang投影2项、32K server和跨块通过；同进程wo_a A/B吞吐提升9.6%；历史projection/shared576项和checkpoint投影/Norm120项；[接口](docs/projection.md) |
 | shared MLP | BF16 gate/up→clipped SwiGLU→down，独立shared系数 | 三seed/M0..8/33/257、FP64误差预算和Graph通过；见上一项 |
 | dense FP8 loader | Ascend C；32×32 E8M0 scale、有限分块staging | 主代理27项/真实shared w1全量逐位通过；[接口](docs/fp8_weight.md) |
 | AscendFlow JIT/launch | DSL直接声明@jit、提前bind；ops无离线兼容分支；删除项目AF C++桥接与runtime转发层；Graph捕获前准备 | 真实冷编译、禁止编译的跨进程缓存、预绑定/非默认stream/更新Graph验收；[接口与构建](docs/build.md) |
-| W8A8 group128/256 | 单一AscendFlow源码内含量化与GEMM，constexpr选择通用/bulk/macro；INT8 Cube、FIX→FP16、混合FMA累计FP32；ND/NZ | 独立数值/容量合同、10个shape共68个设备数值用例与35组Graph扫描通过。量化改为紧凑block8归约及双缓冲，M4096八输入轮换217.30→120.70µs；历史静态M版本在编译器审计后7个M的量化/GEMM共14份ASC仅入口改名，指令完全一致。完整M4096扫描1.475ms，配对A/B收益有波动；[合同与数据](docs/w8a8.md) |
+| W8A8 group128/256 | AscendFlow统一blocked流水与macro复用块；无K1024限制；INT8 Cube、FIX→FP16、混合FMA累计FP32；ND/NZ | 独立尾组/尾行、G128/G256、ND/NZ、B1/3/8/21、M32769及更新输入/权重/scale Graph资格通过；普通/merged Linear与真实wo_a的M0/1/6/8/128/129/2048接入回归通过；完整任务质量仍未验收；[合同](docs/w8a8.md) |
 | Router | Ascend C；4行Block/WholeReduce top6、sqrtsoftplus、普通/视觉bias仅选集、128/top3；实际行bias准备；同时输出counts及紧凑稳定分桶，无Torch sort | 完整plan130项、普通接口60项及Graph通过；真实MoE/SGLang adapter M1/6/33/129/1025通过；draft M1设备task3.932→3.468 µs，32K完整路由38.78→2.20 ms；重构前32K server已复测，见prefill记录；有限输入，tie顺序未指定；[接口](docs/router.md) |
 | CED tail primitives | Ascend C；per-request tail map、BF16/F32/I32/I64 row movement | 主代理142项、canary和Graph通过；[接口](docs/ced.md) |
 | draft noncausal attention | AscendFlow；动态 B/T，分页KV直接读入L1；128context+完整draft block、sink一次；无独立GM window/gather | 本轮22项含single-request257/S512与更新Graph通过；另19项独立FP64参考、future可见性、元数据边界与canary通过；SGLang B1..8/replay接线3项通过（全checkpoint加载项未运行） |
@@ -48,7 +48,7 @@ G256 W8A8 新增 batched `[M,B,K]×[B*N,K]→[M,B,N]`，量化直接输出 batch
 真实 wo_a B8/N1024/K4096 的 M1/6/128 eager 与更新输入 Graph 通过；
 M6 另通过独立整数分组参考、量化和 canary 验收。普通/merged Linear 流式
 INT8 加载及 M0/1/6/128 路径通过。M 已改为 runtime：M1..31 的多个长度、
-M128/256 bulk、M4096/8192 macro 共用各自分块二进制，独立数值及 canary
+blocked与macro复用各自的运行时M分块二进制，独立数值及 canary
 通过；新版本 Linear/merged 与真实 batched wo_a 更新输入 Graph 通过，编译器
 有效元素 DMA 的 131 项受影响回归通过。
 此前完整模型 attention DP8 / MoE TP8 已分配 1M 缓存并捕获 decode Graph

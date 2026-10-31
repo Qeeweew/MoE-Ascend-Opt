@@ -9,16 +9,15 @@ and ends when the first request finishes, excluding prefill and the ragged tail.
 from __future__ import annotations
 
 import argparse
-from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 import csv
 import json
-from pathlib import Path
 import statistics
 import threading
 import time
 import urllib.request
-
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 PROMPTS = [
     "The capital of France is",
@@ -42,7 +41,7 @@ def request(url, path, body=None):
         return json.load(response)
 
 
-def generate(url, text, tokens, barrier=None):
+def generate(url, text, tokens, barrier=None, dp_rank=None):
     body = {
         "text": text,
         "stream": True,
@@ -52,8 +51,11 @@ def generate(url, text, tokens, barrier=None):
             "ignore_eos": True,
         },
     }
+    if dp_rank is not None:
+        body["routed_dp_rank"] = dp_rank
     req = urllib.request.Request(
-        url + "/generate", data=json.dumps(body).encode(),
+        url + "/generate",
+        data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"},
     )
     if barrier is not None:
@@ -74,10 +76,13 @@ def generate(url, text, tokens, barrier=None):
                 events.append([time.monotonic_ns(), count])
     assert final is not None and events, final
     assert final["meta_info"]["completion_tokens"] == tokens, final
+    if dp_rank is not None:
+        assert final["meta_info"]["dp_rank"] == dp_rank, final
     assert (final["meta_info"].get("finish_reason") or {}).get("type") != "abort", final
     elapsed = (events[-1][0] - events[0][0]) / 1e9
     return {
-        "start_ns": start, "events": events,
+        "start_ns": start,
+        "events": events,
         "ttft_ms": (events[0][0] - start) / 1e6,
         "decode_tokens_per_second": (tokens - events[0][1]) / elapsed,
         "tpot_ms": elapsed * 1000 / (tokens - events[0][1]),
@@ -101,13 +106,17 @@ def summarize_profile(prefix, begin, end):
         routes = sum(int(row["routes"]) for row in rows)
         unique = sum(int(row["active_experts"]) for row in rows)
         result[key] = {
-            "calls": len(rows), "engines": len({row["engine"] for row in rows}),
+            "calls": len(rows),
+            "engines": len({row["engine"] for row in rows}),
             "rows_histogram": dict(Counter(int(row["rows"]) for row in rows)),
             "nodes": sorted({int(row["nodes"]) for row in rows}),
             "workers": sorted({int(row["workers"]) for row in rows}),
-            "cpu_ms_sum": cpu_ms, "cpu_ms_per_call": cpu_ms / len(rows),
+            "cpu_ms_sum": cpu_ms,
+            "cpu_ms_per_call": cpu_ms / len(rows),
             "cpu_ms_median": statistics.median(float(row["cpu_ms"]) for row in rows),
-            "cpu_ms_p90": sorted(float(row["cpu_ms"]) for row in rows)[int(.9 * (len(rows) - 1))],
+            "cpu_ms_p90": sorted(float(row["cpu_ms"]) for row in rows)[
+                int(0.9 * (len(rows) - 1))
+            ],
             "active_experts_per_call": unique / len(rows),
             "routes_per_call": routes / len(rows),
             "routes_per_unique_expert": routes / unique if unique else None,
@@ -126,15 +135,29 @@ def main():
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--prompt-offset", type=int, default=0)
-    parser.add_argument("--chat", action="store_true", help="Use the official V4.1 chat encoder")
+    parser.add_argument(
+        "--chat", action="store_true", help="Use the official V4.1 chat encoder"
+    )
+    parser.add_argument(
+        "--dp-rank",
+        type=int,
+        help="Pin requests to one attention DP rank for paired measurements",
+    )
     parser.add_argument("--profile-prefix", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.tokens < 2 or args.rounds < 1 or any(n < 1 for n in args.concurrency):
         parser.error("tokens >= 2, rounds >= 1 and positive concurrency are required")
-    report = {"server_info": request(args.url, "/server_info"),
-              "prompt_offset": args.prompt_offset, "chat": args.chat,
-              "tokens": args.tokens, "cases": []}
+    if args.dp_rank is not None and args.dp_rank < 0:
+        parser.error("dp-rank must be nonnegative")
+    report = {
+        "server_info": request(args.url, "/server_info"),
+        "prompt_offset": args.prompt_offset,
+        "chat": args.chat,
+        "dp_rank": args.dp_rank,
+        "tokens": args.tokens,
+        "cases": [],
+    }
     assert not report["server_info"].get("disable_cuda_graph", False)
     args.output.parent.mkdir(parents=True, exist_ok=True)
 
@@ -146,15 +169,26 @@ def main():
     if args.chat:
         from sglang.srt.entrypoints.openai.encoding_dsv41 import encode_messages
 
-        prompts = [encode_messages([{"role": "user", "content": text}], thinking_mode="chat")
-                   for text in PROMPTS]
+        prompts = [
+            encode_messages([{"role": "user", "content": text}], thinking_mode="chat")
+            for text in PROMPTS
+        ]
     for concurrency in args.concurrency:
         # Warm the exact prompt mix and batch size before measured requests.
         for iteration in range(args.rounds + 1):
             barrier = threading.Barrier(concurrency)
             with ThreadPoolExecutor(max_workers=concurrency) as pool:
-                futures = [pool.submit(generate, args.url, prompts[(i + args.prompt_offset) % len(prompts)],
-                                       args.tokens, barrier) for i in range(concurrency)]
+                futures = [
+                    pool.submit(
+                        generate,
+                        args.url,
+                        prompts[(i + args.prompt_offset) % len(prompts)],
+                        args.tokens,
+                        barrier,
+                        args.dp_rank,
+                    )
+                    for i in range(concurrency)
+                ]
                 requests = [future.result() for future in futures]
             begin = max(row["events"][0][0] for row in requests)
             end = min(row["events"][-1][0] for row in requests)
@@ -165,19 +199,31 @@ def main():
                 for row in requests
             )
             case = {
-                "concurrency": concurrency, "iteration": iteration, "warmup": iteration == 0,
-                "steady_start_ns": begin, "steady_end_ns": end,
+                "concurrency": concurrency,
+                "iteration": iteration,
+                "warmup": iteration == 0,
+                "steady_start_ns": begin,
+                "steady_end_ns": end,
                 "aggregate_decode_tokens_per_second": completed * 1e9 / (end - begin),
-                "per_request_decode_tokens_per_second": statistics.mean(row["decode_tokens_per_second"] for row in requests),
-                "per_request_tpot_ms": statistics.mean(row["tpot_ms"] for row in requests),
+                "per_request_decode_tokens_per_second": statistics.mean(
+                    row["decode_tokens_per_second"] for row in requests
+                ),
+                "per_request_tpot_ms": statistics.mean(
+                    row["tpot_ms"] for row in requests
+                ),
                 "requests": requests,
             }
             if args.profile_prefix:
                 case["cpu_moe"] = summarize_profile(args.profile_prefix, begin, end)
-                assert case["cpu_moe"].get("target", {}).get("calls", 0), "missing CPU profile"
+                assert case["cpu_moe"].get("target", {}).get("calls", 0), (
+                    "missing CPU profile"
+                )
             report["cases"].append(case)
             save()
-            print(json.dumps({k: v for k, v in case.items() if k != "requests"}), flush=True)
+            print(
+                json.dumps({k: v for k, v in case.items() if k != "requests"}),
+                flush=True,
+            )
     report["status"] = "passed"
     save()
 

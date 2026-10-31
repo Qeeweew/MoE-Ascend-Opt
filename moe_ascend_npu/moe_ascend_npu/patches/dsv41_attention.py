@@ -1,6 +1,6 @@
-"""Single-NPU V4.1 attention adapter over the independently built 910B ops.
+"""V4.1 attention adapter over the independently built 910B ops.
 
-Prefill uses scheduler metadata; verify materializes device metadata in Graph.
+Prefill uses scheduler metadata; decode/verify build device metadata in Graph.
 Buffers retain their addresses across replay; forward never reads the host.
 """
 
@@ -11,13 +11,14 @@ from types import SimpleNamespace
 
 import torch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+
 from moe_ascend_npu.patches.dsv41_projection import gather_rope
 
 logger = logging.getLogger(__name__)
 
 
 class DSV41AttentionBackend(AttentionBackend):
-    # Scheduler CPU lengths remain available for prefill. DSpark verify uses
+    # Scheduler CPU lengths remain available for prefill. Decode and verify use
     # device positions, so FutureMap must not pull a per-round CPU mirror.
     needs_cpu_seq_lens = False
 
@@ -43,8 +44,14 @@ class DSV41AttentionBackend(AttentionBackend):
         args = runner.server_args
         self.batch_capacity = args.max_running_requests
         chunk = args.chunked_prefill_size
-        if self.batch_capacity is None or chunk is None or min(self.batch_capacity, chunk) <= 0:
-            raise ValueError("V4.1 attention requires explicit positive max_running_requests and chunked_prefill_size")
+        if (
+            self.batch_capacity is None
+            or chunk is None
+            or min(self.batch_capacity, chunk) <= 0
+        ):
+            raise ValueError(
+                "V4.1 attention requires explicit positive max_running_requests and chunked_prefill_size"
+            )
         self.buckets = {}
         self.operators = {}
         self.sources = {}
@@ -196,18 +203,15 @@ class DSV41AttentionBackend(AttentionBackend):
             return
         self.tail_forward_metadata = None
         self._ced_pending = None
-        if not (
-            fb.forward_mode.is_decode()
-            or fb.forward_mode.is_extend_without_speculative()
-        ):
+        if fb.forward_mode.is_decode():
+            return self._stage_decode_metadata(fb)
+        if not fb.forward_mode.is_extend_without_speculative():
             raise ValueError(
                 "V4.1 910B integration currently accepts ordinary prefill/decode"
             )
         batch, rows = fb.batch_size, fb.input_ids.numel()
         meta = self._bucket(batch, rows, fb.forward_mode.is_decode())
-        counts = (
-            [1] * batch if fb.forward_mode.is_decode() else list(fb.extend_seq_lens_cpu)
-        )
+        counts = list(fb.extend_seq_lens_cpu)
         lengths = fb.seq_lens_cpu[:batch].to(device="cpu", dtype=torch.int32)
         if bool(((lengths < 0) | (lengths > self.context_len)).any()):
             raise ValueError("V4.1 request exceeds deployment context capacity")
@@ -294,8 +298,74 @@ class DSV41AttentionBackend(AttentionBackend):
             coverage = self.pool._dsv41_ced_coverage
             full_cpu = meta.full_slots.cpu()
             coverage.invalidate(full_cpu)
-            if not fb.forward_mode.is_decode():
-                self._init_tail_metadata(fb, meta, cu, counts, lengths)
+            self._init_tail_metadata(fb, meta, cu, counts, lengths)
+
+    def _stage_decode_metadata(self, fb):
+        """Stage only device inputs; positions carry the actual decode prefix.
+
+        The replay view uses captured rows even on an idle attention DP rank.
+        Its request zero must neither write KV nor advance a real compressor.
+        Cache locations can contain fewer rows than the captured batch.
+        """
+        batch = fb.batch_size
+        if fb.input_ids.numel() != batch or fb.positions.numel() != batch:
+            raise ValueError("ordinary decode requires one input row per request")
+        meta = self._bucket(batch, batch, True)
+        if not hasattr(meta, "decode_requests"):
+            meta.decode_requests = torch.empty(
+                batch, dtype=torch.int64, device=self.device
+            )
+        if self.invalid_requests:
+            requests = fb.req_pool_indices[:batch].cpu().tolist()
+            if self.invalid_requests.intersection(requests):
+                raise RuntimeError(
+                    "release V4.1 request slots invalidated by a failed CED forward"
+                )
+        slots = fb.out_cache_loc
+        if slots.numel() > batch:
+            raise ValueError("decode cache locations exceed captured query rows")
+        meta.full_slots.fill_(-1)
+        meta.full_slots[: slots.numel()].copy_(slots)
+        meta.decode_requests.copy_(fb.req_pool_indices[:batch])
+        meta.starts.copy_(fb.positions)
+        self.forward_metadata = meta
+        # Allocator free/remap invalidates CED coverage for the new suffix.
+        # As with verify, no CPU coverage readback is needed here.
+
+    def init_forward_metadata_in_graph(self, fb):
+        if not fb.forward_mode.is_decode():
+            return
+        meta = self.forward_metadata
+        batch, requests = meta.batch, meta.decode_requests
+        live = requests != 0
+        prefix = torch.where(live, meta.starts, 0)
+        total = (prefix + 1).int()
+        meta.cu.copy_(torch.arange(batch + 1, dtype=torch.int32, device=self.device))
+        meta.lengths.copy_(total)
+        meta.requests.copy_(
+            torch.where(
+                live,
+                requests,
+                self.pool.num_req_slots + torch.arange(batch, device=self.device),
+            ).int()
+        )
+        meta.accepted.copy_(live.int())
+        meta.starts.copy_(prefix)
+        token_table = self.req_pool.req_to_token
+        indices = requests[:, None] * token_table.shape[1] + self.page_columns[None, :]
+        full_pages = (
+            token_table.view(-1).index_select(0, indices.flatten()).view(batch, -1)
+        )
+        meta.compressed_table.copy_((full_pages // 128).int())
+        meta.table.copy_(
+            (self.pool.translate_loc_from_full_to_swa(full_pages.long()) // 128).int()
+        )
+        meta.full_slots.masked_fill_(~live, -1)
+        translated = self.pool.translate_loc_from_full_to_swa(meta.full_slots)
+        meta.swa_slots.copy_(torch.where(live, translated, -1))
+        for ratio in (1, 2):
+            meta.cmp_lengths[ratio].copy_(total // ratio)
+            meta.residual[ratio].copy_(total % ratio)
 
     def _init_tail_metadata(self, fb, full, cu, counts, lengths):
         from deepseek_v4_1_kernels.ops.ced import tail_capacity
@@ -532,7 +602,6 @@ class DSV41AttentionBackend(AttentionBackend):
 
 def apply():
     from sglang.srt.layers.attention import attention_registry
-    from sglang.srt.models.deepseek_v4 import MQALayer
 
     original = attention_registry.ATTENTION_BACKENDS["dsv4"]
     if getattr(original, "_dsv41_910b", False):

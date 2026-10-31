@@ -68,6 +68,9 @@ def apply():
     original_stats = mhc._mix_stats_impl
     original_combine = mhc._combine
     original_post = mhc.post
+    original_post_fusion = mhc._post_fusion
+    original_attn_post = mhc.run_attn_post
+    original_moe_post = mhc.run_moe_post
     original_boundary = mhc.make_boundary
     original_refresh = deepseek_v4.DeepseekV4DecoderLayer.refresh_mhc_norm_weight_cache
     original_head_collapse = kernel_mhc.hc_combine
@@ -106,11 +109,67 @@ def apply():
             comb.contiguous(),
         )
 
+    def fused_post_runner(original):
+        @wraps(original)
+        def run(hc, out, residual, *, stats_stream, next, world_size, precomputed=None):
+            if (
+                _supported(hc.cfg, residual)
+                and isinstance(out, torch.Tensor)
+                and precomputed is None
+                and 0 < residual.shape[0] <= 10
+            ):
+                _validate_config(hc.cfg)
+                # A Tensor is already finalized/reduced by the sublayer. The
+                # collective/deferred-output variants retain their own owner.
+                # Four D1280 tiles per row fit one wave of 40 AIVs through M10.
+                # Small rows keep post D-tile parallelism while each tile
+                # independently computes the tiny triplet; no grid barrier.
+                updated, triplet = operator().stats_post(
+                    out.contiguous(), residual.contiguous(), hc.fn, hc.scale, hc.base
+                )
+                return mhc.HcState(updated, triplet.pre)
+            return original(
+                hc,
+                out,
+                residual,
+                stats_stream=stats_stream,
+                next=next,
+                world_size=world_size,
+                precomputed=precomputed,
+            )
+
+        return run
+
     @wraps(original_boundary)
     def boundary(norm, *, accepts_mxfp8, hc=None):
         if norm.weight.device.type == "npu" and (hc is None or hc.cfg.pre_from_prev):
-            return mhc.HcNextBoundary(norm, False, False, hc)
+            candidate = original_boundary(norm, accepts_mxfp8=False, hc=hc)
+            return mhc.HcNextBoundary(norm, False, candidate.norm_fusable, hc)
         return original_boundary(norm, accepts_mxfp8=accepts_mxfp8, hc=hc)
+
+    @wraps(original_post_fusion)
+    def post_fusion(hc, y, residual, coefficients, next):
+        if (
+            _supported(hc.cfg, residual)
+            and next is not None
+            and next.hc is not None
+            and next.hc.cfg.pre_from_prev
+            and next.norm_fusable
+            and y.shape[0] >= 16
+        ):
+            _validate_config(hc.cfg)
+            _validate_config(next.hc.cfg)
+            pre, post_mix, comb = coefficients
+            updated, normalized = operator().post_combine(
+                y.contiguous(),
+                residual.contiguous(),
+                pre.contiguous(),
+                post_mix.contiguous(),
+                comb.contiguous(),
+                _norm_weight(next.norm),
+            )
+            return mhc.HcState(updated, pre, mhc.HcNormed(normalized))
+        return original_post_fusion(hc, y, residual, coefficients, next)
 
     @wraps(original_refresh)
     def refresh(layer):
@@ -152,10 +211,13 @@ def apply():
     mhc._mix_stats_impl = stats
     mhc._combine = combine
     mhc.post = post
+    mhc._post_fusion = post_fusion
+    mhc.run_attn_post = fused_post_runner(original_attn_post)
+    mhc.run_moe_post = fused_post_runner(original_moe_post)
     mhc.make_boundary = boundary
     deepseek_v4.DeepseekV4DecoderLayer.refresh_mhc_norm_weight_cache = refresh
     kernel_mhc.hc_combine = head_collapse
     kernel_mhc.hc_broadcast = broadcast
     logger.info(
-        "V4.1/910B: AscendFlow mHC FP32 Cube/AIV projection, combine/post/head, native Sinkhorn installed"
+        "V4.1/910B: AscendFlow mHC projection, FP32 Sinkhorn, tiled stats/post and combine/head installed"
     )

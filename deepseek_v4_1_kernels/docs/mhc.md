@@ -1,10 +1,7 @@
-# DeepSeek V4.1 mHC：独立算子
+# DeepSeek V4.1 mHC
 
-实现覆盖真实的 FP32 mixing projection、triplet/Sinkhorn、输入 collapse + 主 RMSNorm、
-post 更新和 V4.1 head。没有要求调用者预计算 projection 或统计量，也未改编译器或上游 SGLang。
-已提供 SGLang 接入补丁；统一 Cube/AIV 路径完成独立算子与 Graph 验证，
-并通过32K server生成、32769-token跨块和target/draft batch1..8 Graph回归。
-本轮整模型性能和显存记录见[mxfp4 prefill](mxfp4_prefill.md)，完整任务质量仍未验收。
+V4.1 / 910B 的独立 AscendFlow 算子与 SGLang 状态机接入。
+所有 mHC 计算均使用工具链 JIT；不需要 native mHC 组件。
 
 ## 语义依据
 
@@ -49,61 +46,42 @@ R_next[i,h] = BF16(post[i] * X[h] + sum_j comb[j,i] * R[j,h])
 comb 的 source/destination 方向是 `[j,i]`。主模型最后的 V4.1 head 是 last_pre collapse
 再 final norm，复用同一 combine kernel；没有实现已淘汰 V4 的独立 learned hc_head_fn。
 
-## 实现和构建入口
+## 实现与调度
 
-AscendFlow 提供统一投影和三个状态操作：
-
-| entry | 工作 |
+| AscendFlow entry | 合同 |
 |---|---|
-| `mhc_project` | 所有 M>0 共用 IEEE FP32 Cube/AIV 流水线，L1 驻留权重、平方和及投影归并 |
-| `mhc_combine_norm` | previous_pre collapse，保留 BF16 中间舍入，再 FP32 主 norm |
-| `mhc_post` | 读取每个 residual tile 一次，生成全部 4 条输出 stream |
-| `mhc_collapse` | SGLang 最终 head 的 FP32 展平 state→BF16 collapse，保留独立 final norm 边界 |
+| `mhc_project_vector` | 小 M 的 FP32 向量 GEMV，10 个 K 分片 × 3 组输出列 |
+| `mhc_project` | 较大 M 的 FP32 Cube/AIV 投影和平方和，L1 驻留权重 |
+| `mhc_reduce_stats` | 按 K split 顺序归并、mixing RMS、sigmoid、20 轮 Sinkhorn |
+| `mhc_stats_post` | 归并/RMS/Sinkhorn 与 post 融合；各 hidden tile 独立计算 triplet |
+| `mhc_combine_norm` | previous_pre collapse → BF16 舍入 → 主 RMSNorm |
+| `mhc_post` | 独立 post，保留 BF16 state 边界 |
+| `mhc_post_combine_norm` | post → BF16 state → current_pre collapse → BF16 → 下一主 norm |
+| `mhc_collapse` | 最终 head 的 FP32 展平 state → BF16 collapse，final norm 独立 |
 
-投影仅保留 `ascendflow_ops/mhc_project.py` 一种实现，prefill、decode、verify 共用；
-没有小行数 vector 投影或第二套投影 kernel。M=0 不发射 kernel。
-`native/mhc.asc` 的唯一入口 `dsv41_mhc_reduce_stats_launch` 读取完整投影和平方和，
-按 K split 顺序以 FP32 归并，再完成 mixing RMS、pre/post 和 20 轮 Sinkhorn。4×4 的窄轴归约/广播用 asc-devkit 9.1 的
-`ReduceRepeat`、`Brcb`、`Gather`、`DataCopyPad` 实现。输出为连续 FP32
-`[T,4]`、`[T,4]`、`[T,4,4]`。
+投影 M≤8 选择向量路径，其余使用 Cube。两者均完整覆写 partial、平方和及 padding，
+不需要独立清零任务。按行块选择 `splits=min(10,max(1,20//ceildiv(M,128)))`，
+输出为 FP32 `[splits,padded_M,32]` 和 `[splits,padded_M]`，行补齐到 BM128。
+每个 K 分片有唯一 producer；投影结束后通过 kernel 边界保证归并输入已完成。
 
-按行块数量选择运行时 K 分区数：`splits=min(10,max(1,20//ceildiv(M,128)))`。
-每个 `(K split, token 行块)` 有唯一 Cube/AIV producer，K 分区按 `panel % splits`
-分配；投影和平方和输出为 `[splits,padded_M,32]` 与 `[splits,padded_M]`。
-1–8 token 使用10个 Cube 分担 K；足够多行块时 splits=1，保留 L1 驻留权重的行块流水线。
-同一份离线动态 M/SPLITS 产物服务全部行数；未复制 kernel 或恢复 vector fallback。
+Sinkhorn 在 UB 中使用 8×8 物理 tile，只有前 4 行/列参与模型计算。
+稳定 softmax 的 padding 为负无穷，exp 后为零；只给有效四列加 eps。
+归约与广播使用 AscendFlow 的 `reduce_sum`、`reduce_max`、`brcb`，
+窄 GM 行通过带完整 UB envelope 的精确 tail DMA 写出，不越过 16 字节的 pre/post 行。
 
-投影采用 BM128/PK2048/BK256/CK64，
-20 AIC + 40 AIV，输入仍为BF16，Fn始终为FP32。AIV把输入无损转FP32，
-发布到双缓冲ring，同时用独立scratch计算平方和；DMA和平方操作只读同一转换结果，
-避免原地平方造成MTE3→V串行等待。Cube按K分区将32×2048权重保留在L1，
-连续处理token块，内部双缓冲预取输入；24列补齐为32列的零区域只初始化一次。
-Cube产品经另一组ring交给AIV，后者以FP32累计到投影输出。
-所有ready、最后reader退休和双AIV贡献均由AscendFlow生成，没有手写event或全局barrier。
-不启用HF32，不将Fn截断为BF16；矩阵分块改变了合法FP32归约顺序。
+小 batch 的已完成 Tensor sublayer 输出在 M≤10 时使用 `mhc_stats_post`，
+每个 token 划为 4 个 D1280 tile，各 tile 重算小矩阵，tile 0 唯一发布 triplet。
+其他 tile 直接消费自己的 UB 系数；没有跨核 reader、SyncAll 或全局自旋。
+独立接口支持任意 M，阈值只属于 SGLang 性能策略。
+存在 precomputed triplet 或 collective/deferred 输出时，保留对应上游状态机入口。
+M≥16 且下一连接允许融合时，使用 `mhc_post_combine_norm`；其余边界调用独立操作。
 
-输入ring为40 MiB，产品ring为0.625 MiB，由同一MHC实例按stream持有并跨层、跨长度复用，
-不按不同M的runtime binding重复分配。内核没有内部arena。32K时另有4 MiB投影和
-0.125 MiB平方和，替代旧160 MiB partial；两者每次调用先清零。triplet输出另占3 MiB。
-这些缓冲均按真实生命周期计量，未按层累加。并发stream各自持有ring；Graph期间地址稳定。
-
-dav-2201 原始 `rsqrt` 是近似值，早期 combine 中约 25% BF16 元素差一 ULP。
-现在 mixing RMS 和主 RMSNorm 都在算子内部做两次 FP32 Newton refinement。
-Fn/scale/base、统计和 Sinkhorn 状态始终是 FP32，residual、collapsed handoff、最终输出为 BF16。
-
-原生构建组件名为 `mhc`，输出 `libdsv41_kernels.so`。AF entry 各自构建为共享库；运行默认布局：
-
-```text
-build/af/mhc_project/mhc_project.so
-build/af/mhc_combine_norm/mhc_combine_norm.so
-build/af/mhc_post/mhc_post.so
-build/af/mhc_collapse/mhc_collapse.so
-build/native/libdsv41_kernels.so
-```
-
-支持动态 T，不按 1..8 分别编译，也不将 core 数量当作 batch 上限。
-单次构建仍执行 300 秒总期限。产物使用 root builder 的内容缓存/独立真实路径，
-不得覆盖已加载或被 Graph 引用的库。
+residual、post state 和 collapsed handoff 保持 BF16；Fn/scale/base、统计和 Sinkhorn 为 FP32。
+RMS 使用 FP32 `sqrt`、`div(1,sqrt)`。当前投影仍使用 FP32，未启用 HF32。
+Cube 的 BM128/PK2048/BK256/CK64 几何使用 20 AIC + 40 AIV；
+向量投影使用 30 AIV。两者均按行循环，不将核数或调度阈值作为 batch 上限。
+Cube 输入/产品 ring 共 40.625 MiB，由 MHC 实例按 stream 持有并跨层、跨长度复用；
+向量投影无此 ring。Graph 捕获前预热，replay 时地址保持稳定。
 
 ## Python 接口
 
@@ -112,7 +90,7 @@ from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.ops.mhc import MHC
 
 with TorchRuntime() as runtime:
-    op = MHC(runtime, native_library=".../libdsv41_kernels.so")
+    op = MHC(runtime)
     workspace = op.workspace(residual)
     result = op.pre(
         residual,
@@ -143,7 +121,7 @@ forward 不做隐式 dtype/layout 转换。`stats(...)` 和 `combine(...)` 也�
 该入口不要求复制或重写整个model forward；独立接口仍可用 `head` 一次完成collapse与norm。
 外层补丁 `moe_ascend_npu.patches.dsv41_mhc` 保留官方 `HcState` 状态机，替换stats、
 combine、post与最终collapse，且将BF16主norm权重在load后缓存成FP32。
-真实层0参数的T1/6/33状态机与改输入Graph测试见外层 `tests/test_dsv41_mhc.py`。
+真实层0参数的T1/6/8/9/10/11/15/16/33/129状态机与改输入Graph测试见外层 `tests/test_dsv41_mhc.py`。
 4路FP32归约顺序可能在中间BF16舍入边界两侧，测试同时保留FP64和独立顺序FP32参考，
 并限制相对L2误差；不能把这种差异描述成逐位一致。
 
@@ -151,95 +129,30 @@ combine、post与最终collapse，且将BF16主norm权重在load后缓存成FP32
 Graph capture 前预分配并 warmup，Graph owner 强引用 operator/runtime、全部输入、workspace
 与输出直到最后一次 replay 完成。内容可以通过同 stream copy 或正确的 event 依赖更新；
 不能在 Graph 活跃期间 resize、释放或更换地址。wrapper 拒绝输出/工作区与输入的别名，
-并对原生 launcher 的真实 tensor reader/writer 做 stream 记录。
+AscendFlow runtime 按真实 tensor 生命周期记录 consumer stream。
 
-## FP32 Cube/AIV 验收（2026-10-28）
+## 验证与构建
 
-统一路径独立测试158项通过：含M0..8、33、129、255/256/257及各K分区数边界、更新输入/权重后的
-非默认stream Graph（含1/6/8 token）、零/极小/大幅值及饱和输入；8K/32K覆盖全输出有限性与跨group/行块采样。
-第0/20/39层attention和FFN的真实checkpoint参数均与独立FP64/FP32参考核对。
-每个K分区分别对照独立参考，包含20个core不能整除分区数的空闲group。
-不同M之间ring地址保持不变，内部arena为零；输入、workspace和输出canary检查通过。
-BF16全链最大relative L2为5.46e-5。combine沿用集成测试的三种参考：
-FP64 einsum、FP32 einsum、显式四项顺序FP32，原有逐元素和aggregate容差保持不变。
-
-增量构建与验证：
+独立数值参考分别使用 FP64 公式与 FP32 计算，保持原有误差预算。
+覆盖 M0..9、小 batch 6、策略边界、prefill 尾行、每个 K 分片、padding/canary、
+零/极小/大幅值、饱和 sigmoid/softmax、非默认 stream、更新全部输入后的 Graph，
+以及 8K/32K 统计采样和 checkpoint 层 0/20/39 的 attention/FFN 参数。
+融合 stats/post 另覆盖 triplet、BF16 post、唯一 writer 和大 M 行循环。
+SGLang HcState 测试覆盖 eager、Graph、head 与两处 BF16 舍入边界。
+完整任务质量仍未验收，单算子数值资格不代表整模型质量资格。
 
 ```bash
-deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.build \
-  --backend ascendflow --operators mhc_project --jobs 1
-python -m deepseek_v4_1_kernels.build --components mhc --jobs 1
-ASCEND_RT_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 \
+source /usr/local/Ascend/cann-9.1.0/set_env.sh
+ASCEND_RT_VISIBLE_DEVICES=1 ASCEND_DEVICE_ID=0 \
   deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests.operators.test_mhc \
   --model /mnt/models/DeepSeek-V4.1-Flash-1017
+
+# 显式离线构建仅供独立验收；实际接口统一使用工具链 JIT。
+deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.build \
+  --backend ascendflow --operators mhc_reduce_stats mhc_stats_post --jobs 1
 ```
 
-性能入口 `benchmarks/mhc.py` 使用 `--only project` 或 `--only stats` 等选择计时范围，
-记录包含输出清零的投影跨度、完整stats和combine/post/head链；同时报告有效FLOPs、
-补齐FLOPs、TFLOPS与输出/ring的buffer容量。Graph事件跨度和msprof设备task分开报告。
-原始记录保存在忽略的 `runs/mhc_cv_20261028/`，不将单算子收益外推为整模型加速比。
-启动脚本在加载模型前检查新预编译库及原生symbol，forward不编译或回退。
-
-## 统一路径性能（NPU0 / 910B3）
-
-固定输入、warm weights，Graph 内每次4调用、9轮中位数；投影计时包括清零。
-所有行数均调用同一个 Cube/AIV kernel，Fn 和乘法累加维持 IEEE FP32。
-
-| token 数 | K 分区数 | 投影 ms | stats ms（含 RMS / Sinkhorn） | 投影有效 TFLOPS |
-|---:|---:|---:|---:|---:|
-| 1 | 10 | 0.033 | 0.041 | 0.02982 |
-| 6 | 10 | 0.034 | 0.042 | 0.1732 |
-| 8 | 10 | 0.034 | 0.043 | 0.2308 |
-| 8192 | 1 | 0.503 | 1.523 | 16.01 |
-| 32768 | 1 | 1.481 | 5.548 | 21.75 |
-
-32K 有效 FLOPs 为32.212 GFLOP，补齐至32列后为42.950 GFLOP；有效 TFLOPS
-仅以前24列计量。该形状完整 stats/combine/post/head 链为24.369 ms，
-其中 post 为14.882 ms，不能将投影提速直接当作整个 mHC 链或模型的提速。
-每 stream 固定 ring 为40.625 MiB；本性能进程同时保留 warmup 和 Graph 两个
-stream 的 ring，共81.25 MiB。32K 调用方 workspace（含 triplet）为7.125 MiB。
-
-K维并行改动前的统一产物 msprof 最后5次设备 task 中位数（不作为当前产物PMU）：task 为1.472 ms，
-AIC MAC busy 为44.8%，AIC MTE2为82.8%，AIV vector为45.0%。
-`cube_utilization` 的97.25%是core覆盖/占用指标，不能解释成MAC算力利用率。
-C/V流水线已重叠，但FP32输入搬运仍为主要限制，尚未打满Cube。
-原始CSV和汇总保存在忽略的 `runs/mhc_cv_20261028/profile_unified/` 与
-`pmu_unified.json`；不将profiler task时间与含清零的Graph事件跨度混用。
-
-SGLang 补丁真实 HcState 的1/6/33 token、checkpoint参数、head与改输入Graph
-已单独通过；随后32K server及跨块回归通过，但未单独隔离mHC改动做整模型A/B。
-小batch的1/6/8 token投影原为158.015/161.845/158.700 µs，K维并行后为
-32.965/34.045/34.070 µs；完整stats为41.380/42.075/42.805 µs。
-32K投影原为1.485 ms，现为1.481 ms，保持原有水平。
-普通性能与产物身份记录为 `runs/mhc_cv_20261028/performance_splitk.json`；
-修改前数据为同目录的 `performance_unified.json`。
-
-## 已修复的嵌套 UB 生命周期缺陷
-
-原始 combine 在同一 raw UB 上嵌套执行“token loop → stream loop DMA/cast”。
-旧编译器 T257 的最大误差为 10.640625，误差 >0.1 的元素有 605,624 个；
-旧失败库与报告仍保存在 `build/mhc-agent/sync-repro/`，不覆盖历史证据。
-
-根因是稳定 cell credit 的相邻性前提不足：条件 child 的保守访问前沿同时保留
-“首个 cast→下一外层写”和“首个 cast→内层首写”。外层的长生命周期被允许与
-内层 steady release 共用 event ID，内层 Wait 可能消费外层尚未结束的通知，
-后续 Set 覆写二值 flag，提前放行 UB 覆写。CPU 独立事件模型在 n=2 即可重现。
-
-`AscendFlow/src/analysis/cell_channels.py` 现在对同 ownership/role/route 的完整
-片段集检查重复 Set/Wait 实际位置。重叠 fan-out/fan-in 片段保持独立 credit；
-其它相邻片段继续共享，跨 credit 复用须另行取得已有消费回传证明。
-没有增加全局 barrier、loop drain、buffer 或特殊 shape 判断。
-
-最小 CPU 回归位于 AscendFlow `tests/sync/test_nested_cell_channels.py`。
-原复现已移入 `tests/probes/mhc_nested_raw.py`，实机验收入口为：
-
-```bash
-deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests \
-  --suite compiler --case nested_raw --physical 6 -- --build
-```
-
-44 项 eager/Graph/canary 检查覆盖 M0/1/6/39/40/41/80/81/257/512、Initial0/1，
-同时对照 FP64 公式与明确 FP32 累加/中间 BF16 舍入合同。
-编译器完整 analysis/sync/integration/operators 回归 2073 项通过。
-生产 combine 保留一次 DMA 的四平面布局；单 UB 程序本身已恢复数值与 Graph 资格，
-不再依赖改变 source 布局规避编译器错误。
+`benchmarks.mhc` 提供 `project`、`reduce_stats`、`stats`、`stats_post`、
+`combine_norm`、`post`、`post_combine_norm`、`head`、`chain`、`fused_chain`、`tiled_chain`。
+Graph 事件跨度与 msprof task 时间需分别报告；`--weight-copies` 控制轮换 Fn 地址。
+产物身份、原始数据与实验记录保存在忽略的 `runs/`，不写入文档。

@@ -20,6 +20,7 @@ def main(args):
         os.environ["ASCEND_RT_VISIBLE_DEVICES"] = visible
     import torch
     import torch_npu  # noqa: F401
+
     from deepseek_v4_1_kernels.ops.fp8_weight import FP8Weight
     from deepseek_v4_1_kernels.ops.mxfp4_routes import MXFP4Routes
     from deepseek_v4_1_kernels.ops.router import Router
@@ -34,10 +35,16 @@ def main(args):
         x = torch.randn((rows, width), dtype=torch.bfloat16, device=device) * 0.1
         logits = torch.randn((rows, 384), device=device)
         live = torch.tensor([rows], dtype=torch.int32, device=device)
+        storage = torch.empty((rows * 6, width), dtype=torch.float16, device=device)
+        inverse_storage = torch.empty((rows * 6,), dtype=torch.int64, device=device)
 
         def invoke():
             routing = router.grouped(logits, valid_rows=live)
-            sorted_x, inverse = routes.gather(x, routing)
+            sorted_x, inverse = routes.gather(
+                x, routing, out=storage, inverse=inverse_storage
+            )
+            assert sorted_x.data_ptr() == storage.data_ptr()
+            assert inverse.data_ptr() == inverse_storage.data_ptr()
             out = routes.combine(sorted_x, inverse, routing)
             return out, routing, sorted_x
 

@@ -17,10 +17,12 @@ bash scripts/serve_dsv41_dp8_tp8.sh
 可通过 `DSV41_CONTEXT_LENGTH`、`DSV41_MAX_TOTAL_TOKENS` 和 CLI 覆盖；这些是部署
 预算，kernel 没有 batch 上限。Radix 与 decode NPU Graph 保持开启。
 该入口目前不启用 DSpark；八卡 CED 尚未接通，现有单卡 CED 验收不覆盖此拓扑。
-`DSV41_PREFILL_CHUNK_SIZE` 原样传给 SGLang，默认8192为attention DP组的总预算；
-上游按DP8除以8，因此scheduler日志中的每rank chunk为1024。DP按请求分流，
-单条长请求也按1024分块。若需每rank 8192，设置该变量为65536；此更大预算
-尚未做满载显存与性能验收。
+`DSV41_PREFILL_CHUNK_SIZE` 原样传给 SGLang，默认16384为attention DP组的总预算；
+上游按DP8除以8，因此scheduler日志中的每rank chunk为2048。DP按请求分流，
+单条长请求也按2048分块。
+普通 decode 默认使用 `SGLANG_DP_USE_REDUCE_SCATTER=1`：直接完成路由专家
+TP partial 的 SUM 与 DP scatter。
+设为0时使用 all-reduce 后本地 scatter，Graph仍开启。
 首次 prefill JIT 可能超过默认的 300 秒通信等待；入口将 HCCL 连接、HTTP
 warmup 和 scheduler watchdog 的冷启动等待设为 1800 秒，Graph 保持开启。
 

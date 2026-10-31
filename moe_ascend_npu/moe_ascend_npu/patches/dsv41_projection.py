@@ -29,12 +29,26 @@ def gather_rope(freqs_cis, positions):
     return RopeTables(cos, sin, valid.int(), None)
 
 
+def expanded_rope(trig):
+    """Share upstream's repeated lanes and the native compact inputs per forward."""
+    cos = trig.cos.repeat_interleave(2, dim=-1).view(-1, 1, 1, 64)
+    sin = trig.sin.repeat_interleave(2, dim=-1).view(-1, 1, 1, 64)
+    inverse_sin = -sin
+    # The native rotary consumes compact FP32 lanes. Preserve those references
+    # through the upstream 64-lane interface instead of slicing/copying them
+    # back at every layer. Negation stays inside the native inverse kernel.
+    sin._dsv41_compact_rope = (trig.cos, trig.sin, False)
+    inverse_sin._dsv41_compact_rope = (trig.cos, trig.sin, True)
+    return (cos, sin), (cos, inverse_sin)
+
+
 def prime_rope(attentions, forward_batch, positions):
     memo = {}
     for attn in attentions:
         key = id(attn.freqs_cis)
         if key not in memo:
-            memo[key] = (positions, gather_rope(attn.freqs_cis, positions.long()))
+            trig = gather_rope(attn.freqs_cis, positions.long())
+            memo[key] = (positions, trig, expanded_rope(trig))
     forward_batch._dsv41_rope_memo = memo
 
 
@@ -64,8 +78,11 @@ def compact_rope_storage(model):
         for name in ("_dsv41_cos", "_dsv41_sin"):
             if name in module._buffers:
                 delattr(module, name)
-    logger.info("V4.1 compact RoPE: %d shared frequency tables; released %.3f GiB full-table copies",
-                len(seen), (before - torch.npu.memory_allocated()) / 2**30)
+    logger.info(
+        "V4.1 compact RoPE: %d shared frequency tables; released %.3f GiB full-table copies",
+        len(seen),
+        (before - torch.npu.memory_allocated()) / 2**30,
+    )
 
 
 @cache
@@ -163,11 +180,14 @@ def apply():
             # activation storage does not imply truncating the trig tables.
             memo = getattr(forward_batch, "_dsv41_rope_memo", {})
             entry = memo.get(id(self.freqs_cis))
-            trig = (entry[1] if entry is not None and entry[0] is positions else
-                    gather_rope(self.freqs_cis, positions.long()))
-            cos = trig.cos.repeat_interleave(2, dim=-1).view(-1, 1, 1, 64)
-            sin = trig.sin.repeat_interleave(2, dim=-1).view(-1, 1, 1, 64)
-            return cos, -sin if inverse else sin
+            if entry is not None and entry[0] is positions:
+                return entry[2][int(inverse)]
+            # Standalone layer calls have no per-forward priming boundary.
+            # Recompute there; never retain values by shape or tensor identity
+            # across forwards, since Graph inputs update in place.
+            return expanded_rope(gather_rope(self.freqs_cis, positions.long()))[
+                int(inverse)
+            ]
         return original_rope_positions(self, forward_batch, positions, dtype, inverse)
 
     @wraps(original_rotary)
@@ -181,14 +201,19 @@ def apply():
         rows = q_rope.shape[0]
         # SGLang passes repeated trig lanes [c0,c0,c1,c1,...]. The V4.1
         # getter retains FP32 table precision before the BF16 output rounding.
-        cos = cos4.reshape(rows, 64)[:, ::2].float().contiguous()
-        sin = sin4.reshape(rows, 64)[:, ::2].float().contiguous()
+        compact = getattr(sin4, "_dsv41_compact_rope", None)
+        if compact is None:
+            cos = cos4.reshape(rows, 64)[:, ::2].float().contiguous()
+            sin = sin4.reshape(rows, 64)[:, ::2].float().contiguous()
+            inverse = False
+        else:
+            cos, sin, inverse = compact
         op = position_operator(q_rope.device)
         for value in (q_rope, kv_rope):
             if value is None:
                 continue
             target = value if value.is_contiguous() else value.contiguous()
-            op.rope(target, cos, sin, out=target)
+            op.rope(target, cos, sin, inverse=inverse, out=target)
             if target is not value:
                 value.copy_(target)
 

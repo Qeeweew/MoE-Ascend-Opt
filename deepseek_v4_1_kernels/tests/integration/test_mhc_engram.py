@@ -31,6 +31,7 @@ import numpy as np
 import torch
 import torch_npu  # noqa: F401
 from ascendflow import TorchRuntime
+
 from deepseek_v4_1_kernels.ops.ced import CED, TailMetadata
 from deepseek_v4_1_kernels.ops.elementwise import ClippedSwiGLU
 from deepseek_v4_1_kernels.ops.engram import EngramTable, HostBuffer
@@ -119,10 +120,7 @@ def check_collapse(actual, residual, previous, weight):
 
 
 def run_mhc(runtime, options, records):
-    mhc = MHC(
-        runtime,
-        native_library=options.native / "libdsv41_kernels.so",
-    )
+    mhc = MHC(runtime)
     up = DenseProjection(runtime, k=5120, columns=2304)
     down = DenseProjection(runtime, k=2304, columns=5120)
     gate_proj = DenseProjection(runtime, k=5120, columns=384, out_dtype="f32")
@@ -163,7 +161,8 @@ def run_mhc(runtime, options, records):
         head = torch.empty_like(normalized)
         tracked = [
             *dev.values(),
-            ws.partial,
+            ws.projection,
+            ws.square_sum,
             *ws.triplet,
             normalized,
             *scratch.values(),
@@ -294,6 +293,24 @@ def run_mhc(runtime, options, records):
             torch.npu.synchronize()
             check(f"mhc-shared-router/M{rows}/graph{generation}", valid)
         del graph
+
+    return [
+        Path(kernel.library._name).resolve()
+        for kernel in (
+            mhc.project_kernel,
+            mhc.vector_project_kernel,
+            mhc.stats_kernel,
+            mhc.stats_post_kernel,
+            mhc.combine_kernel,
+            mhc.post_kernel,
+            mhc.post_combine_kernel,
+            mhc.collapse_kernel,
+            up.kernel,
+            down.kernel,
+            gate_proj.kernel,
+            swiglu.kernel,
+        )
+    ]
 
 
 def synthetic_parameters():
@@ -598,20 +615,6 @@ def main():
     parser.add_argument("--only", choices=("all", "mhc", "engram"), default="all")
     parser.add_argument("--rows", type=int, nargs="+", default=(1, 6, 33, 257))
     parser.add_argument("--native", type=Path, default=ROOT / "build/native")
-    parser.add_argument("--mhc-artifacts", type=Path, default=ROOT / "build/af")
-    parser.add_argument(
-        "--projections", type=Path, default=ROOT / "build/tests/projection"
-    )
-    parser.add_argument(
-        "--swiglu",
-        type=Path,
-        default=ROOT / "build/af/clipped_swiglu/clipped_swiglu.so",
-    )
-    parser.add_argument(
-        "--router-projection",
-        type=Path,
-        default=ROOT / "build/integration-projection-router/dense_projection.so",
-    )
     parser.add_argument(
         "--engram-projection",
         type=Path,
@@ -642,25 +645,13 @@ def main():
     records = []
     with TorchRuntime() as runtime:
         if options.only in ("all", "mhc"):
-            run_mhc(runtime, options, records)
+            mhc_artifact_paths = run_mhc(runtime, options, records)
         if options.only in ("all", "engram"):
             run_engram(runtime, options, records)
     artifact_paths = []
     if options.only in ("all", "mhc"):
-        artifact_paths.extend(
-            [
-                options.native / "libdsv41_kernels.so",
-                options.native / "libdsv41_kernels.so",
-                options.router_projection,
-                options.swiglu,
-                options.projections / "dense-up/dense_projection.so",
-                options.projections / "dense-down/dense_projection.so",
-            ]
-        )
-        artifact_paths.extend(
-            options.mhc_artifacts / f"{entry}/{entry}.so"
-            for entry in ("mhc_project", "mhc_combine_norm", "mhc_post")
-        )
+        artifact_paths.append(options.native / "libdsv41_kernels.so")
+        artifact_paths.extend(mhc_artifact_paths)
     if options.only in ("all", "engram"):
         artifact_paths.extend(
             [

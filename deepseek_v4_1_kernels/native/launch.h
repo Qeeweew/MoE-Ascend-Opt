@@ -51,11 +51,6 @@ extern "C" void dsv41_engram_gate_launch(void *stream, uint32_t blocks, uint8_t 
 extern "C" void dsv41_fp8_weight_launch(void *stream, uint32_t blocks, uint8_t *codes,
                                         uint8_t *scales, uint8_t *out, uint8_t *lut,
                                         uint8_t *groups, int64_t rows, int64_t cols);
-extern "C" void dsv41_mhc_reduce_stats_launch(void *stream, uint32_t blocks, uint8_t *projection,
-                                              uint8_t *squares, uint8_t *scale, uint8_t *base,
-                                              uint8_t *pre, uint8_t *post, uint8_t *comb,
-                                              int64_t rows, int64_t padded_rows, int64_t splits,
-                                              int64_t width, float rms_eps);
 extern "C" void dsv41_mxfp4_decode_launch(void *stream, uint32_t blocks, uint8_t *packed,
                                           uint8_t *gateup, uint8_t *down, uint8_t *metadata,
                                           int64_t segments);

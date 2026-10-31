@@ -32,20 +32,27 @@ def w8a8_policy(
         1.0 <= activation_scale_multiplier <= group_size / 2
     ):
         raise ValueError("activation_scale_multiplier must be finite and in [1,G/2]")
-    bulk = m % 128 == 0 and k % (4 * group_size) == 0
+    # Reuse a 256x256 macro tile when its whole-device wave stays occupied.
+    # K only needs to be group-aligned; it does not select another algorithm.
+    cube_groups = 20
+    macro_tiles = (m // 256) * (n // 256)
+    macro_capacity = ((macro_tiles + cube_groups - 1) // cube_groups) * cube_groups
     tiled = (
         group_size == 256
         and m % 256 == 0
         and n % 256 == 0
-        and k % (4 * group_size) == 0
-        and m * n >= (1 << 24)
+        and macro_tiles >= cube_groups
+        and macro_tiles * 10 >= macro_capacity * 9
     )
-    bm = 128 if bulk else min(64, max(16, ((m + 15) // 16) * 16))
-    bn = 128 if bulk or n % 256 else 256
-    pack = 4 if bulk else ((4 if bm <= 32 else 2) if bn == 256 else 8)
+    bm = 128 if m % 128 == 0 else min(64, max(16, ((m + 15) // 16) * 16))
+    bn = 128 if bm == 128 or n % 256 else 256
+    pack = 4 if bm == 128 else ((4 if bm <= 32 else 2) if bn == 256 else 8)
     # Double-buffered packed panels must fit the physical 512-KiB L1.
     panel_limit = 524288 // (2 * (bm + bn) * group_size)
     pack = min(pack, 1 << (panel_limit.bit_length() - 1))
+    if bm == 128:
+        # Keep short K in one pipelined loop instead of draining before a tail.
+        pack = math.gcd(pack, k // group_size)
     return dict(
         M=m,
         N=n,
@@ -60,7 +67,7 @@ def w8a8_policy(
         GROUP_SIZE=group_size,
         ACTIVATION_SCALE_MULTIPLIER=activation_scale_multiplier,
         BRIDGE_SLOTS=4 if tiled else 2,
-        IMPLEMENTATION="tiled" if tiled else "bulk" if bulk else "general",
+        IMPLEMENTATION="tiled" if tiled else "blocked",
     )
 
 
@@ -127,26 +134,31 @@ class W8A8Group:
         ):
             raise ValueError(f"weight scales must be FP16 [K/{self.group_size},B*N]")
         from deepseek_v4_1_kernels.ascendflow_ops.w8a8 import (
-            quantize_bf16_group, quantize_bf16_batched, w8a8_group, w8a8_batched,
+            quantize_bf16_batched,
+            quantize_bf16_group,
+            w8a8_batched,
+            w8a8_group,
         )
 
         quant_entry = quantize_bf16_batched if batched else quantize_bf16_group
         gemm_entry = w8a8_batched if batched else w8a8_group
         quant_parameters = dict(
-            K=k, ROWS=8192 // self.group_size,
+            K=k,
+            ROWS=8192 // self.group_size,
             GROUP_SIZE=self.group_size,
             ACTIVATION_SCALE_MULTIPLIER=self.activation_scale_multiplier,
         )
         if batched:
             quant_parameters["BATCHES"] = p["BATCHES"] = batches
             p.pop("IMPLEMENTATION")
-            if p["BM"] == 128:
-                p["PACK"] = min(p["PACK"], 2)
-            # All batch sizes share the general CV implementation.
+            p["BRIDGE_SLOTS"] = 2
+            # The same blocked pipeline handles ordinary and batched inputs.
         self.quantize = quant_entry.compile(runtime=self.runtime, **quant_parameters)
         self.gemm = gemm_entry.compile(runtime=self.quantize.runtime, **p)
         qshape = (batches, m, k) if batched else (m, k)
-        sshape = (batches, k // self.group_size, m) if batched else (k // self.group_size, m)
+        sshape = (
+            (batches, k // self.group_size, m) if batched else (k // self.group_size, m)
+        )
         if scratch is None:
             q = torch.empty(qshape, device=activation.device, dtype=torch.int8)
             scale = torch.empty(sshape, device=activation.device, dtype=torch.float16)
@@ -156,7 +168,9 @@ class W8A8Group:
                 raise ValueError("quantization scratch shape differs")
         output_shape = (m, batches, n) if batched else (m, n)
         if out is None:
-            out = torch.empty(output_shape, device=activation.device, dtype=torch.bfloat16)
+            out = torch.empty(
+                output_shape, device=activation.device, dtype=torch.bfloat16
+            )
         if tuple(out.shape) != output_shape or out.dtype != torch.bfloat16:
             raise ValueError("output must match the BF16 result shape")
         quant = self.quantize.bind(activation, q, scale)

@@ -26,7 +26,6 @@ COMPONENTS = (
     "engram_ops",
     "position_quant",
     "compressor",
-    "mhc",
     "router",
     "ced",
     "fp8_weight",

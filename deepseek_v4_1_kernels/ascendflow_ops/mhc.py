@@ -1,8 +1,4 @@
-"""V4.1 mHC: exact FP32 projection; BF16 stream state/handoffs.
-
-The tiny 4x4 Sinkhorn permutation/broadcast is a separate native operator.
-No compiler extensions or precomputed projection inputs are required.
-"""
+"""V4.1 mHC: FP32 statistics and BF16 stream state/handoffs."""
 
 from __future__ import annotations
 
@@ -10,6 +6,276 @@ from ascendflow import jit
 from ascendflow import language as N
 
 # ruff: noqa: F821
+NEG_INF = float("-inf")
+
+
+@N.inline
+def reduce_triplet(
+    Projection, SquareSum, Scale, Base, row, ROWS, SPLITS, D, RMS_EPS, buffers
+):
+    (
+        accumulator,
+        projected,
+        base,
+        gates,
+        matrix,
+        rowstat,
+        broadcast,
+        column,
+        scratch,
+        stat,
+    ) = buffers
+    N.copy(Base, base)
+    N.copy(Projection[0, row, :], accumulator)
+    square = N.load_scalar(SquareSum[0, row : row + 1])
+    N.store_scalar(square, out=stat[:1])
+    for split in N.serial(1, SPLITS):
+        N.copy(Projection[split, row, :], projected)
+        N.add(accumulator, projected, out=accumulator)
+        split_square = N.load_scalar(SquareSum[split, row : row + 1])
+        N.store_scalar(split_square, out=stat[8:9])
+        N.add(stat[:1], stat[8:9], out=stat[:1])
+    N.mul(stat[:1], 1.0 / (4 * D), out=stat[:1])
+    N.add(stat[:1], RMS_EPS, out=stat[:1])
+    N.sqrt(stat[:1], out=stat[:1])
+    N.fill(stat[8:9], 1.0)
+    N.div(stat[8:9], stat[:1], out=stat[:1])
+    inverse = N.load_scalar(stat[:1])
+    N.mul(accumulator, inverse, out=accumulator)
+    # Pack sigmoid lanes in aligned blocks. Scalar copies touch exactly the
+    # four live coefficients; no 32-byte over-read of a 16-byte GM row.
+    N.fill(gates, 0.0)
+    N.fill(projected[:16], 0.0)
+    N.fill(matrix, 0.0)
+    N.fill(matrix[:4, :], NEG_INF)
+    for kind in N.unroll(2):
+        factor = N.load_scalar(Scale[kind : kind + 1])
+        for coefficient in N.unroll(4):
+            value = N.load_scalar(
+                accumulator[kind * 4 + coefficient : kind * 4 + coefficient + 1]
+            )
+            bias = N.load_scalar(
+                base[kind * 4 + coefficient : kind * 4 + coefficient + 1]
+            )
+            N.store_scalar(
+                value, out=gates[kind * 8 + coefficient : kind * 8 + coefficient + 1]
+            )
+            N.store_scalar(
+                bias, out=projected[kind * 8 + coefficient : kind * 8 + coefficient + 1]
+            )
+        N.mul(
+            gates[kind * 8 : kind * 8 + 8], factor, out=gates[kind * 8 : kind * 8 + 8]
+        )
+    N.add(gates, projected[:16], out=gates)
+    N.mul(gates, -1.0, out=gates)
+    N.exp(gates, out=gates)
+    N.add(gates, 1.0, out=gates)
+    N.fill(projected[:16], 1.0)
+    N.div(projected[:16], gates, out=gates)
+    N.add(gates[:8], 1e-6, out=gates[:8])
+    N.mul(gates[8:], 2.0, out=gates[8:])
+    factor = N.load_scalar(Scale[2:3])
+    N.mul(accumulator[8:24], factor, out=accumulator[8:24])
+    N.add(accumulator[8:24], base[8:24], out=accumulator[8:24])
+    for source in N.unroll(4):
+        for destination in N.unroll(4):
+            index = 8 + source * 4 + destination
+            value = N.load_scalar(accumulator[index : index + 1])
+            N.store_scalar(value, out=matrix[source, destination : destination + 1])
+    # Four live rows/columns in an 8x8 physical tile. Negative infinity
+    # padding becomes exact zero after exp and never enters a live sum.
+    N.reduce_max(
+        matrix, axis=1, out=rowstat, scratch=scratch, order="block8_then_packed_merge"
+    )
+    N.brcb(rowstat, out=broadcast)
+    N.sub(matrix, broadcast, out=matrix)
+    N.exp(matrix, out=matrix)
+    N.reduce_sum(
+        matrix, axis=1, out=rowstat, scratch=scratch, order="block8_then_packed_merge"
+    )
+    N.brcb(rowstat, out=broadcast)
+    N.div(matrix, broadcast, out=matrix)
+    for source in N.unroll(4):
+        N.add(matrix[source, :4], 1e-6, out=matrix[source, :4])
+    N.add(matrix[0, :], matrix[1, :], out=column)
+    N.add(column, matrix[2, :], out=column)
+    N.add(column, matrix[3, :], out=column)
+    N.add(column, 1e-6, out=column)
+    for source in N.unroll(4):
+        N.div(matrix[source, :], column, out=matrix[source, :])
+    for iteration in N.serial(19):
+        N.reduce_sum(
+            matrix,
+            axis=1,
+            out=rowstat,
+            scratch=scratch,
+            order="block8_then_packed_merge",
+        )
+        N.add(rowstat, 1e-6, out=rowstat)
+        N.brcb(rowstat, out=broadcast)
+        N.div(matrix, broadcast, out=matrix)
+        N.add(matrix[0, :], matrix[1, :], out=column)
+        N.add(column, matrix[2, :], out=column)
+        N.add(column, matrix[3, :], out=column)
+        N.add(column, 1e-6, out=column)
+        for source in N.unroll(4):
+            N.div(matrix[source, :], column, out=matrix[source, :])
+
+
+@jit(disjoint_external=True)
+def mhc_reduce_stats(
+    Projection: N.Tensor((SPLITS, ROWS, 32), N.f32),
+    SquareSum: N.Tensor((SPLITS, ROWS), N.f32),
+    Scale: N.Tensor((3,), N.f32),
+    Base: N.Tensor((24,), N.f32),
+    Pre: N.Tensor((M, 4), N.f32, access="write", write_disjoint=True),
+    Post: N.Tensor((M, 4), N.f32, access="write", write_disjoint=True),
+    Comb: N.Tensor((M, 4, 4), N.f32, access="write", write_disjoint=True),
+    M: N.i64,
+    ROWS: N.i64,
+    SPLITS: N.i64,
+    D: N.constexpr,
+    RMS_EPS: N.constexpr = 1e-20,
+    GROUPS: N.constexpr = 40,
+):
+    with N.Kernel(GROUPS, kind="vector") as group:
+        accumulator = N.alloc_ub((32,), N.f32)
+        projected = N.alloc_ub((32,), N.f32)
+        base = N.alloc_ub((24,), N.f32)
+        gates = N.alloc_ub((16,), N.f32)
+        matrix = N.alloc_ub((8, 8), N.f32)
+        rowstat = N.alloc_ub((8,), N.f32)
+        broadcast = N.alloc_ub((8, 8), N.f32)
+        column = N.alloc_ub((8,), N.f32)
+        scratch = N.alloc_ub((8,), N.f32)
+        stat = N.alloc_ub((16,), N.f32)
+        for task in N.serial(N.ceildiv(N.max(0, M - group), GROUPS)):
+            row = group + task * GROUPS
+            reduce_triplet(
+                Projection,
+                SquareSum,
+                Scale,
+                Base,
+                row,
+                ROWS,
+                SPLITS,
+                D,
+                RMS_EPS,
+                (
+                    accumulator,
+                    projected,
+                    base,
+                    gates,
+                    matrix,
+                    rowstat,
+                    broadcast,
+                    column,
+                    scratch,
+                    stat,
+                ),
+            )
+            N.copy(gates[:8], Pre[row, :])
+            N.copy(gates[8:], Post[row, :])
+            for source in N.unroll(4):
+                N.copy(matrix[source, :], Comb[row, source, :])
+
+
+@jit(disjoint_external=True)
+def mhc_stats_post(
+    Projection: N.Tensor((SPLITS, ROWS, 32), N.f32),
+    SquareSum: N.Tensor((SPLITS, ROWS), N.f32),
+    Scale: N.Tensor((3,), N.f32),
+    Base: N.Tensor((24,), N.f32),
+    X: N.Tensor((M, D), N.bf16),
+    Residual: N.Tensor((M, 4, D), N.bf16),
+    Pre: N.Tensor((M, 4), N.f32, access="write", write_disjoint=True),
+    Post: N.Tensor((M, 4), N.f32, access="write", write_disjoint=True),
+    Comb: N.Tensor((M, 4, 4), N.f32, access="write", write_disjoint=True),
+    Out: N.Tensor((M, 4, D), N.bf16, access="write", write_disjoint=True),
+    M: N.i64,
+    ROWS: N.i64,
+    SPLITS: N.i64,
+    D: N.constexpr,
+    TILE: N.constexpr = 1280,
+    RMS_EPS: N.constexpr = 1e-20,
+    GROUPS: N.constexpr = 40,
+):
+    """Replicate tiny coefficient work per D tile, keeping post parallel.
+
+    Projection completes in the preceding launch. No core consumes another
+    core's output in this launch; tile zero alone publishes the triplet.
+    """
+    with N.Kernel(GROUPS, kind="vector") as group:
+        assert D % TILE == 0 and TILE % 64 == 0
+        accumulator = N.alloc_ub((32,), N.f32)
+        projected = N.alloc_ub((32,), N.f32)
+        base = N.alloc_ub((24,), N.f32)
+        gates = N.alloc_ub((16,), N.f32)
+        matrix = N.alloc_ub((8, 8), N.f32)
+        rowstat = N.alloc_ub((8,), N.f32)
+        broadcast = N.alloc_ub((8, 8), N.f32)
+        column = N.alloc_ub((8,), N.f32)
+        scratch = N.alloc_ub((8,), N.f32)
+        stat = N.alloc_ub((16,), N.f32)
+        raw = N.alloc_ub((4, TILE), N.bf16)
+        raw_x = N.alloc_ub((TILE,), N.bf16)
+        streams = N.alloc_ub((4, TILE), N.f32)
+        x = N.alloc_ub((TILE,), N.f32)
+        total = N.alloc_ub((TILE,), N.f32)
+        work = N.alloc_ub((TILE,), N.f32)
+        packed = N.alloc_ub((TILE,), N.bf16)
+        for task in N.serial(N.ceildiv(N.max(0, M * (D // TILE) - group), GROUPS)):
+            job = group + task * GROUPS
+            row = job // (D // TILE)
+            tile = job % (D // TILE)
+            start = tile * TILE
+            reduce_triplet(
+                Projection,
+                SquareSum,
+                Scale,
+                Base,
+                row,
+                ROWS,
+                SPLITS,
+                D,
+                RMS_EPS,
+                (
+                    accumulator,
+                    projected,
+                    base,
+                    gates,
+                    matrix,
+                    rowstat,
+                    broadcast,
+                    column,
+                    scratch,
+                    stat,
+                ),
+            )
+            if tile == 0:
+                N.copy(gates[:8], Pre[row, :])
+                N.copy(gates[8:], Post[row, :])
+                for source in N.unroll(4):
+                    N.copy(matrix[source, :], Comb[row, source, :])
+            N.copy(Residual[row, :, start : start + TILE], raw)
+            N.cast(raw, out=streams)
+            N.copy(X[row, start : start + TILE], raw_x)
+            N.cast(raw_x, out=x)
+            for destination in N.unroll(4):
+                factor = N.load_scalar(matrix[0, destination : destination + 1])
+                N.mul(streams[0, :], factor, out=total)
+                for source in N.unroll(3):
+                    index = source + 1
+                    coefficient = N.load_scalar(
+                        matrix[index, destination : destination + 1]
+                    )
+                    N.mul(streams[index, :], coefficient, out=work)
+                    N.add(total, work, out=total)
+                post_value = N.load_scalar(gates[8 + destination : 9 + destination])
+                N.mul(x, post_value, out=work)
+                N.add(total, work, out=total)
+                N.cast(total, out=packed)
+                N.copy(packed, Out[row, destination, start : start + TILE])
 
 
 @jit(disjoint_external=True)
@@ -71,16 +337,9 @@ def mhc_combine_norm(
             N.add(stat[:1], stat[8:9], out=stat[:1])
             N.mul(stat[:1], 1.0 / D, out=stat[:1])
             N.add(stat[:1], NORM_EPS, out=stat[:1])
-            N.add(stat[:1], 0.0, out=stat[8:9])
-            N.rsqrt(stat[:1], out=stat[:1])
-            # dav-2201 vrsqrt is an approximation. Refine in FP32 rather
-            # than letting its bias move a large fraction of BF16 outputs.
-            for refinement in N.serial(2):
-                N.mul(stat[:1], stat[:1], out=stat[16:17])
-                N.mul(stat[16:17], stat[8:9], out=stat[16:17])
-                N.mul(stat[16:17], -0.5, out=stat[16:17])
-                N.add(stat[16:17], 1.5, out=stat[16:17])
-                N.mul(stat[:1], stat[16:17], out=stat[:1])
+            N.sqrt(stat[:1], out=stat[:1])
+            N.fill(stat[8:9], 1.0)
+            N.div(stat[8:9], stat[:1], out=stat[:1])
             inverse = N.load_scalar(stat[:1])
             N.mul(value, inverse, out=work)
             N.mul(work, weight, out=work)
@@ -164,3 +423,111 @@ def mhc_collapse(
                 N.add(total, work, out=total)
             N.cast(total, out=rounded)
             N.copy(rounded, Out[row, :])
+
+
+@jit(disjoint_external=True)
+def mhc_post_combine_norm(
+    X: N.Tensor((M, D), N.bf16),
+    Residual: N.Tensor((M, 4, D), N.bf16),
+    Pre: N.Tensor((M, 4), N.f32),
+    Post: N.Tensor((M, 4), N.f32),
+    Comb: N.Tensor((M, 16), N.f32),
+    NormWeight: N.Tensor((D,), N.f32),
+    Updated: N.Tensor((M, 4, D), N.bf16, access="write", write_disjoint=True),
+    Out: N.Tensor((M, D), N.bf16, access="write", write_disjoint=True),
+    M: N.i64,
+    D: N.constexpr,
+    NORM_EPS: N.constexpr = 1e-20,
+    GROUPS: N.constexpr = 40,
+):
+    """Current post -> BF16 state -> current-pre collapse -> BF16 -> next norm.
+
+    A complete row belongs to one AIV, so RMS needs no grid synchronization.
+    Its current pre becomes the next connection's previous pre; no current
+    mixing statistics or layer boundaries are recomputed here.
+    """
+    with N.Kernel(GROUPS, kind="vector") as group:
+        HALF = D // 2
+        assert D % 128 == 0 and D == 5120
+        raw = N.alloc_ub((4, HALF), N.bf16)
+        streams = N.alloc_ub((4, HALF), N.f32)
+        raw_x = N.alloc_ub((HALF,), N.bf16)
+        x = N.alloc_ub((HALF,), N.f32)
+        total = N.alloc_ub((HALF,), N.f32)
+        work = N.alloc_ub((HALF,), N.f32)
+        mixed = N.alloc_ub((HALF,), N.f32)
+        value = N.alloc_ub((HALF,), N.f32)
+        packed = N.alloc_ub((HALF,), N.bf16)
+        collapsed = N.alloc_ub((D,), N.bf16)
+        weight = N.alloc_ub((D,), N.f32)
+        pre = N.alloc_ub((8,), N.f32)
+        post = N.alloc_ub((8,), N.f32)
+        comb = N.alloc_ub((16,), N.f32)
+        stat = N.alloc_ub((24,), N.f32)
+        partial = N.alloc_ub((HALF // 64,), N.f32)
+        for task in N.serial(N.ceildiv(N.max(0, M - group), GROUPS)):
+            row = group + task * GROUPS
+            # Four-element GM rows are 16 bytes: do not over-read them to
+            # satisfy a 32-byte raw DMA. Each coefficient is read exactly once.
+            for coefficient in N.serial(4):
+                pre_scalar = N.load_scalar(Pre[row, coefficient : coefficient + 1])
+                post_scalar = N.load_scalar(Post[row, coefficient : coefficient + 1])
+                N.store_scalar(pre_scalar, out=pre[coefficient : coefficient + 1])
+                N.store_scalar(post_scalar, out=post[coefficient : coefficient + 1])
+            N.copy(Comb[row, :], comb)
+            N.copy(NormWeight, weight)
+            for part in N.unroll(2):
+                start = part * HALF
+                N.copy(Residual[row, :, start : start + HALF], raw)
+                N.cast(raw, out=streams)
+                N.copy(X[row, start : start + HALF], raw_x)
+                N.cast(raw_x, out=x)
+                for destination in N.unroll(4):
+                    first_comb = N.load_scalar(comb[destination : destination + 1])
+                    N.mul(streams[0, :], first_comb, out=total)
+                    for source_index in N.unroll(3):
+                        source = source_index + 1
+                        source_comb = N.load_scalar(
+                            comb[
+                                source * 4 + destination : source * 4 + destination + 1
+                            ]
+                        )
+                        N.mul(streams[source, :], source_comb, out=work)
+                        N.add(total, work, out=total)
+                    post_value = N.load_scalar(post[destination : destination + 1])
+                    N.mul(x, post_value, out=work)
+                    N.add(total, work, out=total)
+                    # Both BF16 boundaries are observable model semantics.
+                    N.cast(total, out=packed)
+                    N.copy(packed, Updated[row, destination, start : start + HALF])
+                    N.cast(packed, out=value)
+                    pre_value = N.load_scalar(pre[destination : destination + 1])
+                    N.mul(value, pre_value, out=value)
+                    if destination == 0:
+                        N.copy(value, mixed)
+                    else:
+                        N.add(mixed, value, out=mixed)
+                N.cast(mixed, out=collapsed[start : start + HALF])
+                N.cast(collapsed[start : start + HALF], out=value)
+                N.mul(value, value, out=work)
+                N.reduce_sum(
+                    work,
+                    axis=0,
+                    scratch=partial,
+                    out=stat[part * 8 : part * 8 + 1],
+                    order="r64_then_native_merge",
+                )
+            N.add(stat[:1], stat[8:9], out=stat[:1])
+            N.mul(stat[:1], 1.0 / D, out=stat[:1])
+            N.add(stat[:1], NORM_EPS, out=stat[:1])
+            N.sqrt(stat[:1], out=stat[:1])
+            N.fill(stat[8:9], 1.0)
+            N.div(stat[8:9], stat[:1], out=stat[:1])
+            inverse = N.load_scalar(stat[:1])
+            for part in N.unroll(2):
+                start = part * HALF
+                N.cast(collapsed[start : start + HALF], out=value)
+                N.mul(value, inverse, out=work)
+                N.mul(work, weight[start : start + HALF], out=work)
+                N.cast(work, out=packed)
+                N.copy(packed, Out[row, start : start + HALF])
