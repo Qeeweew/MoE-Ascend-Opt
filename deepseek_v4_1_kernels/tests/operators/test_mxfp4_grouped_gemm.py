@@ -56,14 +56,15 @@ def run(args):
             k=args.k,
             n=args.n,
             policy=args.policy,
-            metadata=args.metadata,
+            panel_k=args.panel_k,
         )
 
     # Initialize Torch only after the physical mapping and health check.
     import torch
     import torch_npu  # noqa: F401
     from ascendflow import TorchRuntime
-    from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import MXFP4GroupedGemm, native_policy
+    from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import MXFP4GroupedGemm
+
     torch.npu.set_device(0)
     rng = np.random.default_rng(31)
     records = []
@@ -75,6 +76,7 @@ def run(args):
             metadata=args.metadata,
             experts=args.experts,
             policy=args.policy,
+            panel_k=args.panel_k,
         )
         e, n, k = op.experts, op.n, op.k
 
@@ -89,7 +91,7 @@ def run(args):
                 begin = end
             values = torch.full((4 * (e + 1),), -1, dtype=torch.int64)
             values[:4] = torch.tensor([len(records) // 4, begin, 0, 1])
-            values[4:4 + len(records)] = torch.tensor(records, dtype=torch.int64)
+            values[4 : 4 + len(records)] = torch.tensor(records, dtype=torch.int64)
             return values
 
         codes, exponents = (
@@ -102,15 +104,15 @@ def run(args):
             )
         )
         # Infer PK from the actual artifact, including TP K tails.
-        policy = native_policy(k, n, policy=args.policy)
+        policy = op.params
         pk = policy["PANEL_K"]
         p_host, s_host = pack_experts(
-            zip(codes, exponents), n=n, k=k, count=e, panel_k=pk, storage_n=op.n
+            zip(codes, exponents), n=n, k=k, count=e, panel_k=pk
         )
         weights = [weight(c, s, k) for c, s in zip(codes, exponents)]
         p, s = torch.from_numpy(p_host).npu(), torch.from_numpy(s_host).npu()
         cases = [([0] * e, 0), ([0] * e, 19)]
-        for rows in (1, 6, 33, 129, 513, 1537):
+        for rows in (1, 6, 17, 33, 65, 129, 513, 1537):
             counts = [rows if j % 3 != 1 else 0 for j in range(e)]
             cases.append((np.cumsum(counts).tolist(), sum(counts) + 7))
         # A single hot expert, with empty experts both before and after it.
@@ -137,7 +139,7 @@ def run(args):
 
         # Capture on a non-default stream; preserve every tensor/storage address.
         stream = torch.npu.Stream()
-        capacity = 1537 if policy["BM"] >= 128 else 193
+        capacity = max(193, 128 * e + 1)
         with torch.npu.stream(stream):
             x = torch.empty((capacity, k), dtype=torch.float16, device="npu:0")
             gl = torch.zeros(e, dtype=torch.int64, device="npu:0")
@@ -158,7 +160,7 @@ def run(args):
                 # Both rank payload and S/2 change, as do A and routing boundaries.
                 c, ex = fixture(e, n, k, seed=53 + number)
                 ph, sh = pack_experts(
-                    zip(c, ex), n=n, k=k, count=e, panel_k=pk, storage_n=op.n
+                    zip(c, ex), n=n, k=k, count=e, panel_k=pk
                 )
                 weights = [weight(a, b, k) for a, b in zip(c, ex)]
                 p.copy_(torch.from_numpy(ph))
@@ -211,6 +213,7 @@ def main():
     parser.add_argument("--k", type=int, default=256)
     parser.add_argument("--n", type=int, default=256)
     parser.add_argument("--policy", choices=("small", "large"), default="small")
+    parser.add_argument("--panel-k", type=int)
     parser.add_argument("--logical-k", type=int)
     parser.add_argument("--logical-n", type=int)
     parser.add_argument("--model", type=Path)

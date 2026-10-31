@@ -5,12 +5,12 @@ from __future__ import annotations
 import torch
 
 
-def attention_data(mode, batch, total, max_seq, case, qlens, *, physical_blocks=None):
+def attention_data(mode, batch, total, max_seq, case, qlens, *, physical_blocks=None, heads=64):
     ratio = 1 if mode == "c1" else 2
     per_batch = max_seq // 128
     blocks = batch * per_batch
     ori_blocks, cmp_blocks = physical_blocks or (blocks, blocks)
-    q = torch.randn(total, 64, 512).bfloat16()
+    q = torch.randn(total, heads, 512).bfloat16()
     kv = (torch.randn(ori_blocks, 128, 1, 512) * 0.3).bfloat16()
     cmp = (torch.randn(cmp_blocks, 128 // ratio, 1, 512) * 0.3).bfloat16()
     if physical_blocks is None:
@@ -49,7 +49,7 @@ def attention_data(mode, batch, total, max_seq, case, qlens, *, physical_blocks=
             if case == "padding":
                 values = values[: count // 2]
             indices[token, 0, : len(values)] = values
-    sinks = torch.randn(64)
+    sinks = torch.randn(heads)
     if case == "sinks":
         sinks[::2] = 100
         sinks[1::2] = -100

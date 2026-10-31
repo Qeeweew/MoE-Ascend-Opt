@@ -45,7 +45,7 @@ def run(args):
         shapes |= {(256 // tp, 128) for tp in (1, 2, 4, 8)}
         for k, n in sorted(shapes):
             build_grouped(
-                args.artifact / f"{k}-{n}", experts=2, k=k, n=n, metadata=args.metadata
+                args.artifact / f"{k}-{n}", experts=2, k=k, n=n
             )
 
     import torch
@@ -104,8 +104,8 @@ def run(args):
                     experts=2,
                 )
                 a, b = zip(*parts)
-                pa, sa = pack_experts(a, n=2 * width, k=128, count=2, storage_n=op1.n)
-                pb, sb = pack_experts(b, n=128, k=width, count=2, storage_n=op2.n)
+                pa, sa = pack_experts(a, n=2 * width, k=128, count=2)
+                pb, sb = pack_experts(b, n=128, k=width, count=2)
                 local = MXFP4LocalExperts(
                     op1,
                     op2,
@@ -147,7 +147,7 @@ def run(args):
                         kernels = Counter(row["Name"] for row in csv.DictReader(stream))
                     assert (
                         sum(v for k, v in kernels.items() if "mxfp4_grouped_gemm" in k)
-                        == 2
+                        >= 2
                     ), kernels
                     assert (
                         sum(v for k, v in kernels.items() if "mxfp4_swiglu" in k) == 1

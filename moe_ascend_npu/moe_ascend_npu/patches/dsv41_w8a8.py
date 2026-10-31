@@ -6,8 +6,8 @@ BF16 local matrix is staged; persistent parameters are INT8 from construction.
 
 from __future__ import annotations
 
-import weakref
 import logging
+import weakref
 from collections import Counter
 from functools import wraps
 
@@ -33,20 +33,25 @@ class QuantScratch:
         self.q = self.scale = None
         # Captured graphs may still address an older generation after growth.
         self.retired = []
+        self.captured = False
 
     def get(self, x):
         batched = x.ndim == 3
         m, k = x.shape[0], x.shape[-1]
         b = x.shape[1] if batched else 1
         count, groups = m * b * k, m * b * (k // 256)
+        capturing = torch.npu.is_current_stream_capturing()
         if self.q is None or self.q.numel() < count:
-            if torch.npu.is_current_stream_capturing():
+            if capturing:
                 raise RuntimeError("warm W8A8 scratch before Graph capture")
-            if self.q is not None:
+            if self.q is not None and self.captured:
                 self.retired.append((self.q, self.scale))
-            capacity = max(count, 2 * self.q.numel() if self.q is not None else 0)
-            self.q = torch.empty(capacity, dtype=torch.int8, device=x.device)
-            self.scale = torch.empty(capacity // 256, dtype=torch.float16, device=x.device)
+            self.q = self.scale = None
+            self.captured = False
+            q = torch.empty(count, dtype=torch.int8, device=x.device)
+            scale = torch.empty(count // 256, dtype=torch.float16, device=x.device)
+            self.q, self.scale = q, scale
+        self.captured |= capturing
         qshape = (b, m, k) if batched else (m, k)
         sshape = (b, k // 256, m) if batched else (k // 256, m)
         return self.q[:count].view(qshape), self.scale[:groups].view(sshape)
@@ -96,7 +101,9 @@ class W8A8LinearMethod(UnquantizedLinearMethod):
                     raise ValueError(f"unknown W8A8 merged checkpoint shard: {shard}")
                 self.loaded.add(shard)
             if len(self.loaded) == len(self.parts):
-                from deepseek_v4_1_kernels.ascendflow_ops.w8a8 import quantize_bf16_group
+                from deepseek_v4_1_kernels.ascendflow_ops.w8a8 import (
+                    quantize_bf16_group,
+                )
 
                 quantize_bf16_group(
                     self.pending, param, layer.w8a8_scale,
@@ -110,6 +117,7 @@ class W8A8LinearMethod(UnquantizedLinearMethod):
 
     def process_weights_after_loading(self, layer):
         import torch_npu
+
         from deepseek_v4_1_kernels.ops.w8a8 import W8A8Group
 
         if self.pending is not None or len(self.loaded) != len(self.parts):
@@ -125,9 +133,25 @@ class W8A8LinearMethod(UnquantizedLinearMethod):
                             activation_scale_multiplier=128)
 
     def apply(self, layer, x, bias=None):
+        from moe_ascend_npu.patches.dsv41_mhc import (
+            prefill_outputs_enabled,
+            projection_output,
+        )
+
         shape = x.shape[:-1] + (self.n,)
         flat = x.reshape(-1, self.k)
-        out = torch.empty(shape, dtype=torch.bfloat16, device=x.device)
+        if getattr(layer, "_dsv41_output_role", None) and prefill_outputs_enabled():
+            from moe_ascend_npu.patches.dsv41_dp_buffers import row_buffer
+
+            out = projection_output(layer._dsv41_output_role, flat.shape[0], self.n)
+            if out is None:
+                stream = torch.npu.current_stream(x.device).npu_stream
+                out = row_buffer(
+                    layer._dsv41_output_role, x.device, stream, self.n
+                ).get(flat.shape[0])
+            out = out.view(shape)
+        else:
+            out = torch.empty(shape, dtype=torch.bfloat16, device=x.device)
         return self.apply_into(layer, flat, out.view(-1, self.n), bias).view(shape)
 
     def apply_into(self, layer, x, output, bias=None):
@@ -145,9 +169,25 @@ class W8A8LinearMethod(UnquantizedLinearMethod):
         return self.apply(layer, x, bias).add_(addend)
 
     def batched(self, layer, x):
+        from moe_ascend_npu.patches.dsv41_mhc import (
+            prefill_outputs_enabled,
+            projection_output,
+        )
+
         if x.shape[0] == 0:
             return x.new_empty((0, self.batches, self.n // self.batches))
-        return self.op.bind(x, layer.weight, layer.w8a8_scale, scratch=scratch(x))()
+        out = None
+        if prefill_outputs_enabled():
+            from moe_ascend_npu.patches.dsv41_dp_buffers import row_buffer
+
+            out = projection_output("wo_a", x.shape[0], self.n)
+            if out is None:
+                stream = torch.npu.current_stream(x.device).npu_stream
+                out = row_buffer("wo_a", x.device, stream, self.n).get(x.shape[0])
+            out = out.view(x.shape[0], self.batches, self.n // self.batches)
+        return self.op.bind(
+            x, layer.weight, layer.w8a8_scale, out=out, scratch=scratch(x)
+        )()
 
 
 def project_wo_a(x, weight):
@@ -160,7 +200,7 @@ def project_wo_a(x, weight):
 def apply():
     if not enabled():
         return
-    from sglang.srt.models.deepseek_v4 import MqaAttentionBase, DeepseekV4ForCausalLM
+    from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM, MqaAttentionBase
 
     torch.npu.config.allow_internal_format = True
 
@@ -172,6 +212,9 @@ def apply():
     def init(self, *args, **kwargs):
         original(self, *args, **kwargs)
         if self.is_dsv41:
+            # wo_a/wo_b results are consumed by this sublayer's post before
+            # another serial prefill sublayer can reuse their storage.
+            self.wo_b._dsv41_output_role = "wo_b"
             layer = self.wo_a
             # Upstream intentionally gives wo_a no FP8 quant method; its
             # forward reads the parameter directly for a batched contraction.

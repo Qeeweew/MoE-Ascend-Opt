@@ -4,6 +4,7 @@ Run the server with NANOVLLM_MXFP4_PROFILE=/absolute/path/prefix, then pass
 --profile-prefix with that prefix. Client and server must share CLOCK_MONOTONIC.
 The steady interval starts after every request has received its first token
 and ends when the first request finishes, excluding prefill and the ragged tail.
+Full per-request TPOT also records pauses while other requests are prefilling.
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+from dsv41_benchmark_utils import fixed_length_prompts, flush_cache
 
 PROMPTS = [
     "The capital of France is",
@@ -38,12 +41,16 @@ def request(url, path, body=None):
         headers={"Content-Type": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=180) as response:
-        return json.load(response)
+        raw = response.read().decode()
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return raw
 
 
 def generate(url, text, tokens, barrier=None, dp_rank=None):
     body = {
-        "text": text,
+        "input_ids" if isinstance(text, list) else "text": text,
         "stream": True,
         "sampling_params": {
             "temperature": 0,
@@ -134,7 +141,15 @@ def main():
     parser.add_argument("--concurrency", type=int, nargs="+", default=[1, 2, 4, 8])
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--warmup-rounds", type=int, choices=(0, 1), default=1)
     parser.add_argument("--prompt-offset", type=int, default=0)
+    parser.add_argument("--input-tokens", type=int, help="Exact cold prompt length")
+    parser.add_argument("--model-path", default="/mnt/models/DeepSeek-V4.1-Flash-1017")
+    parser.add_argument(
+        "--balance-dp",
+        action="store_true",
+        help="Pin requests evenly to attention DP ranks",
+    )
     parser.add_argument(
         "--chat", action="store_true", help="Use the official V4.1 chat encoder"
     )
@@ -150,12 +165,19 @@ def main():
         parser.error("tokens >= 2, rounds >= 1 and positive concurrency are required")
     if args.dp_rank is not None and args.dp_rank < 0:
         parser.error("dp-rank must be nonnegative")
+    if args.balance_dp and args.dp_rank is not None:
+        parser.error("balance-dp and dp-rank are mutually exclusive")
+    if args.input_tokens is not None and args.input_tokens < 128:
+        parser.error("input-tokens must be at least 128")
     report = {
         "server_info": request(args.url, "/server_info"),
         "prompt_offset": args.prompt_offset,
         "chat": args.chat,
         "dp_rank": args.dp_rank,
         "tokens": args.tokens,
+        "warmup_rounds": args.warmup_rounds,
+        "input_tokens": args.input_tokens,
+        "balance_dp": args.balance_dp,
         "cases": [],
     }
     assert not report["server_info"].get("disable_cuda_graph", False)
@@ -166,7 +188,11 @@ def main():
 
     save()
     prompts = PROMPTS
-    if args.chat:
+    if args.input_tokens:
+        prompts = fixed_length_prompts(
+            args.model_path, args.input_tokens, max(args.concurrency)
+        )
+    elif args.chat:
         from sglang.srt.entrypoints.openai.encoding_dsv41 import encode_messages
 
         prompts = [
@@ -175,7 +201,9 @@ def main():
         ]
     for concurrency in args.concurrency:
         # Warm the exact prompt mix and batch size before measured requests.
-        for iteration in range(args.rounds + 1):
+        for iteration in range(1 - args.warmup_rounds, args.rounds + 1):
+            if args.input_tokens:
+                flush_cache(args.url)
             barrier = threading.Barrier(concurrency)
             with ThreadPoolExecutor(max_workers=concurrency) as pool:
                 futures = [
@@ -185,26 +213,41 @@ def main():
                         prompts[(i + args.prompt_offset) % len(prompts)],
                         args.tokens,
                         barrier,
-                        args.dp_rank,
+                        i % report["server_info"]["attn_dp_size"]
+                        if args.balance_dp
+                        else args.dp_rank,
                     )
                     for i in range(concurrency)
                 ]
                 requests = [future.result() for future in futures]
+            if args.input_tokens:
+                assert all(
+                    r["response"]["meta_info"]["prompt_tokens"] == args.input_tokens
+                    for r in requests
+                )
+                assert all(
+                    r["response"]["meta_info"]["cached_tokens"] == 0 for r in requests
+                )
             begin = max(row["events"][0][0] for row in requests)
             end = min(row["events"][-1][0] for row in requests)
             assert end > begin, "no common steady decode interval"
-            completed = sum(
+            steady_tokens = [
                 max(count for timestamp, count in row["events"] if timestamp <= end)
                 - max(count for timestamp, count in row["events"] if timestamp <= begin)
                 for row in requests
-            )
+            ]
+            completed = sum(steady_tokens)
+            aggregate = completed * 1e9 / (end - begin)
             case = {
                 "concurrency": concurrency,
                 "iteration": iteration,
                 "warmup": iteration == 0,
                 "steady_start_ns": begin,
                 "steady_end_ns": end,
-                "aggregate_decode_tokens_per_second": completed * 1e9 / (end - begin),
+                "aggregate_decode_tokens_per_second": aggregate,
+                "steady_tokens_per_request": steady_tokens,
+                "steady_mean_per_request_tokens_per_second": aggregate / concurrency,
+                "steady_mean_tpot_ms": 1000 * concurrency / aggregate,
                 "per_request_decode_tokens_per_second": statistics.mean(
                     row["decode_tokens_per_second"] for row in requests
                 ),

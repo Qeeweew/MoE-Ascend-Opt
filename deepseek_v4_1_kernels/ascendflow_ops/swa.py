@@ -9,7 +9,10 @@ from __future__ import annotations
 from ascendflow import jit
 from ascendflow import language as N
 
-from deepseek_v4_1_kernels.ascendflow_ops.attention_gather import copy_window_pages, query_metadata
+from deepseek_v4_1_kernels.ascendflow_ops.attention_gather import (
+    copy_window_pages,
+    query_metadata,
+)
 from deepseek_v4_1_kernels.ascendflow_ops.sparse_attention import pv_tile, qk_tiles
 
 NEG_INF = float("-inf")
@@ -18,16 +21,16 @@ NEG_INF = float("-inf")
 
 @N.inline
 def window_softmax(
-    scores, probabilities, sinks, sums, buffers, sid, head, visible, S, SCALE
+    scores, probabilities, sinks, sums, buffers, sid, head, visible, S, SCALE, BM, VR
 ):
     score, prob, bias, sink, maximum, denom, partial, broadcast = buffers
     N.fill(bias, 0.0)
     N.fill(bias, NEG_INF, mask=N.arange(S) >= visible)
-    for block in N.serial(2):
-        local = block * 16
-        row = sid * 32 + local
-        N.copy(scores[row : row + 16, :], score)
-        N.copy(sinks[head + row : head + row + 16], sink)
+    for block in N.serial(BM // 2 // VR):
+        local = block * VR
+        row = sid * (BM // 2) + local
+        N.copy(scores[row : row + VR, :], score)
+        N.copy(sinks[head + row : head + row + VR], sink)
         N.mul(score, SCALE, out=score)
         N.add(score, bias[None, :], out=score)
         N.reduce_max(
@@ -47,16 +50,16 @@ def window_softmax(
             score, axis=1, out=denom, scratch=partial, order="block8_then_packed_merge"
         )
         N.add(denom, sink, out=denom)
-        N.copy(denom, sums[local : local + 16])
-        N.copy(prob, probabilities[row : row + 16, :])
+        N.copy(denom, sums[local : local + VR])
+        N.copy(prob, probabilities[row : row + VR, :])
 
 
 @N.inline
-def window_finish(products, sums, destination, buffers, sid, REFINE):
+def window_finish(products, sums, destination, buffers, sid, REFINE, BM):
     pv, output, inverse, refine, ones, broadcast = buffers
-    for block in N.serial(4):
+    for block in N.serial(BM // 2 // 8):
         local = block * 8
-        row = sid * 32 + local
+        row = sid * (BM // 2) + local
         N.copy(products[row : row + 8, :], pv)
         N.div(ones, sums[local : local + 8], out=inverse)
         if REFINE:
@@ -86,35 +89,38 @@ def swa_mla(
     T: N.i64(minimum=1),
     H: N.constexpr = 64,
     D: N.constexpr = 512,
+    BM: N.constexpr = 64,
+    VR: N.constexpr = 16,
     GROUPS: N.constexpr = 20,
     SCALE: N.constexpr = 0.04419417382415922,
 ):
     with N.Kernel(GROUPS, kind="mixed") as group:
-        assert H % 64 == 0, "complete head tiles"
+        assert H % BM == 0 and (BM == 16 or BM == 32 or BM == 64), "complete head tiles"
+        assert (VR == 8 or VR == 16) and (BM // 2) % VR == 0, "vector head tiles"
         assert D % 256 == 0 and SCALE > 0.0, "window geometry"
         WORKERS = GROUPS
-        Score = N.alloc_workspace((WORKERS, 2, 64, 128), N.f32, name="Score")
-        P = N.alloc_workspace((WORKERS, 2, 64, 128), N.bf16, name="P")
-        PV = N.alloc_workspace((WORKERS, 2, 64, D), N.f32, name="PV")
+        Score = N.alloc_workspace((WORKERS, 2, BM, 128), N.f32, name="Score")
+        P = N.alloc_workspace((WORKERS, 2, BM, 128), N.bf16, name="P")
+        PV = N.alloc_workspace((WORKERS, 2, BM, D), N.f32, name="PV")
         scores = N.slotted_view(Score[group, :, :, :])
         probabilities = N.slotted_view(P[group, :, :, :])
         products = N.slotted_view(PV[group, :, :, :])
-        q1 = N.alloc_l1((64, D), N.bf16)
+        q1 = N.alloc_l1((BM, D), N.bf16)
         kv1 = N.alloc_l1((128, 256), N.bf16, slots=2)
         resident = N.alloc_l1((128, D), N.bf16, slots=1)
-        p1 = N.alloc_l1((64, 128), N.bf16, slots=2)
-        a0 = N.alloc_l0a((64, 128), N.bf16, slots=N.max(2, D // 128))
+        p1 = N.alloc_l1((BM, 128), N.bf16, slots=2)
+        a0 = N.alloc_l0a((BM, 128), N.bf16, slots=N.max(2, D // 128))
         b0 = N.alloc_l0b((128, 128), N.bf16, slots=2)
-        c0 = N.alloc_l0c((64, 256), N.f32)
-        score = N.alloc_ub((16, 128), N.f32)
-        prob = N.alloc_ub((16, 128), N.bf16)
+        c0 = N.alloc_l0c((BM, 256), N.f32)
+        score = N.alloc_ub((VR, 128), N.f32)
+        prob = N.alloc_ub((VR, 128), N.bf16)
         bias = N.alloc_ub((128,), N.f32)
-        sink = N.alloc_ub((16,), N.f32)
-        maximum = N.alloc_ub((16,), N.f32)
-        denom = N.alloc_ub((16,), N.f32)
-        final_l = N.alloc_ub((32,), N.f32, slots=2)
-        partial = N.alloc_ub((256,), N.f32)
-        broadcast = N.alloc_ub((16, 8), N.f32)
+        sink = N.alloc_ub((VR,), N.f32)
+        maximum = N.alloc_ub((VR,), N.f32)
+        denom = N.alloc_ub((VR,), N.f32)
+        final_l = N.alloc_ub((BM // 2,), N.f32, slots=2)
+        partial = N.alloc_ub((VR * 16,), N.f32)
+        broadcast = N.alloc_ub((VR, 8), N.f32)
         pv = N.alloc_ub((8, D), N.f32)
         output = N.alloc_ub((8, D), N.bf16)
         inverse = N.alloc_ub((8,), N.f32)
@@ -129,12 +135,12 @@ def swa_mla(
         l1 = (q1, kv1, resident)
         l0 = (a0, b0, c0)
         for task in N.Dataflow(
-            N.ceildiv(N.max(0, T * (H // 64) - group), WORKERS),
+            N.ceildiv(N.max(0, T * (H // BM) - group), WORKERS),
             issue_order={"cube": ("pv", "qk"), "vector": ("softmax", "finish")},
         ):
             owner = group + task * WORKERS
-            token = owner // (H // 64)
-            head = (owner % (H // 64)) * 64
+            token = owner // (H // BM)
+            head = (owner % (H // BM)) * BM
             # The third cache element is dead for S=128/KEEP=1; it is never
             # referenced by either helper's surviving constexpr branches.
             cache = (kv, block_table, kv[0, :, 0, :])
@@ -142,7 +148,7 @@ def swa_mla(
                 batch, count, offset, right, visible = query_metadata(
                     cu_seqlens_q, seqused_kv, window_lengths, token, B, 128
                 )
-                N.copy(q[token, head : head + 64, :], q1)
+                N.copy(q[token, head : head + BM, :], q1)
                 qk_tiles(
                     cache,
                     (batch, right, visible),
@@ -174,6 +180,8 @@ def swa_mla(
                     visible,
                     128,
                     SCALE,
+                    BM,
+                    VR,
                 )
             with N.Cube(), N.Stage(1, name="pv"):
                 pv_tile(
@@ -196,10 +204,11 @@ def swa_mla(
                 window_finish(
                     products.at(task),
                     final_l.at(task),
-                    attention_out[token, head : head + 64, :],
+                    attention_out[token, head : head + BM, :],
                     (pv, output, inverse, inverse, ones, update_broadcast),
                     sid,
                     False,
+                    BM,
                 )
 
 
@@ -363,6 +372,8 @@ def draft_swa(
                     visible,
                     S,
                     0.04419417382415922,
+                    64,
+                    16,
                 )
             with N.Cube(), N.Stage(1, name="pv"):
                 batch, first, visible = draft_metadata(cu, lengths, token, B, COLUMNS, S)
@@ -391,4 +402,5 @@ def draft_swa(
                     (pv, output, inverse, refine, ones, update_broadcast),
                     sid,
                     True,
+                    64,
                 )

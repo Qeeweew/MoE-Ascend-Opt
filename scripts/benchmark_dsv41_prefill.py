@@ -10,6 +10,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from dsv41_benchmark_utils import fixed_length_prompts, flush_cache
+
 
 def request(url, path, body=None):
     req = urllib.request.Request(
@@ -32,60 +34,70 @@ def main():
     parser.add_argument("--input-tokens", type=int, nargs="+", default=[8192])
     parser.add_argument("--concurrency", type=int, nargs="+", default=[1])
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--warmup-rounds", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--max-total-input-tokens", type=int)
+    parser.add_argument("--resume", action="store_true", help="Keep completed rounds")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if min(args.input_tokens) < 128 or min(args.concurrency) < 1 or args.rounds < 1:
         parser.error("input-tokens >= 128, concurrency >= 1 and rounds >= 1 required")
-    from sglang.srt.entrypoints.openai.encoding_dsv41 import encode_messages
-    from transformers import AutoTokenizer
-
-    tokenizer = AutoTokenizer.from_pretrained(args.model_path)
-    paragraph = (
-        "A computer processes data using memory and arithmetic. Cache stores recently used values. "
-        "Sequential memory access helps bandwidth. This paragraph supplies background context.\n"
-    )
-    target = max(args.input_tokens)
-    unit = tokenizer.encode(paragraph, add_special_tokens=False)
-    copies = (target + len(unit) - 1) // len(unit) + 1
-    middle = tokenizer.encode(paragraph * copies, add_special_tokens=False)
-    while len(middle) < target:
-        copies += max(1, copies // 8)
-        middle = tokenizer.encode(paragraph * copies, add_special_tokens=False)
+    if args.max_total_input_tokens is not None and args.max_total_input_tokens < min(
+        args.input_tokens
+    ) * min(args.concurrency):
+        parser.error("max-total-input-tokens must allow at least one case")
     server = request(args.url, "/server_info")
     assert not server.get("disable_cuda_graph", False), "keep NPU Graph enabled"
     ranks = server["attn_dp_size"]
     report = {"server_info": server, "output_tokens": 1, "cases": []}
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    if args.resume and args.output.exists():
+        report = json.loads(args.output.read_text())
+        for key in (
+            "tp_size",
+            "ep_size",
+            "attn_dp_size",
+            "chunked_prefill_size",
+            "context_length",
+        ):
+            assert report["server_info"][key] == server[key], (
+                "cannot resume a different server configuration"
+            )
+    report.update(
+        requested_input_tokens=args.input_tokens,
+        requested_concurrency=args.concurrency,
+        max_total_input_tokens=args.max_total_input_tokens,
+        warmup_rounds=args.warmup_rounds,
+    )
+    report.pop("status", None)
+    completed = {
+        (c["input_tokens"], c["concurrency"], c["iteration"]) for c in report["cases"]
+    }
 
     def save():
         args.output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
 
+    save()
     for length in args.input_tokens:
-        content = (
-            tokenizer.decode(middle[: length - 100])
-            + "\nCompute 17 + 25. Answer with the number only."
-        )
-        encoded = tokenizer.encode(
-            encode_messages(
-                [{"role": "user", "content": content}], thinking_mode="chat"
-            ),
-            add_special_tokens=False,
-        )
-        assert len(encoded) <= length, "input is too short for the chat template"
-        encoded = middle[: length - len(encoded)] + encoded
-        assert len(encoded) == length
+        prompts = fixed_length_prompts(args.model_path, length, max(args.concurrency))
         for concurrency in args.concurrency:
-            for iteration in range(args.rounds + 1):
-                request(args.url, "/flush_cache", {})
+            if (
+                args.max_total_input_tokens
+                and length * concurrency > args.max_total_input_tokens
+            ):
+                continue
+            for iteration in range(1 - args.warmup_rounds, args.rounds + 1):
+                if (length, concurrency, iteration) in completed:
+                    continue
+                flush_cache(args.url)
                 barrier = threading.Barrier(concurrency)
 
-                def generate(index):
+                def generate(index, barrier=barrier, prompts=prompts, length=length):
                     barrier.wait()
                     response = request(
                         args.url,
                         "/generate",
                         {
-                            "input_ids": encoded,
+                            "input_ids": prompts[index],
                             "routed_dp_rank": index % ranks,
                             "sampling_params": {
                                 "temperature": 0,
@@ -109,15 +121,15 @@ def main():
                 with ThreadPoolExecutor(concurrency) as pool:
                     responses = list(pool.map(generate, range(concurrency)))
                 seconds = time.monotonic() - start
-                case = dict(
-                    input_tokens=length,
-                    concurrency=concurrency,
-                    iteration=iteration,
-                    warmup=iteration == 0,
-                    seconds=seconds,
-                    input_tokens_per_second=length * concurrency / seconds,
-                    responses=responses,
-                )
+                case = {
+                    "input_tokens": length,
+                    "concurrency": concurrency,
+                    "iteration": iteration,
+                    "warmup": iteration == 0,
+                    "seconds": seconds,
+                    "input_tokens_per_second": length * concurrency / seconds,
+                    "responses": responses,
+                }
                 report["cases"].append(case)
                 save()
                 print(

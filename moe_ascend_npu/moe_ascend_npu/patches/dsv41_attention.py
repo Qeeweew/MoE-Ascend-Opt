@@ -42,6 +42,12 @@ class DSV41AttentionBackend(AttentionBackend):
         self.max_seq = ((self.context_len + 127) // 128) * 128
         self.page_columns = torch.arange(0, self.max_seq, 128, device=self.device)
         args = runner.server_args
+        if getattr(args, "attn_cp_size", 1) != 1:
+            raise ValueError("V4.1/910B attention CP is not qualified")
+        attn_tp = args.tp_size // args.attn_dp_size
+        if args.tp_size % args.attn_dp_size or attn_tp not in (1, 2, 4):
+            raise ValueError("V4.1/910B supports attention TP1/2/4 with complete DP groups")
+        self.local_heads = self.config.num_attention_heads // attn_tp
         self.batch_capacity = args.max_running_requests
         chunk = args.chunked_prefill_size
         if (
@@ -69,9 +75,13 @@ class DSV41AttentionBackend(AttentionBackend):
         self.invalid_requests = set()
         if self.ced_enabled:
             from deepseek_v4_1_kernels.ops import CED
-            from moe_ascend_npu.patches.dsv41_prefill import validate_ced_config
+            from moe_ascend_npu.patches.dsv41_prefill import (
+                ced_tail_window,
+                validate_ced_config,
+            )
 
             self.ced_cut = validate_ced_config(self.config)
+            self.ced_window = ced_tail_window(self.config)
             self.ced = CED(device=self.device)
 
     def clear_request_state(self, request):
@@ -111,9 +121,11 @@ class DSV41AttentionBackend(AttentionBackend):
         window_reuse = batch == 1
         if window_reuse not in self.operators:
             self.operators[window_reuse] = SimpleNamespace(
-                swa=WindowAttention(self.runtime),
+                swa=WindowAttention(self.runtime, heads=self.local_heads),
                 sparse={
-                    r: SparseAttention(self.runtime, ratio=r, window_reuse=window_reuse)
+                    r: SparseAttention(
+                        self.runtime, ratio=r, window_reuse=window_reuse, heads=self.local_heads
+                    )
                     for r in (1, 2)
                 },
             )
@@ -147,6 +159,15 @@ class DSV41AttentionBackend(AttentionBackend):
             qli_plans={},
             candidates=None,
             late_layer_tail=None,
+            # Layers consume Q/output before the next layer starts. Reuse
+            # these large tensors instead of accumulating allocator events
+            # for one pair of [tokens,heads,512] allocations per layer.
+            query=torch.empty(
+                (rows, self.local_heads, 512), dtype=torch.bfloat16, device=self.device
+            ),
+            attention_out=torch.empty(
+                (rows, self.local_heads, 512), dtype=torch.bfloat16, device=self.device
+            ),
         )
         # QLI and attention use the same exact request and query extents.
         cu = torch.tensor([0] * batch + [rows], dtype=torch.int32, device="cpu")
@@ -210,8 +231,9 @@ class DSV41AttentionBackend(AttentionBackend):
                 "V4.1 910B integration currently accepts ordinary prefill/decode"
             )
         batch, rows = fb.batch_size, fb.input_ids.numel()
-        meta = self._bucket(batch, rows, fb.forward_mode.is_decode())
         counts = list(fb.extend_seq_lens_cpu)
+        if len(counts) != batch or any(n < 0 for n in counts):
+            raise ValueError("V4.1 prefill requires one nonnegative query count per request")
         lengths = fb.seq_lens_cpu[:batch].to(device="cpu", dtype=torch.int32)
         if bool(((lengths < 0) | (lengths > self.context_len)).any()):
             raise ValueError("V4.1 request exceeds deployment context capacity")
@@ -220,8 +242,8 @@ class DSV41AttentionBackend(AttentionBackend):
             raise RuntimeError(
                 "V4.1 request state is invalid after a failed CED forward; release the request slot"
             )
-        cu = torch.tensor([0] + counts, dtype=torch.int32, device="cpu").cumsum(0).int()
-        if int(cu[-1]) != rows:
+        padding = rows - sum(counts)
+        if padding < 0 or (padding and getattr(fb, "dp_padding_mode", None) is None):
             raise ValueError(
                 "V4.1 attention query rows disagree with scheduler metadata"
             )
@@ -240,6 +262,19 @@ class DSV41AttentionBackend(AttentionBackend):
             self.pool.translate_loc_from_full_to_swa(full_pages.long()) // 128
         ).int()
 
+        if padding:
+            # MLP sync aligns token rows to attention TP (or the MAX_LEN DP
+            # stride), without adding a request to scheduler metadata. Keep Cu
+            # a complete partition: a private dummy request owns the suffix,
+            # sees no KV, writes no cache and commits no compressor state.
+            counts.append(padding)
+            lengths = torch.cat((lengths, lengths.new_zeros(1)))
+            requests = torch.cat((requests, requests.new_zeros(1)))
+            pages = torch.cat((pages, torch.zeros_like(pages[:1])))
+            swa_pages = torch.cat((swa_pages, torch.zeros_like(swa_pages[:1])))
+            batch += 1
+        meta = self._bucket(batch, rows, False)
+        cu = torch.tensor([0] + counts, dtype=torch.int32, device="cpu").cumsum(0).int()
         meta.cu.copy_(cu)
         meta.lengths.copy_(lengths)
         # NPU req pool reserves row zero for Graph padding. Give every padded
@@ -269,7 +304,7 @@ class DSV41AttentionBackend(AttentionBackend):
             torch.where(dummy, 0, torch.tensor(counts, dtype=torch.int32, device="cpu"))
         )
         meta.starts.copy_(
-            lengths.long() - torch.tensor(counts, dtype=torch.int64, device="cpu")
+            torch.where(dummy, 0, lengths.long() - torch.tensor(counts, dtype=torch.int64, device="cpu"))
         )
         meta.table.copy_(swa_pages)
         meta.compressed_table.copy_(pages)
@@ -371,12 +406,12 @@ class DSV41AttentionBackend(AttentionBackend):
         from deepseek_v4_1_kernels.ops.ced import tail_capacity
         from moe_ascend_npu.patches.dsv41_prefill import TailRows
 
-        rows = tail_capacity(cu)
+        rows = tail_capacity(cu, self.ced_window)
         mapping = self.ced.metadata(
-            full.cu[: full.batch + 1].contiguous(), capacity=rows
+            full.cu[: full.batch + 1].contiguous(), window=self.ced_window, capacity=rows
         )
         tail = self._bucket(full.batch, rows, "tail")
-        tail_counts = [min(n, 128) for n in counts]
+        tail_counts = [min(n, self.ced_window) for n in counts]
         tail_cu = (
             torch.tensor([0] + tail_counts, dtype=torch.int32, device="cpu")
             .cumsum(0)
@@ -390,6 +425,7 @@ class DSV41AttentionBackend(AttentionBackend):
         tail.accepted.copy_(torch.tensor(tail_counts, dtype=torch.int32, device="cpu"))
         tail.accepted.masked_fill_(full.accepted == 0, 0)
         tail.starts.copy_(lengths.long() - torch.tensor(tail_counts, device="cpu"))
+        tail.starts.masked_fill_(full.accepted == 0, 0)
         self.ced.gather(full.full_slots, mapping.row_map, out=tail.full_slots)
         self.ced.gather(full.swa_slots, mapping.row_map, out=tail.swa_slots)
         for r in (1, 2):
@@ -398,8 +434,12 @@ class DSV41AttentionBackend(AttentionBackend):
         tail.window.zero_()
         floor_lengths = torch.cat(
             [
-                torch.arange(1, n + 1, dtype=torch.int32, device="cpu")
-                for n in tail_counts
+                # A whole extend retains the preceding chunk's valid SWA KV.
+                # A truncated extend must mask its uncomputed local prefix.
+                torch.zeros(n, dtype=torch.int32, device="cpu")
+                if n == count
+                else torch.arange(1, n + 1, dtype=torch.int32, device="cpu")
+                for n, count in zip(tail_counts, counts)
             ]
         )
         tail.window[:rows, 0].copy_(floor_lengths)
@@ -418,7 +458,7 @@ class DSV41AttentionBackend(AttentionBackend):
         # No device readback in the layer loop or the completion hooks.
         keep = torch.cat(
             [
-                torch.arange(int(cu[i + 1]) - n, int(cu[i + 1]), device="cpu")
+                torch.arange(int(cu[i + 1]) - min(n, 128), int(cu[i + 1]), device="cpu")
                 for i, n in enumerate(tail_counts)
             ]
         )
@@ -496,7 +536,7 @@ class DSV41AttentionBackend(AttentionBackend):
 
         if layer.layer_id not in self.sources:
             state = CompressorState.allocate(
-                self.pool.num_req_slots + self.batch_capacity,
+                self.pool.num_req_slots + self.batch_capacity + 1,
                 device=self.device,
             )
             gamma = layer.compressor.norm.weight.float().contiguous()
@@ -576,11 +616,21 @@ class DSV41AttentionBackend(AttentionBackend):
         m = self.forward_metadata
         if q.shape[0] != m.rows:
             raise ValueError("attention Q rows must match the runtime metadata")
+        if q.shape[1:] != (self.local_heads, 512):
+            raise ValueError("attention Q must contain exactly the local TP heads")
         query = q
         cache = self.pool.get_swa_buffer(layer.layer_id)
         sinks = attn_sink.contiguous()
+        output = (
+            m.attention_out
+            if getattr(forward_batch, "_dsv41_reuse_outputs", False)
+            else None
+        )
         if compress_ratio == 0:
-            out = m.swa(query, cache, m.table, m.cu, m.lengths, sinks, m.window)
+            out = m.swa(
+                query, cache, m.table, m.cu, m.lengths, sinks, m.window,
+                out=output,
+            )
         else:
             r = compress_ratio
             out = m.sparse[r](
@@ -596,6 +646,7 @@ class DSV41AttentionBackend(AttentionBackend):
                 m.residual[r],
                 m.window,
                 sinks,
+                out=output,
             )
         return out
 

@@ -20,7 +20,7 @@ from ascendflow import language as T
 def tile_coordinates(index, mtiles, ntiles, SWIZZLE):
     mi, ni = index // ntiles, index % ntiles
     if SWIZZLE > 1:  # noqa: SIM102
-        if mtiles > 5:
+        if mtiles > 1:
             # Each M/N window is a cyclic column permutation for every row.
             mbase = (index // (SWIZZLE * ntiles)) * SWIZZLE
             height = T.min(SWIZZLE, mtiles - mbase)
@@ -52,9 +52,12 @@ def decode_rank_ninner(packed, scales, buffers, constants, MICRO_K, WIDTH):
 
 
 @T.inline
-def load_ninner(P, S2, raw, scale, panel, n, k_offset, N, PANEL_K, ROWS, WIDTH):
-    begin = (panel * (T.ceildiv(N, 16) * 16) + n) * (PANEL_K // 8)
-    begin_s = (panel * (T.ceildiv(N, 16) * 16) + n) * (PANEL_K // 32)
+def load_ninner(P, S2, raw, scale, panel, n, k_offset, N, PANEL_K, ROWS, WIDTH, PACK_K):
+    ratio = PACK_K // PANEL_K
+    packed_panel = panel // ratio
+    k_offset = k_offset + (panel % ratio) * PANEL_K
+    begin = (packed_panel * (T.ceildiv(N, 16) * 16) + n) * (PACK_K // 8)
+    begin_s = (packed_panel * (T.ceildiv(N, 16) * 16) + n) * (PACK_K // 32)
     begin = begin + k_offset * (WIDTH // 8)
     begin_s = begin_s + (k_offset // 32) * WIDTH
     p = T.copy(P[begin : begin + ROWS * WIDTH // 8], raw[: ROWS * WIDTH // 8])
@@ -104,7 +107,7 @@ def publish_panel(decoded, workspace, panel, group, sid, PANEL_K, BN, WORKSPACE_
 def vector_panel(inputs, buffers, constants, geometry, coordinates):
     P, S2, workspace = inputs
     raw, scale, absolute, decoded_pool = buffers
-    PANEL_K, BN, MICRO_K, N, WORKSPACE_SLOTS = geometry
+    PANEL_K, BN, MICRO_K, N, WORKSPACE_SLOTS, PACK_K = geometry
     panel, col, group, generation = coordinates
     rows = PANEL_K // 2 if BN <= 128 else PANEL_K
     width = T.min(BN, 128)
@@ -124,6 +127,7 @@ def vector_panel(inputs, buffers, constants, geometry, coordinates):
             PANEL_K,
             rows,
             width,
+            PACK_K,
         )
     with T.Vector() as sid, T.Stage(1, name="decode"):
         phase = (sid * rows) % 32 if BN <= 128 else 0
@@ -170,13 +174,13 @@ def gemm_panel(inputs, buffers, coordinates, geometry, UNIT_FLAG):
     A, P, S2, C, workspace = inputs
     a1, b1, a0, b0, c0, raw, scale, absolute, decoded, constants = buffers
     panel, row, col, group, valid_rows, first, generation = coordinates
-    N, BM, BN, CK, kvalid, nvalid, panels, PANEL_K, MICRO_K = geometry
+    N, BM, BN, CK, kvalid, nvalid, panels, PANEL_K, MICRO_K, PACK_K = geometry
     workspace_slots = 1 if panels == 1 else 2
     vector_panel(
         (P, S2, workspace),
         (raw, scale, absolute, decoded),
         constants,
-        (PANEL_K, BN, MICRO_K, N, workspace_slots),
+        (PANEL_K, BN, MICRO_K, N, workspace_slots, PACK_K),
         (panel, col, group, generation),
     )
     with T.Cube(), T.Stage(0, name="import"):
@@ -218,10 +222,14 @@ def gemm_panel(inputs, buffers, coordinates, geometry, UNIT_FLAG):
 @T.inline
 def compute_tiles(inputs, buffers, coordinates, geometry, UNIT_FLAG):
     worker, groups, begin, rows, group = coordinates
-    K, N, BM, BN, CK, PANEL_K, MICRO_K, SWIZZLE, STREAM_TILES = geometry
+    K, N, BM, BN, CK, PANEL_K, MICRO_K, SWIZZLE, STREAM_TILES, PACK_K = geometry
     panels, ntiles = K // PANEL_K, N // BN
     mtiles = T.ceildiv(T.max(0, rows), BM)
     tiles = T.ceildiv(T.max(0, mtiles * ntiles - worker), groups)
+    if ntiles % groups == 0:
+        # Every worker receives the same complete number of N stripes. Keep
+        # this count explicitly uniform instead of an equivalent core ceildiv.
+        tiles = mtiles * (ntiles // groups)
     # The plain GEMM streams output tiles through one mixed pipeline. A grouped
     # invocation drains at each output tile, keeping its K extent constant.
     batches = 1 if STREAM_TILES else tiles
@@ -251,7 +259,7 @@ def compute_tiles(inputs, buffers, coordinates, geometry, UNIT_FLAG):
                         panel == 0,
                         generation,
                     ),
-                    (N, BM, BN, CK, PANEL_K, BN, panels, PANEL_K, MICRO_K),
+                    (N, BM, BN, CK, PANEL_K, BN, panels, PANEL_K, MICRO_K, PACK_K),
                     UNIT_FLAG,
                 )
 
@@ -259,7 +267,9 @@ def compute_tiles(inputs, buffers, coordinates, geometry, UNIT_FLAG):
 @T.inline
 def gemm_rows(inputs, buffers, coordinates, geometry, UNIT_FLAG):
     worker, groups, begin, rows, group = coordinates
-    _K, _N, BM, _BN, _CK, _PANEL_K, _MICRO_K, _SWIZZLE, _STREAM_TILES = geometry
+    _K, _N, BM, _BN, _CK, _PANEL_K, _MICRO_K, _SWIZZLE, _STREAM_TILES, _PACK_K = (
+        geometry
+    )
     if _K <= _PANEL_K:
         # Single-panel projections need no unitflag retirement split.
         compute_tiles(inputs, buffers, coordinates, geometry, False)
@@ -276,17 +286,25 @@ def gemm_rows(inputs, buffers, coordinates, geometry, UNIT_FLAG):
             compute_tiles(
                 inputs,
                 buffers,
-                (worker, groups, begin + full, rows - full, group),
+                (
+                    (worker + groups - ((full // BM) * (_N // _BN)) % groups) % groups,
+                    groups,
+                    begin + full,
+                    rows - full,
+                    group,
+                ),
                 geometry,
                 False,
             )
 
 
 @T.inline
-def allocate_buffers(groups, K, N, BM, BN, CK, PANEL_K, MICRO_K, DECODE_SLOTS):
+def allocate_buffers(
+    groups, K, N, BM, BN, CK, PANEL_K, MICRO_K, DECODE_SLOTS, INITIALIZE
+):
     vk = PANEL_K // 2 if BN <= 128 else PANEL_K
     width = T.min(BN, 128)
-    workspace_slots = 1 if K <= PANEL_K else 2
+    workspace_slots = 1 if INITIALIZE and K <= PANEL_K else 2
     workspace = T.alloc_workspace(
         (groups, workspace_slots, PANEL_K, BN)
         if BN <= 128
@@ -310,9 +328,12 @@ def allocate_buffers(groups, K, N, BM, BN, CK, PANEL_K, MICRO_K, DECODE_SLOTS):
     decoded = T.alloc_ub((vk, width), T.f16, slots=DECODE_SLOTS)
     mask = T.alloc_ub((MICRO_K + 2 * shift, width), T.i16)[shift : MICRO_K + shift, :]
     threshold = T.alloc_ub((MICRO_K, width), T.i16)
-    with T.Vector():
-        mv = T.fill(mask, 0x7FFF)
-        tv = T.fill(threshold, 0x4400)
+    if INITIALIZE:
+        with T.Vector():
+            mv = T.fill(mask, 0x7FFF)
+            tv = T.fill(threshold, 0x4400)
+    else:
+        mv, tv = mask, threshold
     buffers = (
         a1,
         b1,
@@ -363,283 +384,224 @@ def mxfp4_gemm(
         assert BM % 16 == 0 and (BN == 64 or BN == 128 or BN == 256), (
             "whole Cube tiles with 64/128-column packed blocks required"
         )
-        assert PANEL_K % CK == 0, "Cube chunks must divide the storage panel"
+        assert CK % 16 == 0, "whole Cube K chunks required"
         vk = PANEL_K // 2 if BN <= 128 else PANEL_K
         assert MICRO_K % 16 == 0 and vk % MICRO_K == 0, (
             "whole fractal decode microtiles required"
         )
         workspace, buffers = allocate_buffers(
-            groups, K, N, BM, BN, CK, PANEL_K, MICRO_K, DECODE_SLOTS
+            groups, K, N, BM, BN, CK, PANEL_K, MICRO_K, DECODE_SLOTS, True
         )
         gemm_rows(
             (A, P, S2, C, workspace),
             buffers,
             (group, groups, 0, M, group),
-            (K, N, BM, BN, CK, PANEL_K, MICRO_K, 1, True),
+            (K, N, BM, BN, CK, PANEL_K, MICRO_K, 1, True, PANEL_K),
             UNIT_FLAG,
         )
-
-
-@T.inline
-def next_expert(GroupList, begin, first, total, E, SEARCH_STEPS):
-    left, right, end = first, E - 1, total
-    for search in T.serial(SEARCH_STEPS):
-        if left < right:
-            middle = T.min(E - 1, T.max(0, (left + right) // 2))
-            boundary = T.load_index(GroupList[middle : middle + 1], minimum=0)
-            if boundary <= begin:
-                left = middle + 1
-            else:
-                right, end = middle, boundary
-    expert = T.min(E - 1, T.max(0, left))
-    return expert, end
-
-
-@T.inline
-def count_active_experts(GroupList, E, SEARCH_STEPS):
-    active, previous = 0, 0
-    if E <= 8:
-        for candidate in T.serial(E):
-            boundary = T.load_index(GroupList[candidate : candidate + 1], minimum=0)
-            active = active + T.min(1, T.max(0, boundary - previous))
-            previous = boundary
-        total = previous
-    else:
-        total = T.load_index(GroupList[E - 1 : E], minimum=0)
-        first = 0
-        # This prepass contains only scalar control/immutable GM reads.
-        # Once all rows are covered, the remaining iterations do no loads
-        # and forward no mixed-pipeline notifications. In sparse decode,
-        # scalar GM latency scales with active experts rather than E.
-        for candidate in T.serial(E):
-            if previous < total:
-                expert, previous = next_expert(
-                    GroupList, previous, first, total, E, SEARCH_STEPS
-                )
-                first = expert + 1
-                active = active + 1
-    return T.min(E, T.max(0, active)), total
-
-
-@T.inline
-def expert_at(GroupList, ordinal, total, E, SEARCH_STEPS):
-    begin, first, expert, end = 0, 0, 0, 0
-    for visit in T.serial(ordinal + 1):
-        begin = end
-        expert, end = next_expert(GroupList, begin, first, total, E, SEARCH_STEPS)
-        first = expert + 1
-    return expert, begin, end
-
-
-@T.inline
-def metadata_expert(Metadata, ordinal, E, capacity):
-    offset = (T.min(E - 1, T.max(0, ordinal)) + 1) * 4
-    expert = T.load_index(Metadata[offset : offset + 1], minimum=0, maximum=E - 1)
-    begin = T.load_index(Metadata[offset + 1 : offset + 2], minimum=0, maximum=capacity)
-    rows = T.load_index(
-        Metadata[offset + 2 : offset + 3], minimum=0, maximum=capacity - begin
-    )
-    return expert, begin, T.max(0, rows)
-
-
-@T.inline
-def grouped_gemm_body(
-    A,
-    P,
-    S2,
-    Routing,
-    C,
-    capacity,
-    E,
-    N,
-    K,
-    BM,
-    BN,
-    CK,
-    GROUPS,
-    OUTPUT_CACHE,
-    DECODE_SLOTS,
-    PANEL_K,
-    MICRO_K,
-    SWIZZLE,
-    SEARCH_STEPS,
-    IS_METADATA,
-):
-    groups = T.get_core_num("mixed") if GROUPS == 0 else GROUPS
-    with T.Kernel(groups, kind="mixed") as group:
-        assert E > 0 and N > 0 and K > 0, (
-            "positive local expert/matrix dimensions required"
-        )
-        assert N % BN == 0 and K % PANEL_K == 0, (
-            "native K/N must contain complete selected tiles"
-        )
-        assert PANEL_K >= 32 and PANEL_K <= 512 and PANEL_K % 32 == 0, (
-            "native group32 storage panels up to 512"
-        )
-        assert BM % 16 == 0 and (BN == 64 or BN == 128 or BN == 256), (
-            "complete Cube/rank blocks required"
-        )
-        assert PANEL_K % CK == 0, "Cube chunks must divide storage panels"
-        assert SWIZZLE > 0, "positive tile window required"
-        vk = PANEL_K // 2 if BN <= 128 else PANEL_K
-        assert MICRO_K % 16 == 0 and vk % MICRO_K == 0, (
-            "whole fractal decode microtiles required"
-        )
-        workspace, buffers = allocate_buffers(
-            groups, K, N, BM, BN, CK, PANEL_K, MICRO_K, DECODE_SLOTS
-        )
-        if IS_METADATA:
-            active = T.min(E, T.load_index(Routing[0:1], minimum=0))
-            total = T.load_index(Routing[1:2], minimum=0)
-        else:
-            active, total = count_active_experts(Routing, E, SEARCH_STEPS)
-        if (BM < 128 or K <= PANEL_K) and active > 0 and active <= groups:
-            # Each core subset streams one expert, with all metadata resolved
-            # before entering the output/K pipeline.
-            ordinal = (group * active) // groups
-            first_group = T.ceildiv(ordinal * groups, active)
-            last_group = T.ceildiv((ordinal + 1) * groups, active)
-            if IS_METADATA:
-                expert, begin, expert_rows = metadata_expert(
-                    Routing, ordinal, E, capacity
-                )
-            else:
-                expert, begin, end = expert_at(Routing, ordinal, total, E, SEARCH_STEPS)
-                expert_rows = end - begin
-            gemm_rows(
-                (A, P[expert, :], S2[expert, :], C, workspace),
-                buffers,
-                (
-                    group - first_group,
-                    last_group - first_group,
-                    begin,
-                    expert_rows,
-                    group,
-                ),
-                (K, N, BM, BN, CK, PANEL_K, MICRO_K, SWIZZLE, True),
-                K > 2 * PANEL_K,
-            )
-        else:
-            if E > groups or BM >= 128:
-                begin, first = 0, 0
-                for visit in T.serial(active):
-                    if IS_METADATA:
-                        expert, begin, expert_rows = metadata_expert(
-                            Routing, visit, E, capacity
-                        )
-                        end = begin + expert_rows
-                    else:
-                        expert, end = next_expert(
-                            Routing, begin, first, total, E, SEARCH_STEPS
-                        )
-                        expert_rows = T.max(0, end - begin)
-                    worker = group
-                    if (N // BN) % groups != 0:
-                        worker = (
-                            group + groups - (visit * (N // BN)) % groups
-                        ) % groups
-                    gemm_rows(
-                        (A, P[expert, :], S2[expert, :], C, workspace),
-                        buffers,
-                        (worker, groups, begin, expert_rows, group),
-                        (K, N, BM, BN, CK, PANEL_K, MICRO_K, SWIZZLE, False),
-                        True,
-                    )
-                    begin = end
-                    first = expert + 1
 
 
 @jit(disjoint_external=True)
 def mxfp4_grouped_gemm(
     A: T.Tensor((capacity, K), T.f16),
-    P: T.Tensor((E, T.ceildiv(K, PANEL_K) * N * (PANEL_K // 8)), T.i32),
-    S2: T.Tensor((E, T.ceildiv(K, PANEL_K) * N * (PANEL_K // 32)), T.f16),
-    GroupList: T.Tensor((E,), T.i64),
+    P: T.Tensor((E, (K // PANEL_K) * N * (PANEL_K // 8)), T.i32),
+    S2: T.Tensor((E, (K // PANEL_K) * N * (PANEL_K // 32)), T.f16),
+    Routing: T.Tensor((routing_size,), T.i64),
     C: T.Tensor(
         (capacity, N), T.f16, access="write", write_disjoint=True, cache=OUTPUT_CACHE
     ),
     capacity: T.i64,
-    E: T.constexpr = 48,
-    N: T.constexpr = 4608,
-    K: T.constexpr = 5120,
-    BM: T.constexpr = 32,
-    BN: T.constexpr = 256,
-    CK: T.constexpr = 64,
-    GROUPS: T.constexpr = 20,
-    OUTPUT_CACHE: T.constexpr = "normal",
-    DECODE_SLOTS: T.constexpr = 1,
+    routing_size: T.i64,
+    E: T.constexpr,
+    K: T.constexpr,
+    N: T.constexpr,
     PANEL_K: T.constexpr = 256,
-    MICRO_K: T.constexpr = 64,
-    SWIZZLE: T.constexpr = 1,
-    SEARCH_STEPS: T.constexpr = 9,
-):
-    grouped_gemm_body(
-        A,
-        P,
-        S2,
-        GroupList,
-        C,
-        capacity,
-        E,
-        N,
-        K,
-        BM,
-        BN,
-        CK,
-        GROUPS,
-        OUTPUT_CACHE,
-        DECODE_SLOTS,
-        PANEL_K,
-        MICRO_K,
-        SWIZZLE,
-        SEARCH_STEPS,
-        False,
-    )
-
-
-@jit(disjoint_external=True)
-def mxfp4_grouped_gemm_metadata(
-    A: T.Tensor((capacity, K), T.f16),
-    P: T.Tensor((E, T.ceildiv(K, PANEL_K) * N * (PANEL_K // 8)), T.i32),
-    S2: T.Tensor((E, T.ceildiv(K, PANEL_K) * N * (PANEL_K // 32)), T.f16),
-    Metadata: T.Tensor((4 * (E + 1),), T.i64),
-    C: T.Tensor(
-        (capacity, N), T.f16, access="write", write_disjoint=True, cache=OUTPUT_CACHE
-    ),
-    capacity: T.i64,
-    E: T.constexpr = 48,
-    N: T.constexpr = 4608,
-    K: T.constexpr = 5120,
-    BM: T.constexpr = 32,
-    BN: T.constexpr = 256,
+    STEP_K: T.constexpr = 0,
+    BM: T.constexpr = 16,
+    BN: T.constexpr = 128,
     CK: T.constexpr = 64,
-    GROUPS: T.constexpr = 20,
-    OUTPUT_CACHE: T.constexpr = "normal",
-    DECODE_SLOTS: T.constexpr = 1,
-    PANEL_K: T.constexpr = 256,
-    MICRO_K: T.constexpr = 64,
-    SWIZZLE: T.constexpr = 1,
-    SEARCH_STEPS: T.constexpr = 9,
+    MICRO_K: T.constexpr = 128,
+    DECODE_SLOTS: T.constexpr = 2,
+    OUTPUT_CACHE: T.constexpr = "bypass",
+    IS_METADATA: T.constexpr = True,
 ):
-    grouped_gemm_body(
-        A,
-        P,
-        S2,
-        Metadata,
-        C,
-        capacity,
-        E,
-        N,
-        K,
-        BM,
-        BN,
-        CK,
-        GROUPS,
-        OUTPUT_CACHE,
-        DECODE_SLOTS,
-        PANEL_K,
-        MICRO_K,
-        SWIZZLE,
-        SEARCH_STEPS,
-        True,
+    """One selected BM; full and partial rows share this single kernel entry."""
+    step_k = PANEL_K if STEP_K == 0 else STEP_K
+    assert PANEL_K % step_k == 0 and K % step_k == 0, (
+        "whole packed compute steps required"
     )
+    groups = T.get_core_num("mixed")
+    with T.Kernel(groups, kind="mixed") as group:
+        if BM >= 128 and K > step_k:
+            workspace, buffers = allocate_buffers(
+                groups, K, N, BM, BN, CK, step_k, MICRO_K, DECODE_SLOTS, True
+            )
+            active = E
+            if IS_METADATA:
+                active = T.min(E, T.load_index(Routing[:1], minimum=0))
+            begin = 0
+            for visit in T.serial(active):
+                if IS_METADATA:
+                    offset = 4 + visit * 4
+                    expert = T.load_index(
+                        Routing[offset : offset + 1], minimum=0, maximum=E - 1
+                    )
+                    begin = T.load_index(
+                        Routing[offset + 1 : offset + 2], minimum=0, maximum=capacity
+                    )
+                    rows = T.load_index(
+                        Routing[offset + 2 : offset + 3],
+                        minimum=0,
+                        maximum=capacity - begin,
+                    )
+                    rows = T.max(0, rows)
+                    end = begin + rows
+                else:
+                    expert = visit
+                    end = T.load_index(
+                        Routing[visit : visit + 1], minimum=0, maximum=capacity
+                    )
+                    rows = T.max(0, end - begin)
+                worker = group
+                if (N // BN) % groups != 0:
+                    worker = (group + groups - (visit * (N // BN)) % groups) % groups
+                gemm_rows(
+                    (A, P[expert, :], S2[expert, :], C, workspace),
+                    buffers,
+                    (worker, groups, begin, rows, group),
+                    (K, N, BM, BN, CK, step_k, MICRO_K, 8, K <= step_k, PANEL_K),
+                    True,
+                )
+                begin = end
+        else:
+            workspace, buffers = allocate_buffers(
+                groups, K, N, BM, BN, CK, step_k, MICRO_K, DECODE_SLOTS, False
+            )
+            a1, b1, a0, b0, c0, raw, scale, absolute, decoded_pool, constants = buffers
+            total = T.load_index(Routing[:1], minimum=0)
+            tiles = T.ceildiv(T.max(0, total - group), groups)
+            if tiles > 0:
+                mask, threshold = constants
+                with T.Vector():
+                    mv = T.fill(mask, 0x7FFF)
+                    tv = T.fill(threshold, 0x4400)
+                ready_constants = (mv, tv)
+                panels = K // step_k
+                workspace_slots = 2
+                rows = step_k // 2 if BN <= 128 else step_k
+                width = T.min(BN, 128)
+                with T.Cube():
+                    for slot in T.unroll(2):
+                        T.copy(A[:BM, :step_k], a1.at(slot), valid_rows=1, pad_value=0)
+                for generation in T.Dataflow(
+                    tiles * panels,
+                    issue_order={
+                        "vector": ("load_codes", "publish", "decode"),
+                        "cube": ("compute", "import"),
+                    },
+                ):
+                    task = group + (generation // panels) * groups
+                    desc = 4 + task * 4
+                    panel = generation % panels
+                    decoded = decoded_pool.at(generation)
+                    with T.Vector() as sid, T.Stage(0, name="load_codes"):
+                        label = T.load_index(
+                            Routing[desc : desc + 1],
+                            minimum=0,
+                            maximum=E * (N // BN) - 1,
+                        )
+                        expert = label // (N // BN)
+                        col = (label % (N // BN)) * BN
+                        n = col if BN <= 128 else col + sid * 128
+                        k_offset = sid * rows if BN <= 128 else 0
+                        pv, sv = load_ninner(
+                            P[expert, :],
+                            S2[expert, :],
+                            raw.at(generation),
+                            scale.at(generation),
+                            panel,
+                            n,
+                            k_offset,
+                            N,
+                            step_k,
+                            rows,
+                            width,
+                            PANEL_K,
+                        )
+                    with T.Vector() as sid, T.Stage(1, name="decode"):
+                        phase = (sid * rows) % 32 if BN <= 128 else 0
+                        decode_ninner_panel(
+                            pv,
+                            sv,
+                            absolute,
+                            decoded,
+                            ready_constants,
+                            rows,
+                            MICRO_K,
+                            width,
+                            phase,
+                        )
+                    with T.Vector() as sid, T.Stage(2, name="publish"):
+                        publish_panel(
+                            decoded,
+                            workspace,
+                            generation,
+                            group,
+                            sid,
+                            step_k,
+                            BN,
+                            workspace_slots,
+                        )
+                    with T.Cube(), T.Stage(0, name="import"):
+                        coordinate = T.load_index(
+                            Routing[desc + 1 : desc + 2], minimum=0
+                        )
+                        row = coordinate // (N // BN) // (BM + 1)
+                        valid = (coordinate // (N // BN)) % (BM + 1)
+                        av = T.copy(
+                            A[row : row + BM, panel * step_k : (panel + 1) * step_k],
+                            a1.at(generation),
+                            valid_rows=valid,
+                        )
+                        with T.CopyGroup(name="b_panels"):
+                            for kpart in T.unroll(T.ceildiv(step_k, 256)):
+                                kb, ke = kpart * 256, T.min(step_k, (kpart + 1) * 256)
+                                if BN <= 128:
+                                    T.copy(
+                                        workspace[
+                                            group,
+                                            generation % workspace_slots,
+                                            kb:ke,
+                                            :,
+                                        ],
+                                        b1.at(generation)[kb:ke, :],
+                                    )
+                                else:
+                                    for part in T.unroll(2):
+                                        T.copy(
+                                            workspace[
+                                                group,
+                                                generation % workspace_slots,
+                                                part,
+                                                kb:ke,
+                                                :,
+                                            ],
+                                            b1.at(generation)[
+                                                kb:ke, part * 128 : (part + 1) * 128
+                                            ],
+                                        )
+                        bv = b1.at(generation)
+                    with T.Cube(), T.Stage(1, name="compute"):
+                        coordinatec = T.load_index(
+                            Routing[desc + 1 : desc + 2], minimum=0
+                        )
+                        rowc = coordinatec // (N // BN) // (BM + 1)
+                        validc = (coordinatec // (N // BN)) % (BM + 1)
+                        column = (coordinatec % (N // BN)) * BN
+                        cube_panel(
+                            (av, bv, C),
+                            (a0, b0, c0),
+                            (panel, rowc, column, validc, panel == 0),
+                            (BM, CK, BN, panels, step_k),
+                            False,
+                        )

@@ -143,11 +143,12 @@ def clipped_swiglu(
 
 
 @N.inline
-def mxfp4_swiglu_rows(GateUp, Y, M, D, CLAMP, GROUPS, group):
+def mxfp4_swiglu_rows(GateUp, Y, M, D, CLAMP, GROUPS, group, ROWS):
     assert D > 0 and D % 32 == 0 and CLAMP > 0.0, (
         "whole vector lanes and positive clamp"
     )
-    WIDTH = N.ceildiv(D, 64) * 64
+    STRIDE = N.ceildiv(D, 64) * 64
+    WIDTH = ROWS * STRIDE
     gate16 = N.alloc_ub((WIDTH,), N.f16, slots=2)
     up16 = N.alloc_ub((WIDTH,), N.f16, slots=2)
     packed = N.alloc_ub((WIDTH,), N.f16, slots=2)
@@ -155,28 +156,63 @@ def mxfp4_swiglu_rows(GateUp, Y, M, D, CLAMP, GROUPS, group):
     up = N.alloc_ub((WIDTH,), N.f32)
     negative = N.alloc_ub((WIDTH,), N.f32)
     work = N.alloc_ub((WIDTH,), N.f32)
-    exponential = N.alloc_ub((WIDTH,), N.f32)
     limit = N.alloc_ub((WIDTH,), N.f32)
     ones = N.alloc_ub((WIDTH,), N.f32)
-    predicate = N.alloc_mask((WIDTH,))
+    floor = N.alloc_ub((WIDTH,), N.f32)
     N.fill(limit, -CLAMP)
     N.fill(ones, 1.0)
+    N.fill(floor, -80.0)
+    if ROWS > 1:
+        for slot in N.unroll(2):
+            N.fill(gate16.at(slot), 0.0)
+            N.fill(up16.at(slot), 0.0)
     for task in N.Pipelined(
-        N.ceildiv(N.max(0, M - group), GROUPS),
+        N.ceildiv(N.max(0, M - ROWS * group), ROWS * GROUPS),
         issue_order=("store", "load", "compute"),
     ):
-        row = group + task * GROUPS
+        row = ROWS * (group + task * GROUPS)
         with N.Stage(0, name="load"):
-            N.copy(GateUp[row, :D], gate16.at(task)[:D])
-            N.copy(GateUp[row, D : 2 * D], up16.at(task)[:D])
-            if WIDTH > D:
-                N.fill(gate16.at(task)[D:WIDTH], 0.0)
-                N.fill(up16.at(task)[D:WIDTH], 0.0)
+            if ROWS == 1:
+                N.copy(GateUp[row, :D], gate16.at(task)[:D])
+                N.copy(GateUp[row, D : 2 * D], up16.at(task)[:D])
+                if STRIDE > D:
+                    N.fill(gate16.at(task)[D:STRIDE], 0.0)
+                    N.fill(up16.at(task)[D:STRIDE], 0.0)
+            else:
+                for lane in N.unroll(ROWS):
+                    if row + lane < M:
+                        N.copy(
+                            GateUp[row + lane, :D],
+                            gate16.at(task)[lane * STRIDE : lane * STRIDE + D],
+                        )
+                        N.copy(
+                            GateUp[row + lane, D : 2 * D],
+                            up16.at(task)[lane * STRIDE : lane * STRIDE + D],
+                        )
+                        if STRIDE > D:
+                            N.fill(
+                                gate16.at(task)[
+                                    lane * STRIDE + D : (lane + 1) * STRIDE
+                                ],
+                                0.0,
+                            )
+                            N.fill(
+                                up16.at(task)[lane * STRIDE + D : (lane + 1) * STRIDE],
+                                0.0,
+                            )
+                    else:
+                        N.fill(
+                            gate16.at(task)[lane * STRIDE : (lane + 1) * STRIDE], 0.0
+                        )
+                        N.fill(up16.at(task)[lane * STRIDE : (lane + 1) * STRIDE], 0.0)
             g, u = gate16.at(task), up16.at(task)
         with N.Stage(1, name="compute"):
             N.cast(g, out=gate)
             N.cast(u, out=up)
-            # min(x,c) = -max(-x,-c); only gate's upper side is clamped.
+            # For any finite FP16 up, gates below -80 already round to zero
+            # at the FP16 output boundary. This bound keeps exp(-gate) finite.
+            N.maximum(gate, floor, out=gate)
+            # min(x,c) = -max(-x,-c).
             N.mul(gate, -1.0, out=negative)
             N.maximum(negative, limit, out=negative)
             N.mul(negative, -1.0, out=gate)
@@ -184,13 +220,8 @@ def mxfp4_swiglu_rows(GateUp, Y, M, D, CLAMP, GROUPS, group):
             N.mul(up, -1.0, out=up)
             N.maximum(up, limit, out=up)
             N.mul(up, -1.0, out=up)
-            # Both sigmoid branches use exp(-abs(g)), avoiding overflow
-            # for large finite negative FP16 gate values.
-            positive = N.compare(gate, 0.0, kind="ge", out=predicate)
-            N.maximum(gate, negative, out=work)
-            N.mul(work, -1.0, out=work)
-            N.exp(work, out=exponential)
-            N.add(exponential, 1.0, out=work)
+            N.exp(negative, out=work)
+            N.add(work, 1.0, out=work)
             N.div(ones, work, out=negative)
             # Refine dav-2201's approximate reciprocal before the FP16
             # handoff; errors otherwise amplify in the shared down GEMM.
@@ -198,13 +229,16 @@ def mxfp4_swiglu_rows(GateUp, Y, M, D, CLAMP, GROUPS, group):
             N.mul(work, -1.0, out=work)
             N.add(work, 2.0, out=work)
             N.mul(negative, work, out=negative)
-            N.mul(gate, negative, out=negative)
-            N.mul(negative, exponential, out=work)
-            N.where(positive, negative, work, out=work)
+            N.mul(gate, negative, out=work)
             N.mul(work, up, out=work)
             N.cast(work, out=packed.at(task)[:WIDTH])
         with N.Stage(2, name="store"):
-            N.copy(packed.at(task)[:D], Y[row, :])
+            for lane in N.unroll(ROWS):
+                if row + lane < M:
+                    N.copy(
+                        packed.at(task)[lane * STRIDE : lane * STRIDE + D],
+                        Y[row + lane, :],
+                    )
 
 
 @jit(disjoint_external=True)
@@ -214,10 +248,12 @@ def mxfp4_swiglu(
     M: N.i64,
     D: N.constexpr,
     CLAMP: N.constexpr = 10.0,
-    GROUPS: N.constexpr = 40,
+    GROUPS: N.constexpr = 0,
+    ROWS_PER_TASK: N.constexpr = 1,
 ):
-    with N.Kernel(GROUPS, kind="vector") as group:
-        mxfp4_swiglu_rows(GateUp, Y, M, D, CLAMP, GROUPS, group)
+    groups = N.get_core_num("vector") if GROUPS == 0 else GROUPS
+    with N.Kernel(groups, kind="vector") as group:
+        mxfp4_swiglu_rows(GateUp, Y, M, D, CLAMP, groups, group, ROWS_PER_TASK)
 
 
 @jit(disjoint_external=True)
@@ -228,8 +264,10 @@ def mxfp4_swiglu_prefix(
     M: N.i64,
     D: N.constexpr,
     CLAMP: N.constexpr = 10.0,
-    GROUPS: N.constexpr = 40,
+    GROUPS: N.constexpr = 0,
+    ROWS_PER_TASK: N.constexpr = 1,
 ):
-    with N.Kernel(GROUPS, kind="vector") as group:
+    groups = N.get_core_num("vector") if GROUPS == 0 else GROUPS
+    with N.Kernel(groups, kind="vector") as group:
         rows = N.load_index(Rows[:1], minimum=0, maximum=M)
-        mxfp4_swiglu_rows(GateUp, Y, rows, D, CLAMP, GROUPS, group)
+        mxfp4_swiglu_rows(GateUp, Y, rows, D, CLAMP, groups, group, ROWS_PER_TASK)

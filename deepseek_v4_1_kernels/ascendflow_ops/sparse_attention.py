@@ -272,7 +272,7 @@ def sparse_mla(
         PV = N.alloc_workspace(
             (GROUPS, 2, BM, D), N.f32, name="PV"
         )
-        assert H % BM == 0 and (BM == 32 or BM == 64), "complete head tiles"
+        assert H % BM == 0 and (BM == 16 or BM == 32 or BM == 64), "complete head tiles"
         assert WINDOW == 128 and PAGE == 128 and BK == 512 and C == 128, (
             "cache/tile geometry"
         )

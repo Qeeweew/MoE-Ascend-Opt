@@ -32,11 +32,16 @@ def main():
     backend = DSV41AttentionBackend(
         SimpleNamespace(
             model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(index_source_layer_ids=[]),
+                hf_config=SimpleNamespace(
+                    index_source_layer_ids=[], num_attention_heads=64
+                ),
                 context_len=context,
             ),
             server_args=SimpleNamespace(
-                max_running_requests=slots, chunked_prefill_size=8192
+                tp_size=8,
+                attn_dp_size=8,
+                max_running_requests=slots,
+                chunked_prefill_size=8192,
             ),
             token_to_kv_pool=pool,
             req_to_token_pool=SimpleNamespace(req_to_token=table),
@@ -60,7 +65,7 @@ def main():
             out_cache_loc=table[requests.to(device), positions.to(device)].long(),
         )
 
-        def stage():
+        def stage(fb=fb):
             # Catch accidental readbacks even when a source tensor is on CPU.
             with patch.object(
                 torch.Tensor, "cpu", side_effect=AssertionError("decode readback")
@@ -113,17 +118,19 @@ def main():
             live = requests != 0
             prefix = torch.where(live, positions, 0)
             full_slots = torch.where(live, physical, -1)
-            expected = dict(
-                cu=torch.arange(batch + 1, dtype=torch.int32),
-                lengths=(prefix + 1).int(),
-                starts=prefix,
-                requests=torch.where(live, requests, slots + torch.arange(batch)).int(),
-                accepted=live.int(),
-                full_slots=full_slots,
-                swa_slots=torch.where(live, mapping_cpu[physical], -1),
-                compressed_table=table_cpu[requests, ::128] // 128,
-                table=(mapping_cpu[table_cpu[requests, ::128].long()] // 128).int(),
-            )
+            expected = {
+                "cu": torch.arange(batch + 1, dtype=torch.int32),
+                "lengths": (prefix + 1).int(),
+                "starts": prefix,
+                "requests": torch.where(
+                    live, requests, slots + torch.arange(batch)
+                ).int(),
+                "accepted": live.int(),
+                "full_slots": full_slots,
+                "swa_slots": torch.where(live, mapping_cpu[physical], -1),
+                "compressed_table": table_cpu[requests, ::128] // 128,
+                "table": (mapping_cpu[table_cpu[requests, ::128].long()] // 128).int(),
+            }
             for name, value in expected.items():
                 actual = getattr(meta, name)
                 torch.testing.assert_close(actual.cpu(), value, rtol=0, atol=0)
@@ -135,15 +142,15 @@ def main():
                 torch.testing.assert_close(
                     meta.residual[ratio].cpu(), (prefix + 1).int() % ratio
                 )
-            records.append(dict(batch=batch, mode=mode))
+            records.append({"batch": batch, "mode": mode})
         del graph
     print(
         json.dumps(
-            dict(
-                status="passed",
-                physical=os.environ["ASCEND_RT_VISIBLE_DEVICES"],
-                cases=records,
-            )
+            {
+                "status": "passed",
+                "physical": os.environ["ASCEND_RT_VISIBLE_DEVICES"],
+                "cases": records,
+            }
         )
     )
 

@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 from deepseek_v4_1_kernels.builders.mxfp4_grouped import pack_experts, shard_expert
+from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import mean_row_policy, native_policy
 from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import fixture, weight
 
 
@@ -53,6 +54,7 @@ def unpack(words, scales, n, k, pk, block_n=None):
         (192, 96, 96),
         (192, 128, 128),
         (576, 5120, 256),
+        (576, 5120, 512),
         (5120, 288, 32),
         (5120, 288, 288),
     ),
@@ -117,5 +119,63 @@ def test_expert_count_mismatch_cannot_publish_partial_payload():
 
 def test_padding_is_rejected_for_tp_shards():
     c, s = fixture(2, 576, 288)
-    with pytest.raises(ValueError, match="padding"):
-        pack_experts(zip(c, s), n=576, k=288, count=2, storage_n=640)
+    with pytest.raises(ValueError, match="shape differs"):
+        pack_experts(zip(c, s), n=640, k=288, count=2)
+
+
+@pytest.mark.parametrize(
+    "mean,bm",
+    (
+        (0, 16),
+        (1, 16),
+        (16, 16),
+        (16.01, 16),
+        (20, 16),
+        (31.99, 16),
+        (32, 32),
+        (32.01, 32),
+        (48, 32),
+        (64, 64),
+        (64.01, 64),
+        (100, 64),
+        (128, 128),
+        (128.01, 128),
+        (256, 256),
+        (10000, 256),
+    ),
+)
+def test_mean_expert_rows_round_down_and_tile_cap(mean, bm):
+    params = mean_row_policy(288, 5120, mean, panel_k=288, block_n=128)
+    assert params["BM"] == bm
+
+
+@pytest.mark.parametrize("bm", (144, 160, 192))
+def test_unsupported_bm_rejected(bm):
+    with pytest.raises(ValueError, match="block_m"):
+        native_policy(288, 5120, block_m=bm)
+
+
+@pytest.mark.parametrize("tp", (1, 2, 4, 8))
+def test_model_shapes_only_select_supported_bm(tp):
+    for k, n in ((5120, 4608 // tp), (2304 // tp, 5120)):
+        for mean in (1, 20, 48, 100, 256, 10000):
+            params = mean_row_policy(k, n, mean)
+            assert params["BM"] in (16, 32, 64, 128, 256)
+            assert params["BM"] <= max(16, mean)
+            assert 4 * params["STEP_K"] * (params["BM"] + params["BN"]) <= 524288
+            assert 4 * params["BM"] * params["BN"] <= 131072
+
+
+def test_tp8_up_bm256_uses_the_same_packable_panel_as_decode():
+    small = mean_row_policy(5120, 576, 1)
+    large = mean_row_policy(5120, 576, 512)
+    assert small["PANEL_K"] == large["PANEL_K"] == 512
+    assert small["STEP_K"] == 512
+    assert large["STEP_K"] == 256
+    assert large["BM"] == 256
+
+
+@pytest.mark.parametrize("mean", (-1, float("inf"), float("nan")))
+def test_invalid_mean_expert_rows_rejected(mean):
+    with pytest.raises(ValueError, match="mean expert rows"):
+        mean_row_policy(288, 5120, mean)

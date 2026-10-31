@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import cache, wraps
 
 import torch
@@ -11,6 +13,51 @@ from deepseek_v4_1_kernels.config import V41
 from moe_ascend_npu.patches.dsv41_weights import enabled
 
 logger = logging.getLogger(__name__)
+_reuse_outputs = ContextVar("dsv41_mhc_prefill_outputs", default=False)
+_projection_backend = ContextVar("dsv41_prefill_projection_backend", default=None)
+
+
+@contextmanager
+def reuse_prefill_outputs(enabled, backend=None):
+    """Serial model prefill may recycle state after each sublayer consumes it."""
+    token = _reuse_outputs.set(enabled)
+    owner = _projection_backend.set(backend if enabled else None)
+    try:
+        yield
+    finally:
+        _reuse_outputs.reset(token)
+        _projection_backend.reset(owner)
+
+
+def prefill_outputs_enabled():
+    return _reuse_outputs.get()
+
+
+def projection_output(role, rows, columns):
+    """Reuse Q after attention and attention output after wo_a consumes it."""
+    backend = _projection_backend.get()
+    if backend is None:
+        return None
+    meta = backend.forward_metadata
+    storage = meta.attention_out if role == "wo_b" else meta.query
+    if storage.shape[0] != rows or storage.numel() < rows * columns:
+        raise ValueError("prefill projection scratch does not match attention rows")
+    return storage.view(-1)[: rows * columns].view(rows, columns)
+
+
+def output_buffer(residual, *, normalized=False):
+    if not _reuse_outputs.get():
+        return None
+    from moe_ascend_npu.patches.dsv41_dp_buffers import row_buffer
+
+    rows, device = residual.shape[0], residual.device
+    stream = torch.npu.current_stream(device).npu_stream
+    width = V41.hidden if normalized else V41.mhc_width
+    role = "mhc_norm" if normalized else "mhc_state_0"
+    output = row_buffer(role, device, stream, width).get(rows)
+    if not normalized and output.data_ptr() == residual.data_ptr():
+        output = row_buffer("mhc_state_1", device, stream, width).get(rows)
+    return output if normalized else output.view(rows, 4, V41.hidden)
 
 
 @cache
@@ -94,7 +141,8 @@ def apply():
         if quantized is not None:
             raise ValueError("V4.1/910B mHC does not produce FP8 activations")
         return operator().combine(
-            residual.contiguous(), state.pre, _norm_weight(hc.norm)
+            residual.contiguous(), state.pre, _norm_weight(hc.norm),
+            out=output_buffer(residual, normalized=True),
         )
 
     @wraps(original_post)
@@ -107,6 +155,7 @@ def apply():
             residual.contiguous(),
             post_mix.contiguous(),
             comb.contiguous(),
+            out=output_buffer(residual),
         )
 
     def fused_post_runner(original):
@@ -167,6 +216,8 @@ def apply():
                 post_mix.contiguous(),
                 comb.contiguous(),
                 _norm_weight(next.norm),
+                updated=output_buffer(residual),
+                out=output_buffer(residual, normalized=True),
             )
             return mhc.HcState(updated, pre, mhc.HcNormed(normalized))
         return original_post_fusion(hc, y, residual, coefficients, next)

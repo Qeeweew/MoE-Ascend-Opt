@@ -19,6 +19,7 @@ from deepseek_v4_1_kernels.ascendflow_ops.mhc import (
     mhc_reduce_stats,
     mhc_stats_post,
 )
+from deepseek_v4_1_kernels.ascendflow_ops.mhc_batched import mhc_reduce_stats_batched
 from deepseek_v4_1_kernels.ascendflow_ops.mhc_project import (
     mhc_project,
     mhc_project_vector,
@@ -88,6 +89,9 @@ class MHC:
         self.stats_kernel = mhc_reduce_stats.compile(
             runtime=self.runtime, D=V41.hidden, RMS_EPS=self.rms_eps
         )
+        self.batched_stats_kernel = mhc_reduce_stats_batched.compile(
+            runtime=self.runtime, D=V41.hidden, RMS_EPS=self.rms_eps
+        )
         self.stats_post_kernel = mhc_stats_post.compile(
             runtime=self.runtime, D=V41.hidden, RMS_EPS=self.rms_eps
         )
@@ -155,7 +159,8 @@ class MHC:
         if m == 0:
             return triplet
         self._project(residual, fn, projection, squares)
-        self.stats_kernel(
+        stats = self.batched_stats_kernel if m >= 128 else self.stats_kernel
+        stats(
             Projection=projection,
             SquareSum=squares,
             Scale=scale,

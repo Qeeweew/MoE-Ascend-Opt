@@ -465,6 +465,7 @@ def mhc_post_combine_norm(
         comb = N.alloc_ub((16,), N.f32)
         stat = N.alloc_ub((24,), N.f32)
         partial = N.alloc_ub((HALF // 64,), N.f32)
+        N.copy(NormWeight, weight)
         for task in N.serial(N.ceildiv(N.max(0, M - group), GROUPS)):
             row = group + task * GROUPS
             # Four-element GM rows are 16 bytes: do not over-read them to
@@ -475,7 +476,6 @@ def mhc_post_combine_norm(
                 N.store_scalar(pre_scalar, out=pre[coefficient : coefficient + 1])
                 N.store_scalar(post_scalar, out=post[coefficient : coefficient + 1])
             N.copy(Comb[row, :], comb)
-            N.copy(NormWeight, weight)
             for part in N.unroll(2):
                 start = part * HALF
                 N.copy(Residual[row, :, start : start + HALF], raw)

@@ -114,9 +114,9 @@ def run(args):
                         experts=e,
                     )
                     pa, sa = pack_experts(
-                        ap, n=2 * width, k=128, count=e, storage_n=up.n
+                        ap, n=2 * width, k=128, count=e
                     )
-                    pb, sb = pack_experts(bp, n=128, k=width, count=e, storage_n=down.n)
+                    pb, sb = pack_experts(bp, n=128, k=width, count=e)
                     local = MXFP4LocalExperts(
                         up,
                         down,

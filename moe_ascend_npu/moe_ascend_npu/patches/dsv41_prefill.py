@@ -7,6 +7,8 @@ Encoder replay is deliberately gated until its request-window ABI is ready.
 
 from __future__ import annotations
 
+import os
+from copy import copy
 from dataclasses import dataclass
 from functools import wraps
 
@@ -47,6 +49,17 @@ def validate_ced_config(config):
     return cut
 
 
+def ced_tail_window(config):
+    """Keep the final SWA state plus every late layer's causal dependency halo.
+
+    A late SWA layer extends the dependency by window-1 earlier tokens. Rows
+    near the truncated boundary may be incomplete; they must never reach the
+    final window or be published as reusable cache checkpoints.
+    """
+    late_layers = config.num_hidden_layers - validate_ced_config(config)
+    return config.sliding_window + late_layers * (config.sliding_window - 1)
+
+
 def validate_options(cfg):
     """NPU-specific restrictions, in addition to the unchanged upstream checks."""
     if cfg.enable_encoder_swa_bounded_replay:
@@ -58,22 +71,29 @@ def validate_options(cfg):
         return
     from sglang.srt.model_executor.cuda_graph_config import Backend
 
+    tp, ep = getattr(cfg, "tp_size", 1), getattr(cfg, "ep_size", 1)
+    attn_dp = getattr(cfg, "attn_dp_size", 1)
+    resident_dp = (
+        tp == attn_dp == 8
+        and ep in (1, 2, 4, 8)
+        and os.environ.get("MOE_DSV41_NPU_EXPERTS") == "1"
+        and getattr(cfg, "moe_a2a_backend", "none") == "none"
+    )
     unsupported = (
         ("prefill graphs", cfg.cuda_graph_config.prefill.backend != Backend.DISABLED),
         (
-            "TP/EP/DP/CP/PP",
+            "attention TP, non-resident MoE parallelism, DP/CP/PP",
             any(
                 getattr(cfg, k, 1) != 1
                 for k in (
-                    "tp_size",
-                    "ep_size",
                     "dp_size",
                     "attn_cp_size",
                     "dcp_size",
                     "pp_size",
                 )
             )
-            or cfg.enable_prefill_cp,
+            or cfg.enable_prefill_cp
+            or not ((tp == ep == attn_dp == 1) or resident_dp),
         ),
         ("PD disaggregation", cfg.disaggregation_mode != "null"),
         ("mixed prefill/decode", cfg.enable_mixed_chunk),
@@ -82,6 +102,7 @@ def validate_options(cfg):
         ("external cache linker", cfg.enable_unified_cache_external_linker),
         ("hierarchical cache", getattr(cfg, "enable_hierarchical_cache", False)),
         ("unified memory", cfg.enable_unified_memory),
+        ("TRT-LLM attention", getattr(cfg, "dsv4_attn_backend", "auto") == "trtllm"),
         (
             "full prompt hidden states",
             getattr(cfg, "enable_return_hidden_states", False)
@@ -184,11 +205,36 @@ def apply():
             validate_options(cfg)
             if cfg.enable_decoder_swa_bounded_replay:
                 validate_ced_config(model_config_of(args).hf_config)
+                if getattr(cfg, "attn_dp_size", 1) > 1:
+                    # The 910B eligibility checks above own decoder CED. Keep
+                    # upstream's common V4.1 checks without its CUDA/HIP-only
+                    # DP platform gate. Prefill graphs are already disabled,
+                    # so this validation-only copy cannot lose resolutions.
+                    checked = copy(args)
+                    checked._resolved_overrides = [
+                        *(getattr(args, "_resolved_overrides", None) or ()),
+                        (
+                            "910B decoder CED validation",
+                            {"enable_decoder_swa_bounded_replay": False},
+                        ),
+                    ]
+                    return original_validate(checked)
         return original_validate(args)
 
     original_forward = deepseek_v4.DeepseekV4ForCausalLM.forward
     original_scatter = deepseek_v4._scatter_tail_rows
     original_batch = ForwardBatch.init_new.__func__
+    original_enter_dp = deepseek_v4.enter_late_layer_dp
+    original_exit_dp = deepseek_v4.exit_late_layer_dp
+
+    def enter_dp(fb, counts):
+        saved = original_enter_dp(fb, counts)
+        fb._dsv41_ced_saved_dp = saved
+        return saved
+
+    def exit_dp(fb, saved):
+        original_exit_dp(fb, saved)
+        fb._dsv41_ced_saved_dp = None
 
     @classmethod
     @wraps(original_batch)
@@ -217,7 +263,11 @@ def apply():
         return tail.movement.scatter(rows.contiguous(), tail.row_map, out=output)
 
     @wraps(original_forward)
-    def forward(model, input_ids, positions, forward_batch, *args, **kwargs):
+    def forward_impl(model, input_ids, positions, forward_batch, *args, **kwargs):
+        if model.config.model_type == "deepseek_v41" and input_ids.device.type == "npu":
+            # The model consumes each layer's Q/attention result before the
+            # next layer. Standalone layer/operator calls keep owned outputs.
+            forward_batch._dsv41_reuse_outputs = True
         if not (
             model.config.model_type == "deepseek_v41"
             and get_exec().features.enable_decoder_swa_bounded_replay
@@ -242,7 +292,28 @@ def apply():
             backend.invalidate_ced_requests()
             raise
         finally:
+            saved_dp = getattr(forward_batch, "_dsv41_ced_saved_dp", None)
+            if saved_dp is not None:
+                exit_dp(forward_batch, saved_dp)
             backend.restore_late_layer_tail(forward_batch)
+
+    @wraps(original_forward)
+    def forward(model, input_ids, positions, forward_batch, *args, **kwargs):
+        from moe_ascend_npu.patches.dsv41_mhc import reuse_prefill_outputs
+
+        recycle = (
+            model.config.model_type == "deepseek_v41"
+            and input_ids.device.type == "npu"
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not model.capture_aux_hidden_states
+            and forward_batch.capture_hidden_mode == CaptureHiddenMode.NULL
+        )
+        with reuse_prefill_outputs(
+            recycle, backend=get_attn_backend() if recycle else None
+        ):
+            return forward_impl(
+                model, input_ids, positions, forward_batch, *args, **kwargs
+            )
 
     # Publish only once the worker has injected all three real draft KV stages.
     from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
@@ -267,4 +338,6 @@ def apply():
     ForwardBatch.init_new = init_batch
     deepseek_v4.DeepseekV4ForCausalLM.forward = forward
     deepseek_v4._scatter_tail_rows = scatter_tail
+    deepseek_v4.enter_late_layer_dp = enter_dp
+    deepseek_v4.exit_late_layer_dp = exit_dp
     DSparkWorkerV2._forward_prefill = prefill

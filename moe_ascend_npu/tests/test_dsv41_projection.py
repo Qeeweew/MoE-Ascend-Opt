@@ -138,7 +138,7 @@ class ProjectionNPU(unittest.TestCase):
             x = torch.randn(rows, 2, 512, dtype=torch.bfloat16, device="npu")
             fb = SimpleNamespace()
 
-            def run():
+            def run(fb=fb, positions=positions, x=x):
                 prime_rope((layer, layer), fb, positions)
                 outputs = []
                 for inverse in (False, True):
@@ -198,9 +198,8 @@ class ProjectionNPU(unittest.TestCase):
             attn_tp_rank=0,
             tp_group=None,
             attn_tp_group=None,
-        ):
-            with torch.device("npu:0"), set_default_torch_dtype(torch.bfloat16):
-                layer = MQALayer(self.config, 0, quant_config=quant)
+        ), torch.device("npu:0"), set_default_torch_dtype(torch.bfloat16):
+            layer = MQALayer(self.config, 0, quant_config=quant)
         self.assertFalse(layer.q_head_norm)
         for name in (
             "wq_b",
@@ -245,7 +244,7 @@ class ProjectionNPU(unittest.TestCase):
             fb = SimpleNamespace(forward_mode=ForwardMode.DECODE)
             cache = Cache(tokens)
 
-            def verify(actual):
+            def verify(actual, x=x, tokens=tokens, fb=fb, positions=positions, cache=cache):
                 # Independently compose the exact BF16 handoff points using
                 # CPU FP32 projection/norm and FP32 adjacent-pair rotation.
                 if layer.fuse_wqa_wkv:
@@ -261,13 +260,13 @@ class ProjectionNPU(unittest.TestCase):
                         x.cpu().float(), layer.wkv.weight.cpu().float()
                     ).bfloat16()
 
-                def norm(value, weight):
+                def norm(value, gamma):
                     return (
                         value.float()
                         * torch.rsqrt(
                             value.float().square().mean(-1, keepdim=True) + 1e-20
                         )
-                        * weight.cpu().float()
+                        * gamma.cpu().float()
                     ).bfloat16()
 
                 low = norm(low, layer.q_norm.weight)
@@ -279,7 +278,7 @@ class ProjectionNPU(unittest.TestCase):
                     .view(tokens, 64, 512)
                 )
                 key = norm(raw_k, layer.kv_norm.weight)
-                cos4, sin4 = layer._get_npu_rope_position_cache(
+                cos4, _sin4 = layer._get_npu_rope_position_cache(
                     fb, positions, torch.bfloat16
                 )
                 self.assertEqual(cos4.dtype, torch.float32)
@@ -354,7 +353,19 @@ class ProjectionNPU(unittest.TestCase):
             ) / torch.linalg.vector_norm(reference.double())
             self.assertLess(error.item(), 5e-4)
 
-            def output_projection():
+            # Local TP2/TP4 groups use the same checkpoint group ordering.
+            for groups in (4, 2):
+                for start in range(0, 8, groups):
+                    shard = grouped[:, start:start + groups].contiguous()
+                    shard_weight = weight[start:start + groups]
+                    actual = _apply_wo_a_bf16_matmul(shard, shard_weight)
+                    expected = reference[:, start:start + groups]
+                    relative = torch.linalg.vector_norm(
+                        (actual.cpu().float() - expected.float()).double()
+                    ) / torch.linalg.vector_norm(expected.double())
+                    self.assertLess(relative.item(), 5e-4)
+
+            def output_projection(fb=fb, positions=positions, o=o, tokens=tokens, weight=weight):
                 cosine, sine = layer._get_npu_rope_position_cache(
                     fb, positions, torch.bfloat16, inverse=True
                 )
@@ -378,7 +389,7 @@ class ProjectionNPU(unittest.TestCase):
                 torch.npu.synchronize()
                 output_graph.replay()
                 torch.npu.synchronize()
-                cosine, sine = layer._get_npu_rope_position_cache(
+                layer._get_npu_rope_position_cache(
                     fb, positions, torch.bfloat16, inverse=True
                 )
                 frequency = layer.freqs_cis.cpu().index_select(0, positions.cpu())

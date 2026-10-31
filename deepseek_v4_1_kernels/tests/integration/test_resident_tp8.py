@@ -1,6 +1,6 @@
 """Eight-NPU checkpoint TP shards, native routes/local MoE, HCCL and Graph.
 
-Loads the first six real experts of layer 0; all other experts are deliberately
+Loads six real experts across layer 0's global range; all other experts are deliberately
 unloaded and never routed. This is a layer test, not full-model qualification.
 """
 
@@ -12,13 +12,20 @@ import os
 from pathlib import Path
 
 
-def worker(rank, output, checkpoint):
+def worker(rank, output, checkpoint, ep):
     from types import SimpleNamespace
 
     import numpy as np
     import torch
     import torch.distributed as dist
     import torch_npu  # noqa: F401
+    from deepseek_v4_1_kernels.ops import MXFP4LocalExperts, Router
+    from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import (
+        checkpoint as read,
+    )
+    from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import (
+        weight,
+    )
     from moe_ascend_npu.patches.dsv41_npu_moe import (
         ResidentMXFP4Method,
         expert_scratch,
@@ -28,14 +35,6 @@ def worker(rank, output, checkpoint):
         activation as activation_op,
     )
 
-    from deepseek_v4_1_kernels.ops import MXFP4LocalExperts, Router
-    from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import (
-        checkpoint as read,
-    )
-    from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import (
-        weight,
-    )
-
     torch.set_num_threads(1)
     torch.npu.set_device(rank)
     device = torch.device("npu", rank)
@@ -43,11 +42,16 @@ def worker(rank, output, checkpoint):
         "hccl", init_method=f"file://{output}/hccl-init", rank=rank, world_size=8
     )
     layer = torch.nn.Module()
-    layer.moe_ep_size, layer.moe_tp_size, layer.moe_tp_rank = 1, 8, rank
+    tp = 8 // ep
+    tp_rank, ep_rank = rank % tp, rank // tp
+    layer.moe_ep_size, layer.moe_tp_size, layer.moe_tp_rank = ep, tp, tp_rank
+    layer._expert_storage_rank, layer._num_global_routed = ep_rank, 384
+    layer.moe_ep_rank = ep_rank
+    width, experts = 2304 // tp, 384 // ep
     layer.num_fused_shared_experts, layer.layer_id = 0, 0
     method = ResidentMXFP4Method()
     method.create_weights(
-        layer, 384, 5120, 288, torch.bfloat16, moe_intermediate_size=2304
+        layer, experts, 5120, width, torch.bfloat16, moe_intermediate_size=2304
     )
     method.create_moe_runner(
         layer,
@@ -58,8 +62,9 @@ def worker(rank, output, checkpoint):
             swiglu_limit=10,
         ),
     )
-    full13, fulls13 = read(checkpoint, list(range(6)), "gate_up")
-    full2, fulls2 = read(checkpoint, list(range(6)), "down")
+    selected_experts = [0, 64, 128, 192, 256, 383]
+    full13, fulls13 = read(checkpoint, selected_experts, "gate_up")
+    full2, fulls2 = read(checkpoint, selected_experts, "down")
     reference13, reference2 = [], []
     for expert in range(6):
         for shard, codes, scales in (
@@ -74,9 +79,9 @@ def worker(rank, output, checkpoint):
                     torch.from_numpy(np.array(raw)),
                     name,
                     shard,
-                    expert,
+                    selected_experts[expert],
                 )
-        lo, hi = rank * 288, (rank + 1) * 288
+        lo, hi = tp_rank * width, (tp_rank + 1) * width
         reference13.append(
             weight(
                 np.concatenate(
@@ -92,19 +97,18 @@ def worker(rank, output, checkpoint):
             weight(
                 full2[expert][:, lo // 2 : hi // 2],
                 fulls2[expert][:, lo // 32 : hi // 32],
-                288,
+                width,
             )
         )
-    for policy in ("small", "large"):
-        (up, down), _ = projections(384, 5120, 288, policy)
-        method.locals[policy] = MXFP4LocalExperts(
-            up,
-            down,
-            (layer.af_p13, layer.af_s13),
-            (layer.af_p2, layer.af_s2),
-            limit=10,
-            activation_op=activation_op(288),
-        )
+    (up, down), _ = projections(experts, 5120, width, "small")
+    method.local_experts = MXFP4LocalExperts(
+        up,
+        down,
+        (layer.af_p13, layer.af_s13),
+        (layer.af_p2, layer.af_s2),
+        limit=10,
+        activation_op=activation_op(width),
+    )
     # Values and routing are identical on every TP rank, as after attention DP gather.
     generator = torch.Generator().manual_seed(81)
     local = (
@@ -116,7 +120,7 @@ def worker(rank, output, checkpoint):
     dist.all_gather_into_tensor(gathered, local)
     logits = torch.zeros((48, 384), device=device)
     bias = torch.full((384,), -100.0, device=device)
-    bias[:6] = torch.arange(6, dtype=torch.float32, device=device)
+    bias[selected_experts] = torch.arange(6, dtype=torch.float32, device=device)
     counts = torch.full((8,), 6, dtype=torch.int64, device=device)
     router = Router(device=device)
 
@@ -140,6 +144,9 @@ def worker(rank, output, checkpoint):
     expected_local = torch.zeros((48, 5120), dtype=torch.float32)
     ids, coefficients = routing.ids.cpu().long(), routing.weights.cpu()
     for expert in range(6):
+        global_id = selected_experts[expert]
+        if not method.first_expert <= global_id < method.first_expert + experts:
+            continue
         gu = (
             host_x.astype(np.float64) @ reference13[expert].astype(np.float64).T
         ).astype(np.float16)
@@ -152,7 +159,7 @@ def worker(rank, output, checkpoint):
         y = (
             activation.astype(np.float64) @ reference2[expert].astype(np.float64).T
         ).astype(np.float16)
-        coefficient = ((ids == expert) * coefficients).sum(1)
+        coefficient = ((ids == global_id) * coefficients).sum(1)
         expected_local.add_(torch.from_numpy(y).float() * coefficient[:, None])
     expected = expected_local.bfloat16().to(device)
     dist.all_reduce(expected)
@@ -167,7 +174,7 @@ def worker(rank, output, checkpoint):
     with torch.npu.graph(graph, stream=stream):
         captured, captured_routing = run()
         captured_scattered, _ = run(scatter=True)
-    arena = expert_scratch(device, stream.npu_stream, 5120, 288)
+    arena = expert_scratch(device, stream.npu_stream, 5120, width)
     old_storage = arena.buffers[0].data_ptr()
     # An eager prefill may outgrow decode's arena. Only captured generations
     # must persist; a later eager growth must not retain another large arena.
@@ -175,6 +182,11 @@ def worker(rank, output, checkpoint):
     assert arena.retired[-1][0].data_ptr() == old_storage
     retired = len(arena.retired)
     arena.get(8192)
+    assert len(arena.retired) == retired
+    # Returning to a small request must reclaim eager high-water storage while
+    # the graph continues using its original captured generation.
+    arena.get(512)
+    assert arena.capacity == 512
     assert len(arena.retired) == retired
     for host_counts in ([6] * 8, [0, 1, 2, 3, 4, 5, 6, 0]):
         counts.copy_(torch.tensor(host_counts, dtype=torch.int64))
@@ -197,11 +209,14 @@ def worker(rank, output, checkpoint):
                 device=str(device),
                 checkpoint_experts=6,
                 native_hidden=5120,
-                native_width=288,
+                native_width=width,
+                moe_ep=ep,
+                moe_tp=tp,
                 hccl=True,
                 graph=True,
                 reduce_scatter=True,
                 scratch_growth_preserves_graph=True,
+                scratch_shrink_preserves_graph=True,
             )
         )
         + "\n"
@@ -224,13 +239,20 @@ def main(args):
         os.environ["ASCEND_RT_VISIBLE_DEVICES"] = physical
     import torch.multiprocessing as mp
 
-    mp.spawn(worker, args=(args.output.resolve(), args.checkpoint), nprocs=8, join=True)
+    mp.spawn(
+        worker,
+        args=(args.output.resolve(), args.checkpoint, args.ep),
+        nprocs=8,
+        join=True,
+    )
     (args.output / "result.json").write_text(
         json.dumps(
             dict(
                 status="passed",
                 ranks=8,
-                scope="first six checkpoint experts, TP8, HCCL and dynamic DP Graph",
+                scope="six checkpoint experts across the global range, TP/EP, HCCL and dynamic DP Graph",
+                moe_ep=args.ep,
+                moe_tp=8 // args.ep,
             )
         )
         + "\n"
@@ -244,5 +266,6 @@ def main(args):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--ep", type=int, choices=(1, 2, 4, 8), default=1)
     p.add_argument("--checkpoint", default="/mnt/models/DeepSeek-V4.1-Flash-1017")
     main(p.parse_args())

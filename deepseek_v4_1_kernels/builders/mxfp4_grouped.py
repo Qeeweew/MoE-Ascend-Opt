@@ -7,7 +7,6 @@ No compiler or converter is imported by the inference tensor interface.
 from __future__ import annotations
 
 import argparse
-import math
 
 import numpy as np
 
@@ -75,15 +74,17 @@ def _repack_expert(codes, exponents, *, k, panel_k, block_n=128):
     return words, scales
 
 
-def pack_experts(experts, *, n, k, count, panel_k=None, block_n=None, storage_n=None):
+def pack_experts(experts, *, n, k, count, panel_k=None, block_n=None):
     """Pack an iterable of (uint8 codes[N,K/2], E8M0[N,K/32]) pairs.
 
     The iterable may read one expert at a time from safetensors. Only packed
     final payloads and the plain converter's bounded scratch are retained.
     Returns contiguous P[E,...] int32 and S2[E,...] FP16 numpy arrays.
     """
-    panel_k = (k if k <= 320 else math.gcd(k, 256)) if panel_k is None else panel_k
     block_n = (128 if n % 128 == 0 else 64) if block_n is None else block_n
+    panel_k = (
+        native_policy(k, n, block_n=block_n)["PANEL_K"] if panel_k is None else panel_k
+    )
     if (
         min(n, k, count) <= 0
         or k % 32
@@ -97,11 +98,9 @@ def pack_experts(experts, *, n, k, count, panel_k=None, block_n=None, storage_n=
         raise ValueError(
             "positive E, exact group32 K panels and 64/128-column N blocks required"
         )
-    if storage_n is not None and storage_n != n:
-        raise ValueError("weight padding is unsupported; storage_n must equal N")
-    storage_n, panels = n, k // panel_k
-    words = np.empty((count, panels * storage_n * panel_k // 8), dtype=np.int32)
-    scales = np.empty((count, panels * storage_n * panel_k // 32), dtype=np.float16)
+    panels = k // panel_k
+    words = np.empty((count, panels * n * panel_k // 8), dtype=np.int32)
+    scales = np.empty((count, panels * n * panel_k // 32), dtype=np.float16)
     seen = 0
     for index, (codes, exponents) in enumerate(experts):
         if (
@@ -165,18 +164,18 @@ def build_grouped(
     policy="small",
     panel_k=None,
     block_n=None,
-    metadata=False,
     force=False,
 ):
+    """Build the task consumer; both routing interfaces use device tile plans."""
     if experts <= 0:
         raise ValueError("positive expert count required")
+    parameters = native_policy(k, n, policy=policy, panel_k=panel_k, block_n=block_n)
     return build_operator(
-        "mxfp4_grouped_gemm_metadata" if metadata else "mxfp4_grouped_gemm",
+        "mxfp4_grouped_gemm",
         output,
         force=force,
         E=experts,
-        SEARCH_STEPS=experts.bit_length(),
-        **native_policy(k, n, policy=policy, panel_k=panel_k, block_n=block_n),
+        **parameters,
     )
 
 
@@ -193,9 +192,6 @@ def main():
     parser.add_argument("--panel-k", type=int, choices=range(32, 513, 32))
     parser.add_argument("--block-n", type=int, choices=(64, 128))
     parser.add_argument("--force", action="store_true")
-    parser.add_argument(
-        "--metadata", action="store_true", help="consume routing metadata"
-    )
     args = parser.parse_args()
     if args.activation_dim is not None:
         if args.activation_dim <= 0 or args.activation_dim % 32:
@@ -215,7 +211,6 @@ def main():
         policy=args.policy,
         panel_k=args.panel_k,
         block_n=args.block_n,
-        metadata=args.metadata,
         force=args.force,
     )
 

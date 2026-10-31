@@ -1,4 +1,4 @@
-"""Resident rank-INT4 experts for V4.1: attention DP, routed-expert NPU TP.
+"""Resident rank-INT4 experts for V4.1: attention DP, routed-expert NPU TP/EP.
 
 The official decoder owns the DP gather/scatter and TP completion. This module
 owns bounded checkpoint repacking, routing, local projections and token combine.
@@ -56,11 +56,49 @@ def activation(width):
     return MXFP4SwiGLU(logical_d=width, prefix=True)
 
 
+def gate_logits(gate, x, allocator=None):
+    """Keep the original router rounding, without layer-sized temporary churn."""
+    from sglang.srt.runtime_context import get_exec
+
+    from moe_ascend_npu.patches.dsv41_dp_buffers import row_buffer
+    from moe_ascend_npu.patches.dsv41_mhc import prefill_outputs_enabled
+
+    if (
+        not prefill_outputs_enabled()
+        or x.shape[0] <= gate.tiny_router_gemm_max_tokens
+        or gate.weight.dtype not in (torch.bfloat16, torch.float32)
+        or get_exec().deterministic.enable_deterministic_inference
+    ):
+        return gate(x, allocator).float()
+    stream = torch.npu.current_stream(x.device).npu_stream
+    value = x
+    if x.dtype != gate.weight.dtype:
+        value = row_buffer(
+            "router_input", x.device, stream, x.shape[1], gate.weight.dtype
+        ).get(x.shape[0])
+        value.copy_(x)
+    raw = row_buffer(
+        "router_raw", x.device, stream, gate.weight.shape[0], gate.weight.dtype
+    ).get(x.shape[0])
+    torch.mm(value, gate.weight.t(), out=raw)
+    if raw.dtype == torch.float32:
+        return raw
+    logits = row_buffer(
+        "router_logits", x.device, stream, gate.weight.shape[0], torch.float32
+    ).get(x.shape[0])
+    logits.copy_(raw)
+    return logits
+
+
 class ExpertScratch:
     """Serial layers share intermediate activations on one execution stream.
 
     Graphs keep their old generation when an eager prefill grows the arena.
-    The combined model output remains independently allocated by the caller.
+    Gathered input and down output share storage: GEMM1 has finished reading
+    the former before GEMM2 writes the latter on the same stream. The combined
+    model output remains independently allocated by the caller. A fourfold
+    decrease releases an eager arena: a large DP prefill must not leave its
+    unused route capacity resident during subsequent single-request work.
     """
 
     def __init__(self, device, hidden, width):
@@ -70,10 +108,19 @@ class ExpertScratch:
 
     def get(self, rows):
         capturing = torch.npu.is_current_stream_capturing()
-        if rows > self.capacity:
+        shrink = (
+            not capturing and not self.captured and 0 < rows * 4 <= self.capacity
+        )
+        if rows > self.capacity or shrink:
             if capturing:
                 raise RuntimeError("warm resident expert scratch before Graph capture")
-            capacity = max(rows, 2 * self.capacity)
+            # Large prefill arenas occupy several GiB. Retire only Graph-owned
+            # storage and release eager storage before allocating its replacement;
+            # keeping both generations (and doubling) exceeds the 910B budget.
+            if self.buffers is not None and self.captured:
+                self.retired.append(self.buffers)
+            self.buffers, self.capacity, self.captured = None, 0, False
+            capacity = rows
             buffers = tuple(
                 torch.empty(shape, dtype=dtype, device=self.device)
                 for shape, dtype in (
@@ -81,13 +128,10 @@ class ExpertScratch:
                     ((capacity,), torch.int64),
                     ((capacity, 2 * self.width), torch.float16),
                     ((capacity, self.width), torch.float16),
-                    ((capacity, self.hidden), torch.float16),
                 )
             )
-            if self.buffers is not None and self.captured:
-                self.retired.append(self.buffers)
+            buffers += (buffers[0],)
             self.capacity, self.buffers = capacity, buffers
-            self.captured = False
         self.captured |= capturing
         return tuple(value[:rows] for value in self.buffers)
 
@@ -116,13 +160,9 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
         params_dtype,
         **attrs,
     ):
-        if (
-            layer.moe_ep_size != 1
-            or layer.num_fused_shared_experts
-            or attrs.get("with_bias", False)
-        ):
+        if layer.num_fused_shared_experts or attrs.get("with_bias", False):
             raise ValueError(
-                "resident V4.1 MXFP4 requires EP1, separate shared experts and no bias"
+                "resident V4.1 MXFP4 requires separate shared experts and no bias"
             )
         self.e, self.h, self.i = (
             num_experts,
@@ -131,6 +171,10 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
         )
         self.global_i = attrs["moe_intermediate_size"]
         self.rank, self.tp = layer.moe_tp_rank, layer.moe_tp_size
+        self.ep = layer.moe_ep_size
+        self.first_expert = layer._expert_storage_rank * self.e
+        if layer._num_global_routed != self.e * self.ep:
+            raise ValueError("resident EP requires contiguous equal expert shards")
         if self.global_i != self.tp * self.i or self.i % 32 or self.h % 64:
             raise ValueError(
                 "resident expert TP must preserve group32 scales and fractal columns"
@@ -138,7 +182,6 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
         self.device = torch.device("npu", torch.npu.current_device())
         self.loaded = [[False] * 6 for _ in range(self.e)]
         self.pending, self.pending_expert = {}, None
-        self.locals = {}
         # Only compressed final payloads persist. The loader consumes one raw
         # expert at a time and never retains an unpacked weight tensor.
         for name, shape, dtype in (
@@ -165,10 +208,6 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
             layer.register_parameter(name, param)
         self.layer = layer
         _, self.packing = projections(self.e, self.h, self.i, "small")
-        if projections(self.e, self.h, self.i, "large")[1] != self.packing:
-            raise ValueError(
-                "small/large resident projections must share packed layouts"
-            )
 
     def create_moe_runner(self, layer, moe_runner_config):
         if (
@@ -183,6 +222,11 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
     def weight_loader(
         self, param, loaded_weight, weight_name, shard_id, expert_id, **kwargs
     ):
+        # These parameters install this method directly as param.weight_loader;
+        # DeepseekV4 passes global checkpoint IDs, bypassing FusedMoE's loader.
+        if not self.first_expert <= expert_id < self.first_expert + self.e:
+            return False
+        expert_id -= self.first_expert
         if (
             shard_id not in ("w1", "w3", "w2")
             or not 0 <= expert_id < self.e
@@ -260,16 +304,15 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
 
         if self.pending or not all(all(parts) for parts in self.loaded):
             raise RuntimeError("incomplete resident MXFP4 expert weights")
-        for policy in ("small", "large"):
-            (up, down), _ = projections(self.e, self.h, self.i, policy)
-            self.locals[policy] = MXFP4LocalExperts(
-                up,
-                down,
-                (layer.af_p13, layer.af_s13),
-                (layer.af_p2, layer.af_s2),
-                limit=self.limit,
-                activation_op=activation(self.i),
-            )
+        (up, down), _ = projections(self.e, self.h, self.i, "small")
+        self.local_experts = MXFP4LocalExperts(
+            up,
+            down,
+            (layer.af_p13, layer.af_s13),
+            (layer.af_p2, layer.af_s2),
+            limit=self.limit,
+            activation_op=activation(self.i),
+        )
         logger.info(
             "Resident MXFP4 layer %s: rank %d/%d, %d experts, H%d/J%d, %.3f GiB compressed NPU weights",
             layer.layer_id,
@@ -295,19 +338,22 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
 
         if not hasattr(self, "routes"):
             self.routes = MXFP4Routes(device=x.device)
+        if self.ep > 1:
+            routing = self.routes.partition(routing, self.first_expert, self.e)
         rows = routing.ids.numel()
         arena = expert_scratch(
             x.device, torch.npu.current_stream(x.device).npu_stream, self.h, self.i
         )
         sorted_x, inverse, gate_up, activated, values = arena.get(rows)
         self.routes.gather(x, routing, out=sorted_x, inverse=inverse)
-        policy = "large" if sorted_x.shape[0] >= self.e * 128 else "small"
-        self.locals[policy](
+        self.local_experts(
             sorted_x,
             routing.metadata,
             gate_up=gate_up,
             activation=activated,
             out=values,
+            max_expert_rows=x.shape[0],
+            mean_expert_rows=rows / (self.e * self.ep),
         )
         return self.routes.combine(values, inverse, routing)
 
@@ -321,6 +367,9 @@ def apply():
     original = DeepseekV2MoE.forward
     if getattr(original, "_dsv41_resident_mxfp4", False):
         return
+    from moe_ascend_npu.patches.dsv41_dp_buffers import apply as apply_buffers
+
+    apply_buffers()
 
     @wraps(original)
     def forward(
@@ -349,13 +398,13 @@ def apply():
 
         from deepseek_v4_1_kernels.ops import Router
 
-        if self._enable_a2a_moe or self.is_hash or self.moe_ep_size != 1:
+        if self._enable_a2a_moe or self.is_hash:
             raise ValueError(
-                "resident V4.1 supports TP experts without EP/hash routing"
+                "resident V4.1 TP/EP uses all-gather and partial sums; A2A/hash routing is unsupported"
             )
         if not hasattr(self, "_dsv41_resident_router"):
             self._dsv41_resident_router = Router(device=hidden_states.device)
-        logits = self.gate(hidden_states, gemm_output_zero_allocator).float()
+        logits = gate_logits(self.gate, hidden_states, gemm_output_zero_allocator)
         alternate = getattr(self.gate, "e_score_correction_bias_vl", None)
         image_mask = None
         if alternate is not None and input_ids_global is not None:

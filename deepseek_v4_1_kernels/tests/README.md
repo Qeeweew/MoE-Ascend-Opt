@@ -100,11 +100,11 @@ M32769及B1/3/8/21，包含非默认stream和更新输入/权重/scale后的Grap
 `operators:router_grouped` 验证top-k直接输出GMM metadata、稳定分桶、主/draft形状与Graph；
 `operators:mxfp4_swiglu` 验证独立FP16输入输出、FP32核内计算，含真实TP维度和32K；
 直接模块入口的`--dims`检查原生FP16输入/输出尺寸，并同时验证metadata指定有效
-前缀与未使用尾部canary。TP分片完整本地链路对照入口为`benchmarks.mxfp4_tp`，
-包含router metadata与BF16边界，比较原生shape grouped和逐专家投影。
-`benchmarks.mxfp4_native_tp8`独立比较真实上下投影，覆盖小batch、大batch、独立参考及Graph换counts。
+前缀与未使用尾部canary。EP/TP性能统一使用`benchmarks.mxfp4_decode_sweep`，
+以`msprof op --replay-mode=kernel`采集一次eager调用，扫描batch和激活专家数；
+Graph正确性由独立operator与integration测试验证。
 `integration:router_grouped_moe` 串联router、GMM1、融合激活、GMM2和SGLang BF16边界，
-覆盖TP1/2/4/8本地分片；trace断言零AICPU、两次dtype转换及三次AF调用。
+覆盖TP1/2/4/8本地分片；trace断言零AICPU、两次dtype转换、两阶段GEMM及一次融合激活。
 相应性能入口是 `benchmarks.router_grouped` 和 `benchmarks.mxfp4_swiglu`；
 原始数据保存在本地忽略的 `runs/mxfp4_grouped/`。
 

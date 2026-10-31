@@ -9,7 +9,6 @@ from pathlib import Path
 import torch
 import torch_npu  # noqa: F401
 from ascendflow import TorchRuntime
-
 from deepseek_v4_1_kernels.ops.mhc import MHC, Triplet, Workspace
 from deepseek_v4_1_kernels.tests.references.mhc import (
     check_bf16,
@@ -182,13 +181,16 @@ def run(args):
                     )
                 count += 1
         # Directed zero/tiny/large residuals and saturated sigmoid/softmax.
-        for amplitude, saturated in (
-            (0.0, False),
-            (1e-8, False),
-            (1e4, False),
-            (1.0, True),
+        for m, amplitude, saturated in (
+            (6, 0.0, False),
+            (6, 1e-8, False),
+            (6, 1e4, False),
+            (6, 1.0, True),
+            (129, 0.0, False),
+            (129, 1e-8, False),
+            (129, 1.0, True),
         ):
-            r, fn, scale, base, previous, weight, x = data(6, generator, amplitude)
+            r, fn, scale, base, previous, weight, x = data(m, generator, amplitude)
             if saturated:
                 base[:8] = torch.tensor(
                     [-1000.0, 1000.0, -80.0, 80.0, -1000.0, 1000.0, -80.0, 80.0]

@@ -42,15 +42,24 @@ def workspace_case(config):
         register_request_state_owner=lambda owner: None,
         get_swa_buffer=lambda layer: cache,
         index_pools={
-            r: SimpleNamespace(index_k_buffer=[
-                torch.empty((2, 128 // r, 128), dtype=torch.int8, device="npu")
-            ]) for r in (1, 2)
+            r: SimpleNamespace(
+                index_k_buffer=[
+                    torch.empty((2, 128 // r, 128), dtype=torch.int8, device="npu")
+                ]
+            )
+            for r in (1, 2)
         },
     )
     backend = DSV41AttentionBackend(
         SimpleNamespace(
             model_config=SimpleNamespace(hf_config=config, context_len=32768),
-            server_args=SimpleNamespace(max_running_requests=8, chunked_prefill_size=32768, speculative_dspark_block_size=5),
+            server_args=SimpleNamespace(
+                tp_size=8,
+                attn_dp_size=8,
+                max_running_requests=8,
+                chunked_prefill_size=32768,
+                speculative_dspark_block_size=5,
+            ),
             token_to_kv_pool=pool,
             req_to_token_pool=SimpleNamespace(),
             device="npu:0",
@@ -248,7 +257,13 @@ def main():
         req_pool.req_to_token[req] = torch.arange(first, first + 1024, device="npu")
     runner = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=config, context_len=1024),
-        server_args=SimpleNamespace(max_running_requests=max_requests, chunked_prefill_size=8192, speculative_dspark_block_size=5 if options.verify else None),
+        server_args=SimpleNamespace(
+            tp_size=8,
+            attn_dp_size=8,
+            max_running_requests=max_requests,
+            chunked_prefill_size=8192,
+            speculative_dspark_block_size=5 if options.verify else None,
+        ),
         token_to_kv_pool=pool,
         req_to_token_pool=req_pool,
         device="npu:0",
@@ -283,7 +298,9 @@ def main():
         layer_ids = (
             (0, 2, 8, 20, 24, 28)
             if options.verify
-            else (0, 2, 20, 24) if options.actual_mqa else (2, 20, 24)
+            else (0, 2, 20, 24)
+            if options.actual_mqa
+            else (2, 20, 24)
         )
         for number in layer_ids:
             ratio = config.compress_ratios[number]
@@ -435,9 +452,9 @@ def main():
                 if layer.indexer is not None:
                     # Later layers reuse the same QLI output/workspace. Keep
                     # a per-layer snapshot for the independent CPU oracle.
-                    actual_indices[layer.layer_id] = (
-                        backend.forward_metadata.plans[layer.layer_id].indices.clone()
-                    )
+                    actual_indices[layer.layer_id] = backend.forward_metadata.plans[
+                        layer.layer_id
+                    ].indices.clone()
         return outputs
 
     def check(label, fb, values, outputs, commit_lengths=None):
@@ -495,7 +512,14 @@ def main():
                 rtol=0.02 if options.actual_mqa else 0,
             )
 
-            def check_attention(expected):
+            def check_attention(
+                expected,
+                rope_cos=rope_cos,
+                rope_sin=rope_sin,
+                layer=layer,
+                output=output,
+                number=number,
+            ):
                 if options.actual_mqa:
                     inverted = rope_reference(
                         expected,
@@ -734,9 +758,16 @@ def main():
                 backend.init_forward_metadata(fb)
 
             update_verify()
-            assert backend.forward_metadata.plans[2] is backend.forward_metadata.plans[8]
-            assert backend.forward_metadata.plans[24] is backend.forward_metadata.plans[28]
-            assert backend.forward_metadata.plans[20] is not backend.forward_metadata.plans[24]
+            assert (
+                backend.forward_metadata.plans[2] is backend.forward_metadata.plans[8]
+            )
+            assert (
+                backend.forward_metadata.plans[24] is backend.forward_metadata.plans[28]
+            )
+            assert (
+                backend.forward_metadata.plans[20]
+                is not backend.forward_metadata.plans[24]
+            )
             value = inputs(48)
             stream = torch.npu.Stream()
 
@@ -946,8 +977,11 @@ def main():
             caches.extend(subpool.index_scale_buffer)
         before_caches = [cache.clone() for cache in caches]
         before_states = [
-            (source.state, source.state.pending[:pool.num_req_slots].clone(),
-             source.state.committed_lengths[:pool.num_req_slots].clone())
+            (
+                source.state,
+                source.state.pending[: pool.num_req_slots].clone(),
+                source.state.committed_lengths[: pool.num_req_slots].clone(),
+            )
             for source in backend.sources.values()
         ]
         backend.init_forward_metadata(fb)
@@ -957,21 +991,23 @@ def main():
         graph.replay()
         torch.npu.synchronize()
         for cache, before in zip(caches, before_caches):
-            torch.testing.assert_close(cache.view(torch.uint8), before.view(torch.uint8),
-                                       rtol=0, atol=0)
+            torch.testing.assert_close(
+                cache.view(torch.uint8), before.view(torch.uint8), rtol=0, atol=0
+            )
         for state, pending, lengths in before_states:
-            torch.testing.assert_close(state.pending[:pool.num_req_slots], pending,
-                                       rtol=0, atol=0)
-            torch.testing.assert_close(state.committed_lengths[:pool.num_req_slots],
-                                       lengths, rtol=0, atol=0)
+            torch.testing.assert_close(
+                state.pending[: pool.num_req_slots], pending, rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                state.committed_lengths[: pool.num_req_slots], lengths, rtol=0, atol=0
+            )
         phases.append("decode-graph-idle-no-cache-or-request-mutation")
 
         requests.copy_(requests.new_tensor([1, 2]))
         fb.seq_lens_cpu.copy_(torch.tensor([8, 6], dtype=torch.int32))
         fb.positions.copy_(fb.positions.new_tensor([7, 5]))
         fb.out_cache_loc = torch.stack(
-            [req_pool.req_to_token[req, pos]
-             for req, pos in zip((1, 2), fb.positions)]
+            [req_pool.req_to_token[req, pos] for req, pos in zip((1, 2), fb.positions)]
         )
         for dst, src in zip(value, inputs(2)):
             dst.copy_(src)

@@ -93,10 +93,10 @@ def compressor_projection():
 
 
 @cache
-def wo_a_operator():
+def wo_a_operator(groups=V41.wo_groups):
     from deepseek_v4_1_kernels.ops import WoAProjection
 
-    return WoAProjection()
+    return WoAProjection(groups=groups)
 
 
 @cache
@@ -141,10 +141,15 @@ def apply():
     from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
     from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Compressor
     from sglang.srt.models import deepseek_v4
-    from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM, MQALayer
+    from sglang.srt.models.deepseek_v4 import (
+        DeepseekV4ForCausalLM,
+        MqaAttentionBase,
+        MQALayer,
+    )
 
     if getattr(MQALayer._forward_prepare, "_dsv41_910b_projection", False):
         return
+    original_kernel_heads = MqaAttentionBase._kernel_num_heads
     original_wo_a = deepseek_v4._apply_wo_a_bf16_matmul
     original_prepare = MQALayer._forward_prepare
     original_multi_prepare = MQALayer._forward_prepare_multi_stream_npu
@@ -153,6 +158,16 @@ def apply():
     original_rotary = Dsv4NpuRoPE.apply_rotary_mul_inplace
     original_rope_positions = MQALayer._get_npu_rope_position_cache
     deepseek_v4.prime_rope_cos_sin = prime_rope
+
+    @wraps(original_kernel_heads)
+    def kernel_heads(self, num_tokens):
+        if enabled() and self.is_dsv41:
+            if self.n_local_heads not in (16, 32, 64):
+                raise ValueError("V4.1/910B requires attention TP1/2/4")
+            return self.n_local_heads
+        return original_kernel_heads(self, num_tokens)
+
+    MqaAttentionBase._kernel_num_heads = kernel_heads
 
     @wraps(original_wo_a)
     def wo_a(o, weight, *args, **kwargs):
@@ -165,12 +180,13 @@ def apply():
             and o.device.type == "npu"
             and o.dtype == weight.dtype == torch.bfloat16
             and o.ndim == 3
-            and o.shape[1:] == (V41.wo_groups, V41.wo_k)
-            and weight.shape == (V41.wo_groups, V41.wo_rank, V41.wo_k)
+            and o.shape[1] in (2, 4, 8)
+            and o.shape[2] == V41.wo_k
+            and weight.shape == (o.shape[1], V41.wo_rank, V41.wo_k)
         ):
             if kwargs.get("fuse_mxfp8_quant") or kwargs.get("emit_fp8"):
                 raise ValueError("V4.1/910B wo_a requires BF16 output")
-            return wo_a_operator()(o, weight)
+            return wo_a_operator(o.shape[1])(o, weight)
         return original_wo_a(o, weight, *args, **kwargs)
 
     @wraps(original_rope_positions)
@@ -259,7 +275,23 @@ def apply():
             q_lora, _ = self.wq_a(x)
             kv, _ = self.wkv(x)
         q_lora = self.q_norm(q_lora)
-        q, _ = self.wq_b(q_lora)
+        from moe_ascend_npu.patches.dsv41_w8a8 import W8A8LinearMethod
+
+        query = getattr(getattr(attn_backend, "forward_metadata", None), "query", None)
+        if (
+            isinstance(self.wq_b.quant_method, W8A8LinearMethod)
+            and query is not None
+            and getattr(forward_batch, "_dsv41_reuse_outputs", False)
+        ):
+            if self.wq_b.gather_output or self.wq_b.bias is not None:
+                raise ValueError("910B Q scratch requires the local bias-free projection")
+            # Q is dead after this layer's attention. Its fixed-address backend
+            # storage can be reused by the next layer on the same stream.
+            q = self.wq_b.quant_method.apply_into(
+                self.wq_b, q_lora, query.view(query.shape[0], -1)
+            )
+        else:
+            q, _ = self.wq_b(q_lora)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         # V4.1 Flash sets q_head_norm=False. The upstream arch22 branch
         # unconditionally normalizes here, changing attention logit scales.

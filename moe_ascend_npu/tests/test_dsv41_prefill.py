@@ -10,15 +10,18 @@ Use --server-policy baseline to check a server with CED disabled.
 import copy
 import json
 import os
+import unittest
+from datetime import UTC
 from pathlib import Path
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
 
 import torch
-
-from moe_ascend_npu.patches.dsv41_prefill import WindowCoverage, validate_ced_config
-
+from moe_ascend_npu.patches.dsv41_prefill import (
+    WindowCoverage,
+    ced_tail_window,
+    validate_ced_config,
+)
 
 MODEL = Path(os.environ.get("MOE_DSV41_MODEL", "/mnt/models/DeepSeek-V4.1-Flash-1017"))
 
@@ -45,10 +48,27 @@ class Contracts(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 validate_options(invalid)
 
+        parallel = copy.copy(options)
+        parallel.tp_size = parallel.attn_dp_size = 8
+        parallel.moe_a2a_backend = "none"
+        with patch.dict(os.environ, MOE_DSV41_NPU_EXPERTS="1"):
+            for ep in (1, 2, 4, 8):
+                parallel.ep_size = ep
+                validate_options(parallel)
+            for name, value in (("attn_dp_size", 4), ("ep_size", 3),
+                                ("moe_a2a_backend", "deepep")):
+                invalid = copy.copy(parallel)
+                setattr(invalid, name, value)
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    validate_options(invalid)
+        with patch.dict(os.environ, MOE_DSV41_NPU_EXPERTS="0"), self.assertRaises(ValueError):
+            validate_options(parallel)
+
     def test_cut_comes_from_checkpoint_ownership(self):
         config = SimpleNamespace(**json.loads((MODEL / "config.json").read_text())["text_config"])
         config.hc_pre_from_prev_sublayer = True
         self.assertEqual(validate_ced_config(config), 21)
+        self.assertEqual(ced_tail_window(config), 2541)
         for name, value in (("engram_layer_ids", [21]), ("dspark_target_layer_ids", [20, 38, 39]),
                             ("sliding_window", 64), ("hc_pre_from_prev_sublayer", False)):
             invalid = copy.copy(config)
@@ -75,15 +95,33 @@ class Contracts(unittest.TestCase):
         self.assertEqual(coverage.reusable_prefix(full[:384], swa[:384]), 0)
         self.assertEqual(coverage.swa.numel(), 2048)
 
+    def test_late_swa_dependency_halo_preserves_the_final_window(self):
+        # A legal causal SWA can select the first position in its window.
+        # This recurrence exposes the full dependency radius without relying
+        # on any implementation of the NPU attention operator.
+        window, layers = 128, 19
+        halo = window + layers * (window - 1)
+        initial = torch.arange(4096, dtype=torch.float64)[:, None] / 4096
+
+        def layer(x):
+            oldest = torch.cat((x[:1].expand(window - 1, -1), x[:1 - window]))
+            return x + oldest * 0.5
+
+        full, bounded, too_short = initial, initial[-halo:], initial[-window:]
+        for _ in range(layers):
+            full, bounded, too_short = (layer(x) for x in (full, bounded, too_short))
+            torch.testing.assert_close(full[-window:], bounded[-window:], atol=0, rtol=0)
+        self.assertGreater(float((full[-window:] - too_short).abs().max()), 1)
+
 
 @unittest.skipUnless(os.environ.get("MOE_DSV41_TEST_NPU") == "1", "requires prebuilt kernels and one mapped 910B")
 class CEDNPU(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         import torch_npu  # noqa: F401
+        from moe_ascend_npu.patches.dsv41_attention import DSV41AttentionBackend
         from moe_ascend_npu.patches.dsv41_cache import apply as cache_apply
         from moe_ascend_npu.patches.dsv41_prefill import apply as prefill_apply
-        from moe_ascend_npu.patches.dsv41_attention import DSV41AttentionBackend
         from sglang.srt.configs.model_config import ModelConfig
         from sglang.srt.runtime_context import publish
         from sglang.srt.server_args import ServerArgs
@@ -101,8 +139,12 @@ class CEDNPU(unittest.TestCase):
         publish(cls.args, role="scheduler")
         cls.config = ModelConfig.from_server_args(cls.args).hf_config
         cls.config.max_position_embeddings = 1024
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import DSV4NPUTokenToKVPool
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_req_to_token_pool import DSV4NPUReqToTokenPool
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
+            DSV4NPUTokenToKVPool,
+        )
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_req_to_token_pool import (
+            DSV4NPUReqToTokenPool,
+        )
 
         cls.pool = DSV4NPUTokenToKVPool(
             max_num_reqs=8, num_req_slots=10, swa_size=8192, full_size=8192,
@@ -120,7 +162,7 @@ class CEDNPU(unittest.TestCase):
             cls.requests.req_to_token[req] = ((torch.arange(1048576, device="npu") + (req - 1) * 1024) % 8192 + 128)
         cls.backend = DSV41AttentionBackend(SimpleNamespace(
             model_config=SimpleNamespace(hf_config=cls.config, context_len=1048576),
-            server_args=SimpleNamespace(max_running_requests=8, chunked_prefill_size=8192, speculative_dspark_block_size=5),
+            server_args=SimpleNamespace(tp_size=8, attn_dp_size=8, max_running_requests=8, chunked_prefill_size=8192, speculative_dspark_block_size=5),
             token_to_kv_pool=cls.pool, req_to_token_pool=cls.requests, device="npu:0"))
 
     @classmethod
@@ -128,8 +170,61 @@ class CEDNPU(unittest.TestCase):
         torch.npu.synchronize()
         cls.backend.runtime.close()
 
+    def test_tp_prefill_padding_has_private_state(self):
+        from sglang.srt.layers.dp_attention import DpPaddingMode
+
+        from deepseek_v4_1_kernels.ops import CompressorState, ProjectedCompressor
+
+        backend = self.backend
+        for tp, counts in ((2, [13]), (4, [13]), (4, [129]), (4, [127, 130])):
+            for request in range(1, 9):
+                backend.clear_request_state(request)
+            fb = self.batch(counts)
+            real = sum(counts)
+            rows = (real + tp - 1) // tp * tp
+            pad = rows - real
+            fb.input_ids = torch.nn.functional.pad(fb.input_ids, (0, pad))
+            fb.positions = torch.nn.functional.pad(fb.positions, (0, pad))
+            fb.out_cache_loc = torch.nn.functional.pad(fb.out_cache_loc, (0, pad))
+            fb.extend_num_tokens = rows
+            fb.dp_padding_mode = DpPaddingMode.SUM_LEN
+            backend.init_forward_metadata(fb)
+            meta, tail = backend.forward_metadata, backend.tail_forward_metadata
+            self.assertEqual(meta.batch, len(counts) + 1)
+            self.assertEqual(meta.cu[-1].item(), rows)
+            self.assertEqual(meta.lengths[-1].item(), 0)
+            self.assertEqual(meta.accepted[-1].item(), 0)
+            self.assertEqual(meta.starts[-1].item(), 0)
+            self.assertTrue(bool((meta.full_slots[real:] == -1).all()))
+            self.assertTrue(bool((meta.swa_slots[real:] == -1).all()))
+            self.assertEqual(tail.accepted[-1].item(), 0)
+            self.assertEqual(tail.starts[-1].item(), 0)
+            state = CompressorState.allocate(
+                backend.pool.num_req_slots + backend.batch_capacity + 1
+            )
+            source = ProjectedCompressor(2, torch.ones(512, device="npu"), state)
+            prepared = source.prepare(
+                torch.randn(rows, 512, device="npu"),
+                torch.randn(rows, 512, device="npu"),
+                meta.cu,
+                meta.requests,
+            )
+            positions, _, status = source.commit(prepared, meta.accepted)
+            self.assertTrue(bool((status == 0).all()))
+            self.assertTrue(bool((positions[real:] == -1).all()))
+            self.assertEqual(state.committed_lengths[meta.requests[-1]].item(), 0)
+            self.assertTrue(bool((state.pending[meta.requests[-1]] == 0).all()))
+            torch.testing.assert_close(
+                state.committed_lengths[meta.requests[:-1].long()].cpu(),
+                torch.tensor(counts, dtype=torch.int64),
+            )
+
+
     def batch(self, counts, prefixes=None):
-        from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+        from sglang.srt.model_executor.forward_batch_info import (
+            ForwardBatch,
+            ForwardMode,
+        )
 
         prefixes = [0] * len(counts) if prefixes is None else prefixes
         lengths = [p + n for p, n in zip(prefixes, counts)]
@@ -146,7 +241,7 @@ class CEDNPU(unittest.TestCase):
         )
 
     def test_metadata_state_and_failure_restore(self):
-        from sglang.srt.models.deepseek_v4_mhc import HcState, HcNormed, HcPending
+        from sglang.srt.models.deepseek_v4_mhc import HcNormed, HcPending, HcState
 
         backend = self.backend
         for counts in ([1], [6], [127], [128], [129], [257], [8192], [129, 6, 0, 257]):
@@ -156,14 +251,15 @@ class CEDNPU(unittest.TestCase):
             expected, floors, cu = [], [], [0]
             start = 0
             for n in counts:
-                expected.extend(range(start + max(0, n - 128), start + n))
-                floors.extend(range(1, min(n, 128) + 1))
-                cu.append(cu[-1] + min(n, 128))
+                window = backend.ced_window
+                expected.extend(range(start + max(0, n - window), start + n))
+                floors.extend([0] * n if n <= window else range(1, window + 1))
+                cu.append(cu[-1] + min(n, window))
                 start += n
             torch.testing.assert_close(tail.late_layer_tail.token_indices.cpu(), torch.tensor(expected))
             torch.testing.assert_close(tail.cu[:len(cu)].cpu(), torch.tensor(cu, dtype=torch.int32))
             torch.testing.assert_close(tail.window[:len(expected), 0].cpu(), torch.tensor(floors, dtype=torch.int32))
-            self.assertLessEqual(tail.rows, 1024)
+            self.assertLessEqual(tail.rows, backend.ced_window * len(counts))
             torch.testing.assert_close(tail.lengths.cpu(), full.lengths.cpu())
             torch.testing.assert_close(tail.cmp_lengths[1].cpu(), full.cmp_lengths[1].cpu())
             original_fields = {name: getattr(fb, name) for name in ("input_ids", "positions", "out_cache_loc", "extend_seq_lens_cpu")}
@@ -214,8 +310,11 @@ class CEDNPU(unittest.TestCase):
             self.assertEqual(int(tail.lengths[0].cpu()), prefix + 6)
 
     def test_forward_exception_invalidates_and_restores(self):
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            forward_context,
+        )
         from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
-        from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 
         backend = self.backend
         fb = self.batch([129])
@@ -226,7 +325,7 @@ class CEDNPU(unittest.TestCase):
 
         def fail_after_write(ids, batch, embeds):
             backend.enter_late_layer_tail(batch)
-            backend.store_cache(layer_id=21, swa_k=torch.ones(128, 512, device="npu", dtype=torch.bfloat16), forward_batch=batch)
+            backend.store_cache(layer_id=21, swa_k=torch.ones(backend.forward_metadata.rows, 512, device="npu", dtype=torch.bfloat16), forward_batch=batch)
             raise RuntimeError("injected failure after a partial tail store")
 
         model = SimpleNamespace(
@@ -243,7 +342,11 @@ class CEDNPU(unittest.TestCase):
         backend.init_forward_metadata(fb)
 
     def test_prompt_readers_and_draft_alignment(self):
-        from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode, CaptureHiddenMode
+        from sglang.srt.model_executor.forward_batch_info import (
+            CaptureHiddenMode,
+            ForwardBatch,
+            ForwardMode,
+        )
         from sglang.srt.models.deepseek_v4 import DeepseekV4Model
         from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
 
@@ -266,9 +369,13 @@ class CEDNPU(unittest.TestCase):
     def test_swa_floor_and_late_qli_sources(self):
         from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Indexer
         from sglang.srt.runtime_context import get_parallel
+
         from deepseek_v4_1_kernels.tests.references.attention import attention_oracle
-        from deepseek_v4_1_kernels.tests.references.position_quant import q_reference, rope_reference
-        from deepseek_v4_1_kernels.tests.references.qli import oracle, compare
+        from deepseek_v4_1_kernels.tests.references.position_quant import (
+            q_reference,
+            rope_reference,
+        )
+        from deepseek_v4_1_kernels.tests.references.qli import compare, oracle
 
         torch.manual_seed(749)
         backend = self.backend
@@ -302,8 +409,8 @@ class CEDNPU(unittest.TestCase):
             tail.cu[:3].cpu(), tail.lengths[:2].cpu(), tail.cmp_lengths[1][:2].cpu(),
             tail.residual[1][:2].cpu(), tail.window[:count].cpu(), sinks.cpu()], token_indices=selected)
         torch.testing.assert_close(result.cpu()[selected], expected, atol=.008, rtol=.02)
-        self.assertEqual(int(tail.window[0, 0].cpu()), 1)
-        self.assertEqual(int(tail.window[128, 0].cpu()), 1)
+        self.assertEqual(int(tail.window[0, 0].cpu()), 0)
+        self.assertEqual(int(tail.window[128, 0].cpu()), 0)
 
         angle = torch.arange(1024).float()[:, None] * torch.linspace(.001, .03, 32)[None, :]
         cos, sin = angle.cos(), angle.sin()
@@ -336,25 +443,29 @@ class CEDNPU(unittest.TestCase):
         backend.exit_late_layer_tail(saved, fb)
 
     def test_real_layer_loop_and_vision_routing_rows(self):
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            forward_context,
+        )
         from sglang.srt.models.deepseek_v4 import DeepseekV4Model, _scatter_tail_rows
         from sglang.srt.models.deepseek_v4_mhc import HcState
-        from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
         from sglang.srt.runtime_context import get_parallel
 
-        fb = self.batch([257, 6])
+        count = self.backend.ced_window + 129
+        fb = self.batch([count, 6])
         # Already prepared multimodal routing IDs: selection must neither hash
         # them again nor discard an image marker in the second request's tail.
         fb.input_ids[-2] = self.config.image_token_id
         self.backend.init_forward_metadata(fb)
         rows = self.backend.tail_forward_metadata.late_layer_tail
-        expected_rows = list(range(129, 257)) + list(range(257, 263))
+        expected_rows = list(range(129, count)) + list(range(count, count + 6))
         ids = fb.input_ids.clone()
-        residual = torch.arange(263, device="npu", dtype=torch.bfloat16)[:, None, None].expand(-1, 4, 16).contiguous()
+        residual = torch.arange(count + 6, device="npu", dtype=torch.bfloat16)[:, None, None].expand(-1, 4, 16).contiguous()
         seen = []
 
         def layer(number):
             def run(*, state, positions, input_ids, forward_batch, input_ids_global):
-                expected = expected_rows if model.late_layer_start is not None and number >= 21 else list(range(263))
+                expected = expected_rows if model.late_layer_start is not None and number >= 21 else list(range(count + 6))
                 torch.testing.assert_close(input_ids.cpu(), ids.cpu()[expected], atol=0, rtol=0)
                 self.assertEqual(state.residual.shape[0], len(expected))
                 self.assertEqual(positions.numel(), len(expected))
@@ -381,13 +492,13 @@ class CEDNPU(unittest.TestCase):
                     model, fb.positions, residual, fb, ids, ids, True, aux)
             self.assertEqual(seen, list(range(40)))
             self.assertEqual(model.late_layer_start, 21)
-            selected = expected_rows if policy == "ced" else list(range(263))
+            selected = expected_rows if policy == "ced" else list(range(count + 6))
             torch.testing.assert_close(result.cpu(), residual.cpu()[selected], atol=0, rtol=0)
             for hidden in aux:
                 torch.testing.assert_close(hidden.cpu(), residual.cpu()[selected].mean(1), atol=0, rtol=0)
             if policy == "ced":
                 self.assertIs(tail, rows)
-                scattered = _scatter_tail_rows(tail, result, 263).cpu()
+                scattered = _scatter_tail_rows(tail, result, count + 6).cpu()
                 torch.testing.assert_close(scattered[expected_rows], result.cpu(), atol=0, rtol=0)
                 self.assertEqual(torch.count_nonzero(scattered[:129]), 0)
             else:
@@ -395,12 +506,18 @@ class CEDNPU(unittest.TestCase):
             self.assertIsNone(self.backend._tail_saved)
 
     def test_radix_split_rechecks_physical_window(self):
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_allocator import DSV4NPUTokenToKVPoolAllocator
-        from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams, MatchPrefixParams
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_allocator import (
+            DSV4NPUTokenToKVPoolAllocator,
+        )
+        from sglang.srt.mem_cache.base_prefix_cache import (
+            EvictParams,
+            InsertParams,
+            MatchPrefixParams,
+        )
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.radix_cache import RadixKey
-        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
         from sglang.srt.mem_cache.unified_cache.components import ComponentType
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
         allocator = DSV4NPUTokenToKVPoolAllocator(
             size=8192, size_swa=8192, page_size=128, dtype=torch.bfloat16,
@@ -436,14 +553,20 @@ class CEDNPU(unittest.TestCase):
 
     def test_request_checkpoint_preserves_private_window(self):
         from array import array
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_allocator import DSV4NPUTokenToKVPoolAllocator
-        from sglang.srt.managers.schedule_batch import Req, FINISH_LENGTH
-        from sglang.srt.sampling.sampling_params import SamplingParams
-        from sglang.srt.mem_cache.base_prefix_cache import EvictParams, MatchPrefixParams
+
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_allocator import (
+            DSV4NPUTokenToKVPoolAllocator,
+        )
+        from sglang.srt.managers.schedule_batch import FINISH_LENGTH, Req
+        from sglang.srt.mem_cache.base_prefix_cache import (
+            EvictParams,
+            MatchPrefixParams,
+        )
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.radix_cache import RadixKey
-        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
         from sglang.srt.mem_cache.unified_cache.components import ComponentType
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+        from sglang.srt.sampling.sampling_params import SamplingParams
 
         allocator = DSV4NPUTokenToKVPoolAllocator(size=8192, size_swa=8192, page_size=128,
             dtype=torch.bfloat16, device="npu:0", kvcache=self.pool, need_sort=False)
@@ -491,7 +614,7 @@ class CEDNPU(unittest.TestCase):
             full_only = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", range(511)))))
             self.assertEqual(full_only.device_prefix_len, 0)
             self.assertIsNone(full_only.swa_branching_seqlen)
-            repeated, repeated_slots = request("repeated", list(range(512)))
+            repeated, _repeated_slots = request("repeated", list(range(512)))
             repeated.swa_branching_seqlen = full_only.swa_branching_seqlen
             cache.checkpoint(repeated, up_to=512)
             repeated.finished_reason = FINISH_LENGTH(8)
@@ -563,15 +686,19 @@ class CEDNPU(unittest.TestCase):
 
     def test_checkpoint_mhc_mqa_tail_and_router(self):
         """Real 20/21 mHC + layer-21 Q/K/attention/output + router weights."""
-        from safetensors import safe_open
         from moe_ascend_npu.patches.dsv41_mhc import cache_norm_weight
         from moe_ascend_npu.patches.dsv41_weights import prepare_weights
+        from safetensors import safe_open
         from sglang.srt.layers.layernorm import RMSNorm
-        from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            forward_context,
+        )
         from sglang.srt.model_loader.utils import set_default_torch_dtype
-        from sglang.srt.models.deepseek_v4 import MQALayer
         from sglang.srt.models import deepseek_v4_mhc as mhc
+        from sglang.srt.models.deepseek_v4 import MQALayer
         from sglang.srt.runtime_context import get_parallel
+
         from deepseek_v4_1_kernels.ops import Router
 
         index = json.loads((MODEL / "model.safetensors.index.json").read_text())["weight_map"]
@@ -597,9 +724,9 @@ class CEDNPU(unittest.TestCase):
 
         previous, attn_hc, ffn_hc = hc(20, "ffn"), hc(21, "attn"), hc(21, "ffn")
         with get_parallel().override(tp_size=1, tp_rank=0, tp_group=None, attn_tp_size=1,
-                                    attn_tp_rank=0, attn_tp_group=None):
-            with torch.device("npu"), set_default_torch_dtype(torch.bfloat16):
-                layer = MQALayer(self.config, 21, quant_config=None)
+                                    attn_tp_rank=0, attn_tp_group=None), \
+             torch.device("npu"), set_default_torch_dtype(torch.bfloat16):
+            layer = MQALayer(self.config, 21, quant_config=None)
         for key in ("wq_a", "wq_b", "wkv", "wo_a", "wo_b"):
             value = dense("layers.21.attn." + key)
             if layer.fuse_wqa_wkv and key in ("wq_a", "wkv"):
@@ -648,16 +775,17 @@ class CEDNPU(unittest.TestCase):
 
 def server_cases(url, report_path, policy="ced", chunk_size=32768):
     import importlib.util
-    import time
     import math
+    import time
     import urllib.error
     import urllib.request
     from concurrent.futures import ThreadPoolExecutor
-    from datetime import datetime, timezone
+    from datetime import datetime
+
     from transformers import AutoTokenizer
 
     ced = policy == "ced"
-    report = {"timestamp_utc": datetime.now(timezone.utc).isoformat(), "url": url,
+    report = {"timestamp_utc": datetime.now(UTC).isoformat(), "url": url,
               "policy": f"CED {'enabled' if ced else 'disabled'}, encoder replay disabled; no off-policy numerical equivalence assertion",
               "cases": [], "status": "running"}
 
@@ -791,6 +919,7 @@ def server_cases(url, report_path, policy="ced", chunk_size=32768):
 
         import base64
         import io
+
         from PIL import Image
 
         warmup_png = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAACXBIWXMAAA7EAAAOxAGVKw4bAAAAbUlEQVRYhe3VsQ2AMAxE0Y/lIgNQULD/OqyCMgCihCKSG4yRuKuiNH6JLsoEbMACOGBcua9HOR7Y6w6swBwMy0qLTpkeI77qdEBpBFAHBBDAGH8WrwJKI4AAegUCfAKgEgpQDvh3CR3oQCuav58qlAw73kKCSgAAAABJRU5ErkJggg=="

@@ -26,11 +26,17 @@ def _empty_attention(kernel, q, out):
     return out
 
 
+def _head_geometry(heads):
+    if heads not in (16, 32, 64):
+        raise ValueError("V4.1 attention requires 16, 32 or 64 local heads (TP4/2/1)")
+    return {"H": heads, "BM": heads, "VR": min(16, heads // 2)}
+
+
 class WindowAttention:
     """BF16 causal C0/SWA128, FP32 sink/statistics, shared KV, TND queries."""
 
-    def __init__(self, runtime=None):
-        self.kernel = swa_mla.compile(runtime=runtime)
+    def __init__(self, runtime=None, *, heads=64):
+        self.kernel = swa_mla.compile(runtime=runtime, **_head_geometry(heads))
 
     def bind(
         self,
@@ -90,11 +96,12 @@ class SparseAttention:
     compressed inputs; all thirteen source tensors remain explicit.
     """
 
-    def __init__(self, runtime=None, *, ratio=1, window_reuse=False):
+    def __init__(self, runtime=None, *, ratio=1, window_reuse=False, heads=64):
         if ratio not in {1, 2}:
             raise ValueError("compressed attention ratio must be 1 or 2")
         self.kernel = sparse_mla.compile(
-            runtime=runtime, RATIO=ratio, DTYPE="bf16", WINDOW_RING=window_reuse
+            runtime=runtime, RATIO=ratio, DTYPE="bf16", WINDOW_RING=window_reuse,
+            **_head_geometry(heads),
         )
         self.window_reuse = window_reuse
 
