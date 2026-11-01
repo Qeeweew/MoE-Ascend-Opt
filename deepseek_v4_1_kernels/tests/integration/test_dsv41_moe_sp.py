@@ -1,4 +1,4 @@
-"""Eight physical NPUs: MoE-local SP, compact prefill and stable Graph replay.
+"""Eight NPUs: isolated draft attention TP2, MoE EP8 and stable Graph replay.
 
 Synthetic, rank-dependent expert contributions have an exact independent
 reference. No model weights are loaded and no profiler is used.
@@ -93,6 +93,60 @@ def worker(rank, directory):
     )
     run = deepseek_v4.DeepseekV4DecoderLayer._run_moe_ffn_dp_sync
     records = []
+
+    # Instantiate the real draft projection. Its weights use attention TP,
+    # while the model retains full TP8 for MoE. Independent DP requests must
+    # never enter one another's attention sum, in eager or Graph replay.
+    from copy import copy
+
+    from moe_ascend_npu.patches.dsv41_draft import apply as apply_draft
+    from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.models.deepseek_v4_dspark import DSparkAttention
+
+    previous = os.environ.get("MOE_DSV41_910B")
+    os.environ["MOE_DSV41_910B"] = "1"
+    apply_draft()
+    if previous is None:
+        del os.environ["MOE_DSV41_910B"]
+    else:
+        os.environ["MOE_DSV41_910B"] = previous
+    config = copy(ModelConfig.from_server_args(args).hf_text_config)
+    # Small weights exercise the actual constructor and collective dispatch.
+    config.hidden_size, config.num_attention_heads = 32, 4
+    config.q_lora_rank, config.o_lora_rank, config.o_groups = 16, 16, 2
+    config.head_dim, config.qk_rope_head_dim = 64, 32
+    config.max_position_embeddings = 128
+    attention = DSparkAttention(config, layer_id=0)
+    projection = attention.wo_b
+    projection.weight.data = torch.ones_like(
+        projection.weight, dtype=torch.bfloat16, device=device
+    )
+    width = projection.input_size_per_partition
+    projection_input = torch.full(
+        (5, width), rank + 1, dtype=torch.bfloat16, device=device
+    )
+    expected_projection = torch.full(
+        (5, 32), width * (4 * dp + 3), dtype=torch.bfloat16
+    )
+    torch.testing.assert_close(
+        projection(projection_input)[0].cpu(), expected_projection, rtol=0, atol=0
+    )
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        projection(projection_input)
+    stream.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=stream):
+        projection_output = projection(projection_input)[0]
+    for changed_dp in (0, 2, 3):
+        factor = 2 if dp == changed_dp else 1
+        projection_input.fill_((rank + 1) * factor)
+        graph.replay()
+        torch.testing.assert_close(
+            projection_output.cpu(), expected_projection * factor, rtol=0, atol=0
+        )
+    records.append(dict(draft_attention_tp2=True, independent_dp=True, graph=True))
 
     def configure(counts, mode, stride=None):
         nonlocal source, batch, local_live, global_live

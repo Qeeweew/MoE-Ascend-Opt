@@ -280,9 +280,19 @@ def apply():
     if getattr(cls.load_weights, "_dsv41_native_draft", False):
         return
     original_load = cls.load_weights
+    original_attention_init = attn.__init__
     original_attention = attn.forward
     original_inject = cls.write_target_hidden_kv
     original_config = ModelConfig._config_draft_model
+
+    @wraps(original_attention_init)
+    def attention_init(self, *args, **kwargs):
+        original_attention_init(self, *args, **kwargs)
+        if self.is_dsv41:
+            # Weight partitioning and reduction select their groups separately.
+            # The draft backbone retains EP8; attention must sum only its TP2
+            # replicas, never mix the independent requests in other DP groups.
+            self.wo_b.use_dp_attention_reduce = True
 
     @wraps(original_config)
     def draft_config(config):
@@ -393,6 +403,7 @@ def apply():
     cls.uses_own_vocab_modules = False
     cls.load_weights = load
     cls.write_target_hidden_kv = inject
+    attn.__init__ = attention_init
     attn.forward = forward
     logger.info(
         "V4.1 DSpark native mtp loader and BF16 noncausal draft backend installed"
