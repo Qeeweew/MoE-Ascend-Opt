@@ -52,7 +52,8 @@ def run(
     global_rows = rows * parallel.attn_dp_size
     if geometry.get_global_dp_buffer_len() != global_rows:
         raise ValueError("MoE SP requires equal padded DP token segments")
-    output = workspace("scatter", local, rows)
+    # This is a model output; a later MoE call must not overwrite it.
+    output = torch.empty_like(local)
     if rows == 0:
         return output
 

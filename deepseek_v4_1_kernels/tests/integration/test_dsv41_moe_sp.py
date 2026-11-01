@@ -171,6 +171,17 @@ def worker(rank, directory):
             dict(mode="MAX_LEN", rows=rows, eager=True, old_and_new_exact=True)
         )
 
+    # Returned model outputs remain live across subsequent MoE calls.
+    expected = configure([6] * 4, DpPaddingMode.MAX_LEN, stride=6)
+    os.environ["MOE_DSV41_MOE_SP"] = "1"
+    first = invoke()
+    source.mul_(2)
+    second = invoke()
+    torch.testing.assert_close(first.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(second.cpu(), expected * 2, rtol=0, atol=0)
+    assert first.data_ptr() != second.data_ptr()
+    records.append(dict(mode="MAX_LEN", independent_model_outputs=True))
+
     # Replay changes real counts and poison padding, without changing the
     # captured collective sizes, addresses or host branch decisions.
     expected = configure([6] * 4, DpPaddingMode.MAX_LEN, stride=6)
