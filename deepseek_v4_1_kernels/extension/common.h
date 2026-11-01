@@ -12,8 +12,13 @@ inline void acl_check(aclError code, const char *operation) {
     TORCH_CHECK(code == ACL_SUCCESS, operation, " failed: ACL ", code);
 }
 inline void record(const at::Tensor &tensor, const c10_npu::NPUStream &stream) {
-    if (tensor.device().type() == c10::DeviceType::PrivateUse1 && tensor.numel())
+    if (tensor.device().type() == c10::DeviceType::PrivateUse1 && tensor.numel()) {
         c10_npu::NPUCachingAllocator::recordStream(tensor.storage().data_ptr(), stream);
+        // The allocator erases only on the allocation stream. Keep every
+        // foreign-stream use, including HCCL's independent records.
+        if (stream == c10_npu::getCurrentNPUStream(tensor.device().index()))
+            c10_npu::NPUCachingAllocator::eraseStream(tensor.storage().data_ptr(), stream);
+    }
 }
 void register_native(torch::Library &);
 void register_host_memory(torch::Library &);

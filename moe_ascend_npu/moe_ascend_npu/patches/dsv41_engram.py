@@ -248,13 +248,6 @@ def apply():
     # table parameters. This module has no other parameters or child modules.
     embedding._apply = lambda self, fn, recurse=True: self
     embedding._dsv41_host_patched = True
-    original_engram_init = module.Engram.__init__
-
-    def engram_init(self, *args, **kwargs):
-        original_engram_init(self, *args, **kwargs)
-        self.wkv._dsv41_output_role = "engram_kv"
-
-    module.Engram.__init__ = engram_init
     hasher = module.EngramHasher
     original_init_history, original_forward = hasher.init_history, hasher.forward
     original_commit = hasher.commit_after_verify
@@ -281,7 +274,6 @@ def apply():
         if eps != 1e-20 or clamp_value != 1e-6:
             raise ValueError("910B V4.1 Engram gate requires eps=1e-20, clamp=1e-6")
         active = torch.ones(x.shape[0], device=x.device, dtype=torch.int32)
-        from moe_ascend_npu.patches.dsv41_mhc import output_buffer
 
         return _ops(str(x.device)).gate(
             x.contiguous(),
@@ -289,7 +281,6 @@ def apply():
             q_weight.contiguous(),
             k_weight.contiguous(),
             active,
-            out=output_buffer(x),
         )
 
     module.engram_gate = gate

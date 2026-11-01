@@ -46,6 +46,7 @@ def run(
     output.parent.mkdir(parents=True, exist_ok=True)
     output.with_suffix(".health.txt").write_text(health)
     from ascendflow import load_kernel
+    from deepseek_v4_1_kernels.ops.w8a8 import fold_weight_scales_
     from deepseek_v4_1_kernels.tests.references.w8a8 import (
         grouped_reference,
         quantize_group,
@@ -75,11 +76,11 @@ def run(
         json.loads(identity_path.read_text()) if identity_path.exists() else {}
     )
     parameters = build_identity.get("parameters", {})
-    scale_multiplier = parameters.get("ACTIVATION_SCALE_MULTIPLIER", 1.0)
     bridge_slots = parameters.get("BRIDGE_SLOTS", 2)
     ac = torch.randn(m, k, dtype=torch.bfloat16)
     wc = torch.randint(-127, 128, (n, k), dtype=torch.int8)
     swc = (torch.rand(k // group_size, n) * 0.001 + 0.0001).half()
+    fold_weight_scales_(swc, group_size)
     a = ac.npu()
     q = torch.empty((m, k), dtype=torch.int8, device="npu:0")
     sa = torch.empty((k // group_size, m), dtype=torch.float16, device="npu:0")
@@ -104,7 +105,7 @@ def run(
     torch.npu.synchronize()
     rows = torch.linspace(0, m - 1, min(8, m)).long().unique()
     cols = torch.linspace(0, n - 1, 17).long().unique()
-    qref, sref = quantize_group(ac[rows], group_size, scale_multiplier=scale_multiplier)
+    qref, sref = quantize_group(ac[rows], group_size)
     qactual = q[rows.npu()].cpu()
     sactual = sa[:, rows.npu()].cpu()
     if not torch.equal(qref, qactual) or not torch.equal(sref, sactual):
@@ -119,7 +120,6 @@ def run(
         fix_partial=True,
         fp16_coefficient=True,
         group_size=group_size,
-        activation_scale_multiplier=scale_multiplier,
     )
     exact_scale_ref = grouped_reference(
         qref,
@@ -128,7 +128,6 @@ def run(
         swc[:, cols],
         dtype=torch.float64,
         group_size=group_size,
-        activation_scale_multiplier=scale_multiplier,
     )
     fix_only_ref = grouped_reference(
         qref,
@@ -138,7 +137,6 @@ def run(
         fix_partial=True,
         dtype=torch.float64,
         group_size=group_size,
-        activation_scale_multiplier=scale_multiplier,
     )
     coefficient_ref = grouped_reference(
         qref,
@@ -149,7 +147,6 @@ def run(
         fp16_coefficient=True,
         dtype=torch.float64,
         group_size=group_size,
-        activation_scale_multiplier=scale_multiplier,
     )
     actual = c[rows.npu()][:, cols.npu()].cpu()
     torch.testing.assert_close(actual.float(), ref.float(), rtol=0.008, atol=1e-4)
@@ -249,8 +246,8 @@ def run(
         k=k,
         weight_layout=layout,
         scale_dtype="float16",
+        weight_scale_encoding="raw_weight_scale * (G/2)",
         group_size=group_size,
-        activation_scale_multiplier=scale_multiplier,
         bridge_slots=bridge_slots,
         implementation=build_identity.get("implementation", "legacy"),
         build_identity=build_identity,

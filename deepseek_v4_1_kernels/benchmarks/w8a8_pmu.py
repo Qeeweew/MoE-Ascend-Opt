@@ -19,7 +19,7 @@ from pathlib import Path
 def summarize(directory):
     """Keep raw counter names/units; summarize all AICs and both AIV lanes."""
     reports = []
-    for basic in sorted(Path(directory).rglob("OpBasicInfo.csv")):
+    for basic in sorted(Path(directory).rglob("OpBasicInfo*.csv")):
         tables = {}
         for file in sorted(basic.parent.glob("*.csv")):
             if file == basic:
@@ -89,6 +89,7 @@ def run(directory, *, physical, output, calls=8):
     import torch
     import torch_npu
     from ascendflow import TorchRuntime, load_kernel
+    from deepseek_v4_1_kernels.ops.w8a8 import fold_weight_scales_
 
     torch.set_num_threads(4)
     torch.manual_seed(128)
@@ -111,6 +112,7 @@ def run(directory, *, physical, output, calls=8):
         sw = torch.full(
             (k // group_size, n), 0.0009765625, dtype=torch.float16, device="npu:0"
         )
+        fold_weight_scales_(sw, group_size)
         out = torch.empty((m, n), dtype=torch.bfloat16, device="npu:0")
         invoke = mm.bind(q, w, sa, sw, out)
         for _ in range(calls):
@@ -135,11 +137,7 @@ def run(directory, *, physical, output, calls=8):
         identity = Path(directory) / "identity.json"
         if identity.exists():
             report["build_identity"] = json.loads(identity.read_text())
-        report["activation_scale_multiplier"] = (
-            report.get("build_identity", {})
-            .get("parameters", {})
-            .get("ACTIVATION_SCALE_MULTIPLIER", 1.0)
-        )
+
         (output / "workload.json").write_text(json.dumps(report, indent=2) + "\n")
     print(f"profiled W8A8 M={m} N={n} K={k}, {calls} calls", flush=True)
 

@@ -119,6 +119,8 @@ Graph正确性由独立operator与integration测试验证。
   各卡读取远端 shard，更新主机行后同一 Graph replay。
 - `integration.test_resident_tp8`：八物理卡，真实 layer 0 前六专家的 TP8
   checkpoint 分片、NPU repack、GMM、HCCL 和更新 DP 计数的 Graph。
+- `integration.test_dsv41_moe_sp`：八物理卡，Attention DP4/TP2 + MoE EP8 的
+  独立数值参考、shared expert 单次累加、紧凑 prefill 和动态有效行 Graph replay。
 
 多卡入口直接以完整模块名执行，参数见 `--help`；通用单卡 runner 不负责多卡映射。
 部署与范围见[八卡指南](../../docs/deepseek_v41_dp8_tp8.md)。

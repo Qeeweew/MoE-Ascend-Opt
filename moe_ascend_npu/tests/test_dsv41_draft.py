@@ -6,18 +6,34 @@ three-stage real MXFP4 checkpoint/Graph test (several GiB of CPU weights).
 
 import json
 import os
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
-import unittest
 
 import torch
 
 
 class DraftReplayMetadataTest(unittest.TestCase):
+    def test_tp2_sink_uses_local_head_count(self):
+        from sglang.srt.models.deepseek_v4_dspark import DSparkAttention
+
+        for rank in (0, 1):
+            layer = SimpleNamespace(
+                attn_tp_size=2, attn_tp_rank=rank, n_local_heads=32, n_heads=64,
+                attn_sink=torch.arange(64, dtype=torch.float32), _attn_sink_local=None,
+            )
+            sink = DSparkAttention._local_attn_sink(layer, kernel_num_heads=32)
+            torch.testing.assert_close(sink, torch.arange(32, dtype=torch.float32) + rank * 32)
+
     def test_actual_replay_view_padded_requests_and_raw_cache_locations(self):
         from moe_ascend_npu.patches.dsv41_draft import DSV41DraftBackend
-        from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
-        from sglang.srt.model_executor.runner.decode_cuda_graph_runner import build_replay_fb_view
+        from sglang.srt.model_executor.forward_batch_info import (
+            ForwardBatch,
+            ForwardMode,
+        )
+        from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+            build_replay_fb_view,
+        )
 
         backend = object.__new__(DSV41DraftBackend)
         backend.capacity, backend.window_capacity, backend.max_seq = 8, 256, 1024
@@ -109,7 +125,10 @@ class DSparkDraftTest(unittest.TestCase):
 
     @staticmethod
     def batch(runner, count, generation=0):
-        from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+        from sglang.srt.model_executor.forward_batch_info import (
+            ForwardBatch,
+            ForwardMode,
+        )
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         request = torch.arange(1, count + 1, dtype=torch.int32, device="npu")
@@ -127,7 +146,11 @@ class DSparkDraftTest(unittest.TestCase):
     def test_noncausal_window_requests_1_to_8_and_graph(self):
         from moe_ascend_npu.patches.dsv41_draft import DSV41DraftBackend, apply
         from sglang.srt.layers.attention import attention_registry
-        from deepseek_v4_1_kernels.tests.references.draft import oracle_attention, oracle_window
+
+        from deepseek_v4_1_kernels.tests.references.draft import (
+            oracle_attention,
+            oracle_window,
+        )
 
         runner = self.runner()
         apply()
@@ -145,15 +168,16 @@ class DSparkDraftTest(unittest.TestCase):
                 runner.token_to_kv_pool.caches[0].view(-1, 512)[fb.out_cache_loc[4]].fill_(2)
 
                 def execute():
-                    backend.init_forward_metadata_in_graph(fb)
-                    return backend.forward(q, q, q, layer, fb, attn_sink=sinks)
+                    # Replay refreshes fb within this subtest before each call.
+                    backend.init_forward_metadata_in_graph(fb)  # noqa: B023
+                    return backend.forward(q, q, q, layer, fb, attn_sink=sinks)  # noqa: B023
 
                 def verify(result):
                     meta = backend.forward_metadata
                     with torch.device("cpu"):
                         window, visible = oracle_window(runner.token_to_kv_pool.caches[0].cpu(),
                             meta.table.cpu(), meta.cu.cpu(), meta.lengths.cpu(), 256)
-                        expected = oracle_attention(q.cpu(), window, meta.cu.cpu(), visible, sinks.cpu())
+                        expected = oracle_attention(q.cpu(), window, meta.cu.cpu(), visible, sinks.cpu())  # noqa: B023
                     torch.testing.assert_close(result.cpu().float(), expected.float(), rtol=0.02, atol=0.005)
 
                 result = execute()
@@ -179,7 +203,9 @@ class DSparkDraftTest(unittest.TestCase):
     def test_padded_replay_scatter_and_attention_graph(self):
         from moe_ascend_npu.patches.dsv41_draft import DSV41DraftBackend
         from sglang.srt.model_executor.forward_batch_info import ForwardMode
-        from sglang.srt.model_executor.runner.decode_cuda_graph_runner import build_replay_fb_view
+        from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+            build_replay_fb_view,
+        )
 
         runner = self.runner()
         backend = DSV41DraftBackend(runner)
@@ -237,16 +263,20 @@ class DSparkDraftTest(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("MOE_DSV41_TEST_DRAFT_CHECKPOINT") == "1", "loads all three real E128 CPU draft stages")
     def test_actual_three_stage_checkpoint_and_graph(self):
         import sys
-        from safetensors import safe_open
-        from sglang.srt.server_args import ServerArgs
-        from sglang.srt.configs.model_config import ModelConfig
-        from sglang.srt.runtime_context import publish, get_parallel
-        from sglang.srt.model_loader.utils import set_default_torch_dtype
-        from sglang.srt.model_loader.loader import DefaultModelLoader
-        from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+
         from moe_ascend_npu.patches import apply_patches
         from moe_ascend_npu.patches.dsv41_draft import DSV41DraftBackend
+        from safetensors import safe_open
+        from sglang.srt.configs.model_config import ModelConfig
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            forward_context,
+        )
+        from sglang.srt.model_loader.loader import DefaultModelLoader
+        from sglang.srt.model_loader.utils import set_default_torch_dtype
         from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
+        from sglang.srt.runtime_context import get_parallel, publish
+        from sglang.srt.server_args import ServerArgs
 
         root = Path(__file__).resolve().parents[2]
         native = Path(os.environ.get("NANOVLLM_LIBRARY_DIR", root / "Int8-gemm/build/repack_parallel2/lib"))
@@ -281,12 +311,12 @@ class DSparkDraftTest(unittest.TestCase):
             def weights():
                 for shard in sorted({index[key] for key in keys}):
                     with safe_open(model_path / shard, framework="pt", device="cpu") as source:
-                        for key in source.keys():
+                        for key in source.keys():  # noqa: SIM118 -- safe_open is not an iterable mapping
                             if key.startswith("mtp."):
                                 yield key, source.get_tensor(key)
 
-            from moe_ascend_npu.patches.mxfp4_offload import stream_experts_enabled
             from moe_ascend_npu.patches.dsv41_checkpoint import ExpertCheckpoint
+            from moe_ascend_npu.patches.mxfp4_offload import stream_experts_enabled
             model.load_weights(ExpertCheckpoint(model_path, draft=True) if stream_experts_enabled() else weights())
             DefaultModelLoader.postprocess_weights(model, torch.device("npu:0"))
             for stage in model.stages:

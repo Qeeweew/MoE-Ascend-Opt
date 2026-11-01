@@ -10,9 +10,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[3]
 
 
-@pytest.mark.parametrize("dp", [8, 4, 2])
+@pytest.mark.parametrize("dp,ep,dspark", [(8, 1, 0), (4, 1, 0), (2, 1, 0), (8, 8, 1), (4, 8, 1)])
 @pytest.mark.parametrize("requests", [64, 65, 512])
-def test_attention_topology_graph_capacity(tmp_path, dp, requests):
+def test_attention_topology_graph_capacity(tmp_path, dp, ep, dspark, requests):
     environment = tmp_path / "cann.sh"
     environment.write_text("")
     library = tmp_path / "libdsv41_kernels.so"
@@ -28,6 +28,8 @@ def test_attention_topology_graph_capacity(tmp_path, dp, requests):
         DSV41_PYTHON=str(recorder),
         DSV41_NATIVE_DIR=str(tmp_path),
         DSV41_ATTN_DP_SIZE=str(dp),
+        DSV41_MOE_EP_SIZE=str(ep),
+        DSV41_ENABLE_DSPARK=str(dspark),
         DSV41_MAX_RUNNING_REQUESTS=str(requests),
     )
     # Do not inherit a manual tuning override into this default-policy test.
@@ -45,8 +47,8 @@ def test_attention_topology_graph_capacity(tmp_path, dp, requests):
         ("--tp-size", 8),
         ("--attn-dp-size", dp),
         ("--dp-size", 1),
-        ("--ep-size", 1),
-        ("--chunked-prefill-size", 4096 * dp),
+        ("--ep-size", ep),
+        ("--chunked-prefill-size", 8192 * dp),
     ):
         assert command[command.index(flag) + 1] == str(value)
     start = command.index("--cuda-graph-bs-decode") + 1
@@ -56,4 +58,8 @@ def test_attention_topology_graph_capacity(tmp_path, dp, requests):
     assert min(buckets) == tp and all(x % tp == 0 for x in buckets)
     assert max(buckets) >= (requests + dp - 1) // dp
     assert "--disable-cuda-graph" not in command
-    assert "--speculative-algorithm" not in command
+    if dspark:
+        assert command[command.index("--speculative-algorithm") + 1] == "DSPARK"
+        assert "--enable-dp-lm-head" in command
+    else:
+        assert "--speculative-algorithm" not in command

@@ -13,51 +13,112 @@ from deepseek_v4_1_kernels.config import V41
 from moe_ascend_npu.patches.dsv41_weights import enabled
 
 logger = logging.getLogger(__name__)
-_reuse_outputs = ContextVar("dsv41_mhc_prefill_outputs", default=False)
-_projection_backend = ContextVar("dsv41_prefill_projection_backend", default=None)
+_prefill_fusions = ContextVar("dsv41_prefill_fusions", default=None)
 
 
 @contextmanager
-def reuse_prefill_outputs(enabled, backend=None):
-    """Serial model prefill may recycle state after each sublayer consumes it."""
-    token = _reuse_outputs.set(enabled)
-    owner = _projection_backend.set(backend if enabled else None)
+def prefill_fusions(enabled):
+    """Enable prefill fusions; tensors keep independent output storage."""
+    token = _prefill_fusions.set({} if enabled else None)
     try:
         yield
     finally:
-        _reuse_outputs.reset(token)
-        _projection_backend.reset(owner)
+        _prefill_fusions.reset(token)
 
 
-def prefill_outputs_enabled():
-    return _reuse_outputs.get()
+def prefill_fusions_enabled():
+    return _prefill_fusions.get() is not None
 
 
-def projection_output(role, rows, columns):
-    """Reuse Q after attention and attention output after wo_a consumes it."""
-    backend = _projection_backend.get()
-    if backend is None:
-        return None
-    meta = backend.forward_metadata
-    storage = meta.attention_out if role == "wo_b" else meta.query
-    if storage.shape[0] != rows or storage.numel() < rows * columns:
-        raise ValueError("prefill projection scratch does not match attention rows")
-    return storage.view(-1)[: rows * columns].view(rows, columns)
+def prefill_fusion_state():
+    return _prefill_fusions.get()
 
 
-def output_buffer(residual, *, normalized=False):
-    if not _reuse_outputs.get():
-        return None
-    from moe_ascend_npu.patches.dsv41_dp_buffers import row_buffer
+def _head_input(model, residual):
+    if (
+        enabled()
+        and model.config.model_type == "deepseek_v41"
+        and residual.device.type == "npu"
+    ):
+        return residual
+    return residual.float()
 
-    rows, device = residual.shape[0], residual.device
-    stream = torch.npu.current_stream(device).npu_stream
-    width = V41.hidden if normalized else V41.mhc_width
-    role = "mhc_norm" if normalized else "mhc_state_0"
-    output = row_buffer(role, device, stream, width).get(rows)
-    if not normalized and output.data_ptr() == residual.data_ptr():
-        output = row_buffer("mhc_state_1", device, stream, width).get(rows)
-    return output if normalized else output.view(rows, 4, V41.hidden)
+
+def _head_combine(model, residual, pre, mult, dtype):
+    from sglang.kernels.ops.layernorm.mhc import hc_combine
+
+    if prefill_fusions_enabled() and residual.device.type == "npu":
+        # Fuse collapse and normalization, preserving the BF16 handoff.
+        residual = residual.view(-1, mult, V41.hidden)
+        return operator().combine(
+            residual,
+            pre,
+            _norm_weight(model.norm),
+        )
+    return hc_combine(residual, pre, mult, dtype)
+
+
+def _head_norm(model, value):
+    if prefill_fusions_enabled() and value.device.type == "npu":
+        return value
+    return model.norm(value)
+
+
+def _head_forward(original, *, fuse_norm=False):
+    """Use the qualified BF16 head and fuse its prefill normalization."""
+    import ast
+    import inspect
+    import textwrap
+
+    original = inspect.unwrap(original)
+    source, first_line = inspect.getsourcelines(original)
+    tree = ast.parse(textwrap.dedent("".join(source)))
+    casts = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "hc_combine"
+        and node.args
+        and isinstance(node.args[0], ast.Call)
+        and isinstance(node.args[0].func, ast.Attribute)
+        and node.args[0].func.attr == "float"
+        and not node.args[0].args
+        and not node.args[0].keywords
+    ]
+    if len(casts) != 1:
+        raise RuntimeError("V4.1 head cast changed; review the upstream forward")
+    casts[0].args[0] = ast.Call(
+        func=ast.Name(id="_dsv41_head_input", ctx=ast.Load()),
+        args=[ast.Name(id="self", ctx=ast.Load()), casts[0].args[0].func.value],
+        keywords=[],
+    )
+    if fuse_norm:
+        casts[0].func = ast.Name(id="_dsv41_head_combine", ctx=ast.Load())
+        casts[0].args.insert(0, ast.Name(id="self", ctx=ast.Load()))
+        norms = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "norm"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "self"
+        ]
+        if len(norms) != 1:
+            raise RuntimeError("V4.1 head norm changed; review the upstream forward")
+        norms[0].func = ast.Name(id="_dsv41_head_norm", ctx=ast.Load())
+        norms[0].args.insert(0, ast.Name(id="self", ctx=ast.Load()))
+    ast.fix_missing_locations(tree)
+    ast.increment_lineno(tree, first_line - 1)
+    namespace = dict(
+        original.__globals__,
+        _dsv41_head_input=_head_input,
+        _dsv41_head_combine=_head_combine,
+        _dsv41_head_norm=_head_norm,
+    )
+    exec(compile(tree, inspect.getfile(original), "exec"), namespace)  # noqa: S102
+    return namespace[original.__name__]
 
 
 @cache
@@ -107,7 +168,7 @@ def apply():
     if not enabled():
         return
     from sglang.kernels.ops.layernorm import mhc as kernel_mhc
-    from sglang.srt.models import deepseek_v4
+    from sglang.srt.models import deepseek_v4, deepseek_v4_dspark
     from sglang.srt.models import deepseek_v4_mhc as mhc
 
     if getattr(mhc._mix_stats_impl, "_moe_dsv41_mhc", False):
@@ -122,6 +183,10 @@ def apply():
     original_refresh = deepseek_v4.DeepseekV4DecoderLayer.refresh_mhc_norm_weight_cache
     original_head_collapse = kernel_mhc.hc_combine
     original_broadcast = kernel_mhc.hc_broadcast
+    head_forward = _head_forward(deepseek_v4.DeepseekV4Model.forward, fuse_norm=True)
+    draft_head_forward = _head_forward(
+        deepseek_v4_dspark.DeepseekV4ForCausalLMDSpark.forward
+    )
 
     @wraps(original_stats)
     def stats(hc, x):
@@ -141,8 +206,9 @@ def apply():
         if quantized is not None:
             raise ValueError("V4.1/910B mHC does not produce FP8 activations")
         return operator().combine(
-            residual.contiguous(), state.pre, _norm_weight(hc.norm),
-            out=output_buffer(residual, normalized=True),
+            residual.contiguous(),
+            state.pre,
+            _norm_weight(hc.norm),
         )
 
     @wraps(original_post)
@@ -155,7 +221,6 @@ def apply():
             residual.contiguous(),
             post_mix.contiguous(),
             comb.contiguous(),
-            out=output_buffer(residual),
         )
 
     def fused_post_runner(original):
@@ -216,8 +281,6 @@ def apply():
                 post_mix.contiguous(),
                 comb.contiguous(),
                 _norm_weight(next.norm),
-                updated=output_buffer(residual),
-                out=output_buffer(residual, normalized=True),
             )
             return mhc.HcState(updated, pre, mhc.HcNormed(normalized))
         return original_post_fusion(hc, y, residual, coefficients, next)
@@ -267,6 +330,8 @@ def apply():
     mhc.run_moe_post = fused_post_runner(original_moe_post)
     mhc.make_boundary = boundary
     deepseek_v4.DeepseekV4DecoderLayer.refresh_mhc_norm_weight_cache = refresh
+    deepseek_v4.DeepseekV4Model.forward = head_forward
+    deepseek_v4_dspark.DeepseekV4ForCausalLMDSpark.forward = draft_head_forward
     kernel_mhc.hc_combine = head_collapse
     kernel_mhc.hc_broadcast = broadcast
     logger.info(

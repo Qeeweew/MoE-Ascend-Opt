@@ -42,9 +42,23 @@ def main():
     from sglang.srt.speculative.spec_tp_sync import SpecTpSync
 
     records = []
+    from sglang.kernels.ops.speculative.dspark.dspark_accept import _row_argmax
+
+    # Real verification crosses 64 logits rows at local batch 11. Cover its
+    # former CUDA dispatch boundary, first-index ties, NaN and infinities.
+    fixture = torch.full((8, 65537), -10.0)
+    fixture[0, 7] = fixture[0, 65536] = 20
+    fixture[1].fill_(float("-inf"))
+    fixture[2, 65536] = float("inf")
+    fixture[3, 13] = fixture[3, 65536] = float("nan")
+    fixture[4, 19] = float("nan")
+    fixture[4, 20] = float("inf")
+    logits = fixture.npu()
+    torch.testing.assert_close(_row_argmax(logits, fused=True).cpu(), fixture.argmax(-1), rtol=0, atol=0)
+    records.append({"kind": "argmax_ties_nonfinite", "status": "passed"})
     gamma, width, vocab = 5, 6, 129280
     sync = SpecTpSync(SimpleNamespace(world_size=1))
-    for rows in range(1, 9):
+    for rows in (*range(1, 9), 16, 33, 64):
         backend = CommitRecorder(rows)
         runner = SimpleNamespace(
             attn_backend=backend,

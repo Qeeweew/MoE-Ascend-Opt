@@ -23,8 +23,7 @@ def main():
     import torch
     import torch_npu
     from ascendflow import TorchRuntime
-
-    from deepseek_v4_1_kernels.ops.w8a8 import W8A8Group
+    from deepseek_v4_1_kernels.ops.w8a8 import W8A8Group, fold_weight_scales_
     from deepseek_v4_1_kernels.tests.references.w8a8 import (
         grouped_reference,
         quantize_group,
@@ -36,7 +35,7 @@ def main():
     torch.npu.config.allow_internal_format = True
     args.output.parent.mkdir(parents=True, exist_ok=True)
     cases = []
-    # Both scale compensation forms, both layouts, row/column tile boundaries.
+    # Both layouts, group sizes, row/column tile boundaries.
     for g in (128, 256):
         for m in (1, 6, 33, 65, 127, 128, 129, 257, 2049):
             cases.append(
@@ -47,34 +46,34 @@ def main():
                     5 * g,
                     g,
                     "NZ" if m % 2 else "linear",
-                    g / 2 if m % 2 else 1,
                 )
             )
     for m in (128, 129, 257):
         for groups in (1, 3, 9):
-            cases.append((m, 1, 128, groups * 256, 256, "NZ", 128))
+            cases.append((m, 1, 128, groups * 256, 256, "NZ"))
     batched_start = len(cases)
     for batches in (1, 3, 8, 21):
         for m in (6, 128, 129):
-            cases.append((m, batches, 256, 1280, 256, "linear", 128))
+            cases.append((m, batches, 256, 1280, 256, "linear"))
     cases += [
-        (128, 3, 128, 1280, 256, "NZ", 128),
-        (2048, 8, 256, 1280, 256, "linear", 128),
+        (128, 3, 128, 1280, 256, "NZ"),
+        (2048, 8, 256, 1280, 256, "linear"),
     ]
     batched_end = len(cases)
     cases += [
-        (32769, 1, 128, 256, 256, "NZ", 128),
-        (4096, 1, 4096, 1280, 256, "NZ", 128),
-        (4096, 1, 4096, 2304, 256, "linear", 1),
+        (32769, 1, 128, 256, 256, "NZ"),
+        (4096, 1, 4096, 1280, 256, "NZ"),
+        (4096, 1, 4096, 2304, 256, "linear"),
     ]
     records = []
     with TorchRuntime() as runtime:
-        for index, (m, b, n, k, g, layout, multiplier) in enumerate(cases):
+        for index, (m, b, n, k, g, layout) in enumerate(cases):
             batched = batched_start <= index < batched_end
             shape = (m, b, k) if batched else (m, k)
             ac = torch.randn(shape, dtype=torch.bfloat16)
             wc = torch.randint(-128, 128, (b * n, k), dtype=torch.int8)
             swc = (torch.rand((k // g, b * n)) * 0.002 + 0.0001).half()
+            fold_weight_scales_(swc, g)
             x, w, sw = ac.npu(), wc.npu(), swc.npu()
             if layout == "NZ":
                 w = torch_npu.npu_format_cast(w, 29)
@@ -86,7 +85,6 @@ def main():
                 runtime=runtime,
                 group_size=g,
                 weight_layout=layout,
-                activation_scale_multiplier=multiplier,
             )
             bound = op.bind(x, w, sw, out=output)
             stream = torch.npu.Stream()
@@ -115,7 +113,7 @@ def main():
                     graph.replay()
                 stream.synchronize()
                 sample = ac[rows].reshape(len(rows) * b, k)
-                qr, sr = quantize_group(sample, g, scale_multiplier=multiplier)
+                qr, sr = quantize_group(sample, g)
                 qr = qr.view(len(rows), b, k).permute(1, 0, 2).contiguous()
                 sr = sr.view(k // g, len(rows), b).permute(2, 0, 1).contiguous()
                 q = (
@@ -138,7 +136,6 @@ def main():
                         sr[batch],
                         swc[:, batch * n + columns],
                         group_size=g,
-                        activation_scale_multiplier=multiplier,
                         fix_partial=True,
                         fp16_coefficient=True,
                     )
@@ -158,7 +155,6 @@ def main():
                 K=k,
                 group_size=g,
                 layout=layout,
-                multiplier=multiplier,
                 batched=batched,
                 independent_reference=True,
                 canaries=True,
@@ -172,7 +168,12 @@ def main():
         # Exact fixtures distinguish FP32 cross-group accumulation from FP16,
         # and exercise (-128)*(-128) without overflowing the FP16 FIX bridge.
         for g in (128, 256):
-            for kind in ("fp32_accumulation", "int8_minimum"):
+            for kind in (
+                "fp32_accumulation",
+                "int8_minimum",
+                "small_scale_product",
+                "large_activation_scale",
+            ):
                 m, n = 128, 128
                 k = 8192 if kind == "fp32_accumulation" else g
                 x = torch.zeros((m, k), dtype=torch.bfloat16, device="npu")
@@ -185,11 +186,15 @@ def main():
                     wc[:, g::g] = 8 if g == 128 else 16
                     expected = 1032 if g == 128 else 516
                 else:
-                    qc.fill_(-128)
-                    wc.fill_(-128)
-                    expected = 32768
+                    qc.fill_(-128 if kind == "int8_minimum" else 1)
+                    wc.fill_(-128 if kind == "int8_minimum" else 1)
+                    expected = {
+                        "int8_minimum": 32768,
+                        "small_scale_product": 2**-23,
+                        "large_activation_scale": g * 2,
+                    }[kind]
                 w = torch_npu.npu_format_cast(wc.npu(), 29)
-                sw = torch.ones((k // g, n), dtype=torch.float16, device="npu")
+                sw = torch.full((k // g, n), g // 2, dtype=torch.float16, device="npu")
                 guard = torch.full(
                     (m * n + 64,), -77, dtype=torch.bfloat16, device="npu"
                 )
@@ -198,11 +203,21 @@ def main():
                     runtime=runtime,
                     group_size=g,
                     weight_layout="NZ",
-                    activation_scale_multiplier=g / 2,
                 )
                 bound = op.bind(x, w, sw, out=output)
                 bound.quantized_input.copy_(qc)
-                bound.input_scales.fill_(1)
+                bound.input_scales.fill_(
+                    {
+                        "small_scale_product": 2**-12,
+                        "large_activation_scale": 2048,
+                    }.get(kind, 2 / g)
+                )
+                sw.fill_(
+                    {
+                        "small_scale_product": 2**-12,
+                        "large_activation_scale": (g // 2) * 2**-10,
+                    }.get(kind, g // 2)
+                )
                 stream = torch.npu.Stream()
                 stream.wait_stream(torch.npu.current_stream())
                 with torch.npu.stream(stream):
@@ -214,7 +229,7 @@ def main():
                 for changed in (False, True):
                     with torch.npu.stream(stream):
                         if changed:
-                            if kind == "fp32_accumulation":
+                            if kind != "int8_minimum":
                                 bound.quantized_input.neg_()
                                 expected = -expected
                             else:

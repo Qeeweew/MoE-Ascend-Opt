@@ -128,63 +128,33 @@ def test_collective_buffer_reuses_rows_and_preserves_captured_generations():
     assert torch.all(graph == 11)
 
 
-def test_mhc_prefill_state_uses_two_disjoint_buffers_and_restores_scope():
-    from types import SimpleNamespace
-
-    from moe_ascend_npu.patches.dsv41_mhc import output_buffer, reuse_prefill_outputs
-
-    residual = torch.zeros((17, 4, 5120), dtype=torch.bfloat16)
-    assert output_buffer(residual) is None
-
-    pointers = set()
-    with patch.object(torch.npu, "current_stream", return_value=SimpleNamespace(npu_stream=-17)), \
-         patch.object(torch.npu, "is_current_stream_capturing", return_value=False), \
-         pytest.raises(ValueError, match="restore"), reuse_prefill_outputs(True):
-        for _ in range(10):
-            updated = output_buffer(residual)
-            assert updated.data_ptr() != residual.data_ptr()
-            updated.copy_(residual).add_(1)
-            pointers.add(updated.data_ptr())
-            residual = updated
-        normalized = output_buffer(residual, normalized=True)
-        assert normalized.shape == (17, 5120)
-        assert normalized.data_ptr() not in pointers
-        assert len(pointers) == 2
-        assert torch.all(residual == 10)
-        raise ValueError("restore")
-    assert output_buffer(residual) is None
-
-
-def test_projection_arena_follows_full_and_tail_metadata_lifetimes():
-    from types import SimpleNamespace
-
+def test_prefill_fusion_scope_restores_state_without_output_pool():
     from moe_ascend_npu.patches.dsv41_mhc import (
-        projection_output,
-        reuse_prefill_outputs,
+        prefill_fusion_state,
+        prefill_fusions,
+        prefill_fusions_enabled,
     )
+    assert not prefill_fusions_enabled()
+    with pytest.raises(ValueError, match="restore"), prefill_fusions(True):
+        first = prefill_fusion_state()
+        first["aux"] = object()
+        with prefill_fusions(True):
+            assert prefill_fusion_state() is not first
+            assert not prefill_fusion_state()
+        assert prefill_fusion_state() is first
+        raise ValueError("restore")
+    assert prefill_fusion_state() is None
 
-    def metadata(rows):
-        return SimpleNamespace(
-            query=torch.empty(rows, 64, 512, dtype=torch.bfloat16),
-            attention_out=torch.empty(rows, 64, 512, dtype=torch.bfloat16),
-        )
 
-    full, tail = metadata(17), metadata(7)
-    backend = SimpleNamespace(forward_metadata=full)
-    assert projection_output("wo_a", 17, 8192) is None
-    with reuse_prefill_outputs(True, backend):
-        a = projection_output("wo_a", 17, 8192)
-        b = projection_output("wo_b", 17, 5120)
-        assert a.data_ptr() == full.query.data_ptr()
-        assert b.data_ptr() == full.attention_out.data_ptr()
-        assert a.data_ptr() != b.data_ptr()
-        # CED replaces metadata within the same serial forward scope.
-        backend.forward_metadata = tail
-        kv = projection_output("engram_kv", 7, 5 * 5120)
-        assert kv.data_ptr() == tail.query.data_ptr()
-        assert kv.data_ptr() != a.data_ptr()
-        with pytest.raises(ValueError, match="attention rows"):
-            projection_output("wo_b", 17, 5120)
-        with pytest.raises(ValueError, match="attention rows"):
-            projection_output("engram_kv", 7, 65536)
-    assert projection_output("wo_b", 7, 5120) is None
+def test_w8a8_projection_outputs_are_independently_owned():
+    from types import SimpleNamespace
+
+    from moe_ascend_npu.patches.dsv41_w8a8 import W8A8LinearMethod
+    method = SimpleNamespace(k=256, n=25600,
+        apply_into=lambda layer, x, out, bias: out.fill_(7))
+    x = torch.zeros(6, 256, dtype=torch.bfloat16)
+    output = W8A8LinearMethod.apply(method, object(), x)
+    again = W8A8LinearMethod.apply(method, object(), x)
+    again.fill_(9)
+    assert output.shape == (6, 25600) and torch.all(output == 7)
+    assert output.data_ptr() != again.data_ptr()

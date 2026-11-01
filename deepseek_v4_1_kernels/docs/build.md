@@ -85,8 +85,7 @@ from deepseek_v4_1_kernels.ops import RMSNorm, W8A8Group
 norm = RMSNorm(dimension=5120)  # JIT与磁盘缓存
 run_norm = norm.bind(x_bf16, gamma_bf16, out=y_bf16)
 
-linear = W8A8Group(group_size=256, weight_layout="NZ",
-                   activation_scale_multiplier=128)
+linear = W8A8Group(group_size=256, weight_layout="NZ")
 run_linear = linear.bind(x_bf16, weight_int8_nz, scales_fp16, out=output_bf16)
 run_norm()
 run_linear()  # 在将要捕获的stream上预热

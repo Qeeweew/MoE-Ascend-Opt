@@ -12,11 +12,11 @@ def main():
         or len(set(physical)) != 8
         or not all(p.isdigit() for p in physical)
     ):
-        raise SystemExit("DP8/TP8 needs exactly eight distinct visible physical NPUs")
-    attn_dp = int(os.environ.get("DSV41_ATTN_DP_SIZE", "8"))
+        raise SystemExit("V4.1 launch requires eight distinct visible physical NPUs")
+    attn_dp = int(os.environ.get("DSV41_ATTN_DP_SIZE", "4"))
     if attn_dp not in (2, 4, 8):
         raise SystemExit("DSV41_ATTN_DP_SIZE must be 8, 4 or 2")
-    moe_ep = int(os.environ.get("DSV41_MOE_EP_SIZE", "1"))
+    moe_ep = int(os.environ.get("DSV41_MOE_EP_SIZE", "8"))
     if moe_ep not in (1, 2, 4, 8):
         raise SystemExit("DSV41_MOE_EP_SIZE must be 1, 2, 4 or 8")
     from deepseek_v4_1_kernels.paths import native_library_path

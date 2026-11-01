@@ -13,7 +13,6 @@ def w8a8_policy(
     k,
     weight_layout="linear",
     group_size=128,
-    activation_scale_multiplier=1.0,
 ):
     """Select the qualified geometry; tuning experiments are kept out of this API."""
     if group_size not in {128, 256}:
@@ -27,11 +26,6 @@ def w8a8_policy(
         raise ValueError(
             "positive M, group-aligned K, N multiple of 128 and linear/NZ layout required"
         )
-    activation_scale_multiplier = float(activation_scale_multiplier)
-    if not math.isfinite(activation_scale_multiplier) or not (
-        1.0 <= activation_scale_multiplier <= group_size / 2
-    ):
-        raise ValueError("activation_scale_multiplier must be finite and in [1,G/2]")
     # Reuse a 256x256 macro tile when its whole-device wave stays occupied.
     # K only needs to be group-aligned; it does not select another algorithm.
     cube_groups = 20
@@ -65,7 +59,6 @@ def w8a8_policy(
         C0_SLOTS=2,
         B0_SLOTS=min(2, 65536 // (group_size * bn)),
         GROUP_SIZE=group_size,
-        ACTIVATION_SCALE_MULTIPLIER=activation_scale_multiplier,
         BRIDGE_SLOTS=4 if tiled else 2,
         IMPLEMENTATION="tiled" if tiled else "blocked",
     )
@@ -89,7 +82,7 @@ class PreparedW8A8:
 
 
 class W8A8Group:
-    """Prepare quantization and GEMM specializations once at bind()."""
+    """Bind raw activation scales and weight scales pre-folded by G/2."""
 
     def __init__(
         self,
@@ -97,14 +90,13 @@ class W8A8Group:
         runtime=None,
         group_size=128,
         weight_layout="linear",
-        activation_scale_multiplier=1.0,
     ):
         self.runtime = runtime
         self.group_size = group_size
         self.weight_layout = weight_layout
-        self.activation_scale_multiplier = activation_scale_multiplier
 
     def bind(self, activation, weight, weight_scales, *, out=None, scratch=None):
+        """Bind BF16 input, INT8 weights, and pre-folded FP16 weight scales."""
         import torch
 
         batched = activation.ndim == 3
@@ -125,14 +117,15 @@ class W8A8Group:
             k=k,
             group_size=self.group_size,
             weight_layout=self.weight_layout,
-            activation_scale_multiplier=self.activation_scale_multiplier,
         )
         p.pop("M")
         if weight_scales.dtype != torch.float16 or tuple(weight_scales.shape) != (
             k // self.group_size,
             batches * n,
         ):
-            raise ValueError(f"weight scales must be FP16 [K/{self.group_size},B*N]")
+            raise ValueError(
+                f"weight scales must be folded FP16 [K/{self.group_size},B*N]"
+            )
         from deepseek_v4_1_kernels.ascendflow_ops.w8a8 import (
             quantize_bf16_batched,
             quantize_bf16_group,
@@ -146,7 +139,6 @@ class W8A8Group:
             K=k,
             ROWS=8192 // self.group_size,
             GROUP_SIZE=self.group_size,
-            ACTIVATION_SCALE_MULTIPLIER=self.activation_scale_multiplier,
         )
         if batched:
             quant_parameters["BATCHES"] = p["BATCHES"] = batches
@@ -178,10 +170,31 @@ class W8A8Group:
         return PreparedW8A8(activation, q, scale, out, quant, gemm)
 
 
+def fold_weight_scales_(scales, group_size=128):
+    """Fold FIX compensation into FP16 [K/G,N] weight scales once at startup.
+
+    Activation quantization always produces raw scales. Only weight scales
+    pass through this in-place conversion, before binding or Graph capture.
+    """
+    import torch
+
+    if (
+        group_size not in {128, 256}
+        or scales.ndim != 2
+        or scales.dtype != torch.float16
+    ):
+        raise ValueError("FP16 [K/G,N] scales and group128/256 required")
+    scales.mul_(group_size // 2)
+    if not torch.isfinite(scales).all().item():
+        raise ValueError("folded weight scales must be finite FP16")
+    return scales
+
+
 def quantize_weight_group(weight, group_size=128):
     """Offline symmetric quantization; preserve FP16 scale before INT8 RNE.
 
-    Returns contiguous INT8 [N,K] and FP16 scales [K/group_size,N].
+    Quantize using the raw FP16 scale, then fold G/2 into the returned weight
+    scales. Returns INT8 [N,K] and folded FP16 scales [K/group_size,N].
     This startup helper is excluded from steady-state inference timings.
     """
     import torch
@@ -194,10 +207,9 @@ def quantize_weight_group(weight, group_size=128):
     if (
         not torch.isfinite(values).all().item()
         or not torch.isfinite(scale).all().item()
-        or (scale > 65504 / (group_size // 2)).any().item()
     ):
-        raise ValueError(
-            "finite weights and representable compensated FP16 scales required"
-        )
+        raise ValueError("finite weights and representable FP16 scales required")
     q = (values / scale.float()[..., None]).round().clamp(-127, 127).to(torch.int8)
-    return q.reshape(n, k).contiguous(), scale.T.contiguous()
+    return q.reshape(n, k).contiguous(), fold_weight_scales_(
+        scale.T.contiguous(), group_size
+    )

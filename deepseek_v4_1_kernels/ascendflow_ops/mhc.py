@@ -392,8 +392,46 @@ def mhc_post(
 
 
 @jit(disjoint_external=True)
+def mhc_mean_packed(
+    Residual: N.Tensor((M, 4, D), N.bf16),
+    Packed: N.Tensor((M, 3 * D), N.bf16, access="read_write", write_disjoint=True),
+    M: N.i64,
+    Column: N.i64,
+    D: N.constexpr,
+    GROUPS: N.constexpr = 40,
+):
+    """Four-stream mean directly into one DSpark capture column."""
+    TILE = 1280
+    with N.Kernel(GROUPS, kind="vector") as group:
+        assert D % TILE == 0
+        raw = N.alloc_ub((4, TILE), N.bf16, slots=2)
+        packed = N.alloc_ub((TILE,), N.bf16, slots=2)
+        total = N.alloc_ub((TILE,), N.f32)
+        value = N.alloc_ub((TILE,), N.f32)
+        for task in N.Pipelined(
+            N.ceildiv(N.max(0, M * (D // TILE) - group), GROUPS),
+            issue_order=("store", "load", "compute"),
+        ):
+            job = group + task * GROUPS
+            row = job // (D // TILE)
+            start = (job % (D // TILE)) * TILE
+            with N.Stage(0, name="load"):
+                streams = N.copy(Residual[row, :, start : start + TILE], raw.at(task))
+            with N.Stage(1, name="compute"):
+                N.cast(streams[0, :], out=total)
+                for stream in N.unroll(3):
+                    N.cast(streams[stream + 1, :], out=value)
+                    N.add(total, value, out=total)
+                N.mul(total, 0.25, out=total)
+                mean = N.cast(total, out=packed.at(task))
+            with N.Stage(2, name="store"):
+                offset = Column * D + start
+                N.copy(mean, Packed[row, offset : offset + TILE])
+
+
+@jit(disjoint_external=True)
 def mhc_collapse(
-    Residual: N.Tensor((M, 4, D), N.f32),
+    Residual: N.Tensor((M, 4, D), N.bf16),
     PreviousPre: N.Tensor((M, 4), N.f32),
     Out: N.Tensor((M, D), N.bf16, access="write", write_disjoint=True),
     M: N.i64,
@@ -402,19 +440,20 @@ def mhc_collapse(
 ):
     """SGLang's final head boundary, before the separate model RMSNorm.
 
-    The upstream caller explicitly converts the flattened BF16 stream state
-    to FP32.  Consume that representation directly and round only the collapsed
-    rows; this keeps the head separate without copying the whole model loop.
+    Load the BF16 stream state directly, accumulate in FP32 in UB, and round
+    only the collapsed rows. No full-size FP32 residual is materialized in HBM.
     """
     with N.Kernel(GROUPS, kind="vector") as group:
         assert D > 0 and D % 512 == 0
+        packed = N.alloc_ub((4, D), N.bf16)
         streams = N.alloc_ub((4, D), N.f32)
         total = N.alloc_ub((D,), N.f32)
         work = N.alloc_ub((D,), N.f32)
         rounded = N.alloc_ub((D,), N.bf16)
         for task in N.serial(N.ceildiv(N.max(0, M - group), GROUPS)):
             row = group + task * GROUPS
-            N.copy(Residual[row, :, :], streams)
+            N.copy(Residual[row, :, :], packed)
+            N.cast(packed, out=streams)
             first = N.load_scalar(PreviousPre[row, 0:1])
             N.mul(streams[0, :], first, out=total)
             for stream in N.serial(1, 4):

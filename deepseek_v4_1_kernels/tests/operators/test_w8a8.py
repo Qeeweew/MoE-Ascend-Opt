@@ -13,8 +13,11 @@ import torch_npu
 
 
 def qualify_batched(args):
-    from deepseek_v4_1_kernels.ops.w8a8 import W8A8Group
-    from deepseek_v4_1_kernels.tests.references.w8a8 import grouped_reference, quantize_group
+    from deepseek_v4_1_kernels.ops.w8a8 import W8A8Group, fold_weight_scales_
+    from deepseek_v4_1_kernels.tests.references.w8a8 import (
+        grouped_reference,
+        quantize_group,
+    )
 
     torch.npu.set_device(0)
     torch.npu.config.allow_internal_format = True
@@ -24,12 +27,13 @@ def qualify_batched(args):
     ac = torch.randn(m, b, k, dtype=torch.bfloat16)
     wc = torch.randint(-127, 128, (b * n, k), dtype=torch.int8)
     swc = (torch.rand(k // 256, b * n) * .001 + .0001).half()
+    fold_weight_scales_(swc, 256)
     x, w, sw = ac.npu(), wc.npu(), swc.npu()
     if args.layout == "NZ":
         w = torch_npu.npu_format_cast(w, 29)
     backing = torch.full((m * b * n + 32,), -77, dtype=torch.bfloat16, device=x.device)
     out = backing[:m * b * n].view(m, b, n)
-    op = W8A8Group(group_size=256, weight_layout=args.layout, activation_scale_multiplier=128)
+    op = W8A8Group(group_size=256, weight_layout=args.layout)
     call = op.bind(x, w, sw, out=out)
     stream = torch.npu.Stream()
     stream.wait_stream(torch.npu.current_stream())
@@ -49,7 +53,7 @@ def qualify_batched(args):
         with torch.npu.stream(stream):
             graph.replay()
         stream.synchronize()
-        qref, sref = quantize_group(ac.reshape(m * b, k), 256, scale_multiplier=128)
+        qref, sref = quantize_group(ac.reshape(m * b, k), 256)
         qref = qref.view(m, b, k).permute(1, 0, 2).contiguous()
         sref = sref.view(k // 256, m, b).permute(2, 0, 1).contiguous()
         torch.testing.assert_close(call.quantized_input.cpu(), qref, rtol=0, atol=0)
@@ -58,7 +62,7 @@ def qualify_batched(args):
             expected = grouped_reference(
                 qref[batch], wc[batch * n:(batch + 1) * n], sref[batch],
                 swc[:, batch * n:(batch + 1) * n], fix_partial=True,
-                fp16_coefficient=True, group_size=256, activation_scale_multiplier=128,
+                fp16_coefficient=True, group_size=256,
             )
             torch.testing.assert_close(out[:, batch].cpu().float(), expected.float(),
                                        rtol=.01, atol=.005)
@@ -95,7 +99,7 @@ def main():
     if a.directory is None:
         p.error("--directory is required for offline ordinary GEMM qualification")
     from ascendflow import TorchRuntime, load_kernel
-    from deepseek_v4_1_kernels.ops.w8a8 import PreparedW8A8
+    from deepseek_v4_1_kernels.ops.w8a8 import PreparedW8A8, fold_weight_scales_
     from deepseek_v4_1_kernels.tests.references.w8a8 import (
         grouped_reference,
         quantize_group,
@@ -114,7 +118,6 @@ def main():
     group_size = k // specs["AS"]["shape"][0]
     layout = specs["W"]["layout"]
     parameters = json.loads((a.directory / "identity.json").read_text())["parameters"]
-    scale_multiplier = parameters["ACTIVATION_SCALE_MULTIPLIER"]
     quantize = load_kernel(
         a.directory / "quantize/quantize_bf16_group.so",
         "quantize_bf16_group",
@@ -162,12 +165,13 @@ def main():
             swc.fill_(2**-24)
         if case == "unit_weight_scale":
             swc.fill_(1.0)
+        fold_weight_scales_(swc, group_size)
         with torch.npu.stream(stream):
             activation.copy_(ac)
             sw.copy_(swc)
             bound()
         stream.synchronize()
-        qr, sr = quantize_group(ac[rows], group_size, scale_multiplier=scale_multiplier)
+        qr, sr = quantize_group(ac[rows], group_size)
         torch.testing.assert_close(
             bound.quantized_input[rows.npu()].cpu(), qr, rtol=0, atol=0
         )
@@ -182,7 +186,6 @@ def main():
             fix_partial=True,
             fp16_coefficient=True,
             group_size=group_size,
-            activation_scale_multiplier=scale_multiplier,
         )
         actual = out[rows.npu()][:, cols.npu()].cpu()
         torch.testing.assert_close(
@@ -215,7 +218,6 @@ def main():
             k=k,
             layout=layout,
             group_size=group_size,
-            activation_scale_multiplier=scale_multiplier,
             bridge_slots=parameters["BRIDGE_SLOTS"],
             implementation=parameters["IMPLEMENTATION"],
             quantization_exact=True,
@@ -244,8 +246,8 @@ def main():
             special_w = torch_npu.npu_format_cast(special_w, 29)
             assert torch_npu.get_npu_format(special_w) == 29
         bound.quantized_input.copy_(qc)
-        bound.input_scales.fill_(2 / group_size * scale_multiplier)
-        sw.fill_(1)
+        bound.input_scales.fill_(2 / group_size)
+        sw.fill_(group_size // 2)
         exact = mm.bind(bound.quantized_input, special_w, bound.input_scales, sw, out)
         exact()
         torch.npu.synchronize()
@@ -264,9 +266,9 @@ def main():
         print(record, flush=True)
     # Full signed INT8 includes -128; group256 needs FIX 2^-7 here.
     bound.quantized_input.fill_(-128)
-    bound.input_scales.fill_(2 / group_size * scale_multiplier)
+    bound.input_scales.fill_(2 / group_size)
     w.fill_(-128)
-    sw.fill_(1)
+    sw.fill_(group_size // 2)
     signed = mm.bind(bound.quantized_input, w, bound.input_scales, sw, out)
     signed()
     torch.npu.synchronize()

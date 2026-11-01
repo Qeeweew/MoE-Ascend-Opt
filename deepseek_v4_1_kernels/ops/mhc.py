@@ -14,6 +14,7 @@ import torch_npu  # noqa: F401
 from deepseek_v4_1_kernels.ascendflow_ops.mhc import (
     mhc_collapse,
     mhc_combine_norm,
+    mhc_mean_packed,
     mhc_post,
     mhc_post_combine_norm,
     mhc_reduce_stats,
@@ -86,6 +87,7 @@ class MHC:
             runtime=self.runtime, D=V41.hidden
         )
         self.collapse_kernel = mhc_collapse.compile(runtime=self.runtime, D=V41.hidden)
+        self.mean_kernel = mhc_mean_packed.compile(runtime=self.runtime, D=V41.hidden)
         self.stats_kernel = mhc_reduce_stats.compile(
             runtime=self.runtime, D=V41.hidden, RMS_EPS=self.rms_eps
         )
@@ -340,14 +342,26 @@ class MHC:
             )
         return updated, out
 
+    def mean_packed(self, residual, packed, column):
+        """Write one capture, preserving the other two packed columns."""
+        m, device = _residual(residual)
+        if type(column) is not int or column not in (0, 1, 2):
+            raise ValueError("DSpark capture column must be 0, 1 or 2")
+        check_tensor(residual, torch.bfloat16, (m, 4, V41.hidden), device, "residual")
+        check_tensor(packed, torch.bfloat16, (m, 3 * V41.hidden), device, "packed")
+        require_disjoint((packed,), (residual,))
+        if m:
+            self.mean_kernel(Residual=residual, Packed=packed, Column=column)
+        return packed[:, column * V41.hidden : (column + 1) * V41.hidden]
+
     def collapse(self, residual, last_pre, *, out=None):
-        """FP32 upstream head state -> BF16 rows, with its norm left separate."""
+        """BF16 head state -> BF16 rows with FP32 accumulation; norm is separate."""
         if residual.device.type != "npu":
             raise ValueError("head residual must reside on an NPU")
         if residual.ndim == 2 and residual.shape[1] == V41.mhc_width:
             residual = residual.view(-1, 4, V41.hidden)
         m, device = residual.shape[0], residual.device
-        check_tensor(residual, torch.float32, (m, 4, V41.hidden), device, "residual")
+        check_tensor(residual, torch.bfloat16, (m, 4, V41.hidden), device, "residual")
         check_tensor(last_pre, torch.float32, (m, 4), device, "last_pre")
         out = (
             torch.empty((m, V41.hidden), dtype=torch.bfloat16, device=device)

@@ -275,23 +275,7 @@ def apply():
             q_lora, _ = self.wq_a(x)
             kv, _ = self.wkv(x)
         q_lora = self.q_norm(q_lora)
-        from moe_ascend_npu.patches.dsv41_w8a8 import W8A8LinearMethod
-
-        query = getattr(getattr(attn_backend, "forward_metadata", None), "query", None)
-        if (
-            isinstance(self.wq_b.quant_method, W8A8LinearMethod)
-            and query is not None
-            and getattr(forward_batch, "_dsv41_reuse_outputs", False)
-        ):
-            if self.wq_b.gather_output or self.wq_b.bias is not None:
-                raise ValueError("910B Q scratch requires the local bias-free projection")
-            # Q is dead after this layer's attention. Its fixed-address backend
-            # storage can be reused by the next layer on the same stream.
-            q = self.wq_b.quant_method.apply_into(
-                self.wq_b, q_lora, query.view(query.shape[0], -1)
-            )
-        else:
-            q, _ = self.wq_b(q_lora)
+        q, _ = self.wq_b(q_lora)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         # V4.1 Flash sets q_head_norm=False. The upstream arch22 branch
         # unconditionally normalizes here, changing attention logit scales.

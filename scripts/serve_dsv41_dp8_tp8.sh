@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Eight ranks total; attention DP8/TP1 (default), DP4/TP2 or DP2/TP4.
-# Routed MoE supports TP8/EP1 (default) through TP1/EP8, independently of attention DP.
+# Eight ranks: attention DP4/TP2, MoE EP8, BF16 draft DSpark, 1M context.
+# Explicit environment overrides retain the other qualified topologies.
 set -eo pipefail
 DSV41_REPO_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "${DSV41_REPO_ROOT}"
@@ -10,8 +10,9 @@ export ASCEND_DEVICE_ID=0
 export MOE_DSV41_910B=1 MOE_DSV41_NPU_EXPERTS=1 MOE_DSV41_STREAM_EXPERTS=1 MOE_DSV41_W8A8=1
 export SGLANG_SHARED_EXPERT_TP1=1 SGLANG_DP_SHARED_EXPERT_LOCAL=1
 export SGLANG_ENABLE_WAR_BARRIER=1
-# Upstream uses TP8 reduce-scatter at attention DP8; DP4/DP2 retain
-# its all-reduce + local scatter path over the combined MoE TP/EP group.
+# Equal-padded MoE batches use EP8 AG/RS and restore local tokens over TP2.
+export MOE_DSV41_MOE_SP="${MOE_DSV41_MOE_SP:-1}"
+# Other layouts retain the upstream DP8 reduce-scatter or all-reduce path.
 export SGLANG_DP_USE_REDUCE_SCATTER="${SGLANG_DP_USE_REDUCE_SCATTER:-1}"
 # Variable-length collectives in this SGLang build require PyNCCL.
 export SGLANG_DP_USE_GATHERV=0
@@ -23,30 +24,32 @@ export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
 # AscendFlow launches directly on the ACL stream. Inline Torch submission avoids
 # repeatedly draining a separate host queue at each Torch/AscendFlow boundary.
 export TASK_QUEUE_ENABLE="${TASK_QUEUE_ENABLE:-0}"
-export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:False}"
+# Keep physical HBM available for CANN's allocations outside the Torch cache.
+# The KV pool remains bounded separately by max-total-tokens below.
+export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True,per_process_memory_fraction:0.94}"
 export PYTHONPATH="${DSV41_REPO_ROOT}:${DSV41_REPO_ROOT}/moe_ascend_npu:${PYTHONPATH:-}"
 export DSV41_NATIVE_DIR="${DSV41_NATIVE_DIR:-${DSV41_REPO_ROOT}/deepseek_v4_1_kernels/build/sglang_dp8_tp8/native}"
 # Every lazy operator created during this process must resolve the same build.
 export DSV41_NATIVE_DIR="$(dirname -- "$(readlink -e -- "${DSV41_NATIVE_DIR}/libdsv41_kernels.so")")"
 DSV41_PYTHON="${DSV41_PYTHON:-${DSV41_REPO_ROOT}/deepseek_v4_1_kernels/.venv/bin/python}"
-export DSV41_ATTN_DP_SIZE="${DSV41_ATTN_DP_SIZE:-8}"
+export DSV41_ATTN_DP_SIZE="${DSV41_ATTN_DP_SIZE:-4}"
 case "${DSV41_ATTN_DP_SIZE}" in
     8|4|2) ;;
     *) echo "DSV41_ATTN_DP_SIZE must be 8, 4 or 2" >&2; exit 2 ;;
 esac
-export DSV41_MOE_EP_SIZE="${DSV41_MOE_EP_SIZE:-1}"
+export DSV41_MOE_EP_SIZE="${DSV41_MOE_EP_SIZE:-8}"
 case "${DSV41_MOE_EP_SIZE}" in
     1|2|4|8) ;;
     *) echo "DSV41_MOE_EP_SIZE must be 1, 2, 4 or 8" >&2; exit 2 ;;
 esac
 DSV41_ATTN_TP_SIZE=$((8 / DSV41_ATTN_DP_SIZE))
-DSV41_ENABLE_DSPARK="${DSV41_ENABLE_DSPARK:-0}"
+DSV41_ENABLE_DSPARK="${DSV41_ENABLE_DSPARK:-1}"
 DSV41_SPECULATIVE_ARGS=()
 case "${DSV41_ENABLE_DSPARK}" in
     0) ;;
     1)
-        if [[ "${DSV41_ATTN_TP_SIZE}" != 1 ]]; then
-            echo "DSpark MoE draft currently requires attention DP8/TP1" >&2
+        if [[ "${DSV41_ATTN_TP_SIZE}" != 1 && ! ( "${DSV41_ATTN_DP_SIZE}" == 4 && "${DSV41_MOE_EP_SIZE}" == 8 ) ]]; then
+            echo "DSpark requires attention DP8/TP1 or DP4/TP2 with MoE EP8" >&2
             exit 2
         fi
         export SGLANG_RAGGED_VERIFY_MODE="${SGLANG_RAGGED_VERIFY_MODE:-static}"
@@ -65,8 +68,12 @@ for ((batch=DSV41_ATTN_TP_SIZE; batch<=DSV41_GRAPH_MAX; batch+=DSV41_ATTN_TP_SIZ
 done
 "${DSV41_PYTHON}" scripts/check_dsv41_dp8_tp8.py
 if [[ "${1:-}" == --check-only ]]; then exit 0; fi
-# The global budget is divided by attention DP: default to 4096 tokens/rank.
-# For single 16K requests, DSV41_PREFILL_CHUNK_SIZE=65536 gives 8192/rank.
+# The global prefill budget is divided by attention DP. DSpark + EP8 needs
+# headroom for simultaneous DP prefill activations alongside the 1M KV pool.
+DSV41_LOCAL_PREFILL=8192
+if [[ "${DSV41_ENABLE_DSPARK}" == 1 && "${DSV41_ATTN_DP_SIZE}" == 4 && "${DSV41_MOE_EP_SIZE}" == 8 ]]; then
+    DSV41_LOCAL_PREFILL=4096
+fi
 # Decode Graph buckets align to attention TP and cover balanced global concurrency.
 # BF16 shared/draft parameters need a larger static planning budget; the
 # explicit max-total-tokens cap still bounds the allocated KV pool.
@@ -81,8 +88,8 @@ exec "${DSV41_PYTHON}" -m sglang.launch_server \
     "${DSV41_SPECULATIVE_ARGS[@]}" \
     --watchdog-timeout 1800 \
     --max-running-requests "${DSV41_MAX_RUNNING_REQUESTS:-64}" \
-    --chunked-prefill-size "${DSV41_PREFILL_CHUNK_SIZE:-$((4096 * DSV41_ATTN_DP_SIZE))}" \
-    --max-total-tokens "${DSV41_MAX_TOTAL_TOKENS:-262144}" \
-    --context-length "${DSV41_CONTEXT_LENGTH:-65536}" \
-    --mem-fraction-static "${DSV41_MEM_FRACTION_STATIC:-0.90}" \
+    --chunked-prefill-size "${DSV41_PREFILL_CHUNK_SIZE:-$((DSV41_LOCAL_PREFILL * DSV41_ATTN_DP_SIZE))}" \
+    --max-total-tokens "${DSV41_MAX_TOTAL_TOKENS:-1048832}" \
+    --context-length "${DSV41_CONTEXT_LENGTH:-1048576}" \
+    --mem-fraction-static "${DSV41_MEM_FRACTION_STATIC:-0.94}" \
     --host 127.0.0.1 --port "${DSV41_PORT:-31088}" "$@"

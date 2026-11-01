@@ -16,7 +16,7 @@ def test_scales_are_per_output_channel_along_k(group_size):
     quant, scales = quantize_weight_group(weight, group_size)
     assert torch.equal(quant, torch.full_like(quant, 127))
     expected = torch.tensor([[1 / 127, 100 / 127]], dtype=torch.float16)
-    assert torch.equal(scales, expected)
+    assert torch.equal(scales, expected * (group_size // 2))
 
 
 def test_group256_uses_one_scale_across_both_halves():
@@ -35,7 +35,7 @@ def test_group256_uses_one_scale_across_both_halves():
 def test_fix_compensation_handles_negative_128_without_fp16_overflow(group_size):
     quant = torch.full((1, group_size), -128, dtype=torch.int8)
     activation_scale = torch.full((1, 1), 2 / group_size, dtype=torch.float16)
-    weight_scale = torch.ones((1, 1), dtype=torch.float16)
+    weight_scale = torch.full((1, 1), group_size // 2, dtype=torch.float16)
     actual = grouped_reference(
         quant,
         quant,
@@ -43,7 +43,6 @@ def test_fix_compensation_handles_negative_128_without_fp16_overflow(group_size)
         weight_scale,
         group_size=group_size,
         fix_partial=True,
-        fp16_coefficient=True,
     )
     assert actual.item() == 32768
     if group_size == 256:
@@ -51,36 +50,22 @@ def test_fix_compensation_handles_negative_128_without_fp16_overflow(group_size)
 
 
 @pytest.mark.parametrize("group_size", [128, 256])
-def test_absorbing_fix_compensation_preserves_quantized_input_and_result(group_size):
-    generator = torch.Generator().manual_seed(128)
-    x = torch.randn((3, 2 * group_size), generator=generator, dtype=torch.bfloat16)
-    w = torch.randint(
-        -127, 128, (5, 2 * group_size), generator=generator, dtype=torch.int8
-    )
-    sw = torch.full((2, 5), 0.0009765625, dtype=torch.float16)
-    multiplier = group_size / 2
-    q, scales = quantize_group(x, group_size)
-    absorbed_q, absorbed_scales = quantize_group(
-        x, group_size, scale_multiplier=multiplier
-    )
-    assert torch.equal(q, absorbed_q)
-    assert torch.equal(absorbed_scales, scales * multiplier)
-    options = dict(group_size=group_size, fix_partial=True, fp16_coefficient=True)
-    expected = grouped_reference(q, w, scales, sw, **options)
-    actual = grouped_reference(
-        absorbed_q,
-        w,
-        absorbed_scales,
-        sw,
-        activation_scale_multiplier=multiplier,
-        **options,
-    )
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+def test_large_activation_scales_remain_unamplified(group_size):
+    x = torch.full((1, group_size), 278528, dtype=torch.bfloat16)
+    q, scale = quantize_group(x, group_size)
+    assert torch.isfinite(scale).all()
+    assert scale.item() == torch.tensor(278528 / 127).half().item()
+    assert torch.equal(q, torch.full_like(q, 127))
 
 
-def test_multiplier_does_not_change_tiny_group_quantization():
+def test_tiny_group_scale_keeps_fp16_minimum():
     x = torch.full((1, 256), 2**-30, dtype=torch.bfloat16)
     q, scale = quantize_group(x, 256)
-    amplified_q, amplified_scale = quantize_group(x, 256, scale_multiplier=128)
-    assert torch.equal(q, amplified_q)
-    assert scale.item() == 2**-24 and amplified_scale.item() == 2**-17
+    assert scale.item() == 2**-24
+    assert torch.equal(q, torch.zeros_like(q))
+
+
+def test_weight_scale_compensation_rejects_overflow():
+    x = torch.full((1, 256), 278528, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="folded weight scales"):
+        quantize_weight_group(x, 256)

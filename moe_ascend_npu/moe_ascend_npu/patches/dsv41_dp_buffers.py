@@ -47,9 +47,12 @@ def row_buffer(role, device, stream, width, dtype=torch.bfloat16):
 
 def apply():
     from sglang.srt.layers.dp_attention import _DpGatheredBufferWrapper as geometry
+    from sglang.srt.layers.moe.utils import get_moe_a2a_backend
     from sglang.srt.models import deepseek_v4
+    from sglang.srt.runtime_context import get_parallel
 
     from deepseek_v4_1_kernels.ops.mxfp4_routes import MXFP4Routes
+    from moe_ascend_npu.patches import dsv41_moe_sp
 
     original = deepseek_v4.DeepseekV4DecoderLayer._run_moe_ffn_dp_sync
     if getattr(original, "_dsv41_buffers", False):
@@ -68,7 +71,9 @@ def apply():
     def buffer(role, rows, width):
         device = geometry.get_dp_device()
         stream = torch.npu.current_stream(device).npu_stream
-        return row_buffer(role, device, stream, width, geometry.get_dp_dtype()).get(rows)
+        return row_buffer(role, device, stream, width, geometry.get_dp_dtype()).get(
+            rows
+        )
 
     def global_buffer(group):
         if not _in_moe.get():
@@ -90,9 +95,9 @@ def apply():
     def combine(routes, values, inverse, routing, *, out=None):
         if out is None and _in_moe.get():
             stream = torch.npu.current_stream(values.device).npu_stream
-            out = row_buffer(
-                "combine", values.device, stream, values.shape[1]
-            ).get(routing.ids.shape[0])
+            out = row_buffer("combine", values.device, stream, values.shape[1]).get(
+                routing.ids.shape[0]
+            )
         return original_combine(routes, values, inverse, routing, out=out)
 
     @wraps(original)
@@ -104,6 +109,19 @@ def apply():
             return original(layer, hidden_states, forward_batch, **kwargs)
         token = _in_moe.set(True)
         try:
+            if (
+                dsv41_moe_sp.enabled(get_parallel(), forward_batch)
+                and get_moe_a2a_backend().is_none()
+                and not deepseek_v4.is_cp_active(forward_batch)
+                and (
+                    getattr(layer.mlp, "shared_experts", None) is None
+                    or (
+                        deepseek_v4._SHARED_EXPERT_LOCAL
+                        and getattr(layer.mlp, "_shared_expert_tp1", False)
+                    )
+                )
+            ):
+                return dsv41_moe_sp.run(layer, hidden_states, forward_batch, **kwargs)
             return original(layer, hidden_states, forward_batch, **kwargs)
         finally:
             _in_moe.reset(token)

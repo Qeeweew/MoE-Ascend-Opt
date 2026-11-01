@@ -32,7 +32,6 @@ def build_w8a8(output, *, m, n, k, **policy):
             K=k,
             ROWS=quant_rows,
             GROUP_SIZE=group_size,
-            ACTIVATION_SCALE_MULTIPLIER=gemm_parameters["ACTIVATION_SCALE_MULTIPLIER"],
         ),
         shared=True,
         timeout_s=300,
@@ -79,12 +78,6 @@ def main():
         p.add_argument("--" + axis, type=int, required=True)
     p.add_argument("--weight-layout", choices=("linear", "NZ"), default="linear")
     p.add_argument("--group-size", type=int, choices=[128, 256], default=128)
-    p.add_argument(
-        "--activation-scale-multiplier",
-        type=float,
-        default=1.0,
-        help="multiply stored A scales after quantization; G/2 absorbs FIX compensation",
-    )
     a = p.parse_args()
     build_w8a8(
         a.output,
@@ -93,7 +86,6 @@ def main():
         k=a.k,
         weight_layout=a.weight_layout,
         group_size=a.group_size,
-        activation_scale_multiplier=a.activation_scale_multiplier,
     )
 
 

@@ -3,6 +3,9 @@
 The weight matrix is logical [N,K] (ND or native C0=32 NZ). Both scale
 matrices are group-major: A_scale[K/GROUP_SIZE,M], W_scale[K/GROUP_SIZE,N], all FP16.
 Only a bounded FP16 partial ring crosses Cube/Vector; no matrix GM padding.
+AS stores raw activation scales; WS stores raw weight scales times G/2.
+Weight loading folds FIX compensation into WS once. The GEMM uses those
+scales directly, with FP16 coefficients and FP32 cross-group accumulation.
 """
 
 from __future__ import annotations
@@ -23,7 +26,6 @@ def _quantize_group(
     ROWS,
     GROUPS,
     GROUP_SIZE,
-    ACTIVATION_SCALE_MULTIPLIER,
     group,
     BATCHES,
     BATCHED,
@@ -97,10 +99,6 @@ def _quantize_group(
                     rounded_float = T.cast(rounded_int, out=temp)
                     half = T.cast(rounded_float, out=normalized)
                     q = T.cast(half, out=quant.at(tile))
-                    if ACTIVATION_SCALE_MULTIPLIER != 1.0:
-                        stored = T.mul(
-                            stored, ACTIVATION_SCALE_MULTIPLIER, out=scale16.at(tile)
-                        )
                 with T.Stage(2, name="store"):
                     T.copy(
                         q,
@@ -122,7 +120,6 @@ def quantize_bf16_group(
     ROWS: T.constexpr = 16,
     GROUPS: T.constexpr = 40,
     GROUP_SIZE: T.constexpr = 128,
-    ACTIVATION_SCALE_MULTIPLIER: T.constexpr = 1.0,
 ):
     with T.Kernel(GROUPS, kind="vector") as group:
         _quantize_group(
@@ -134,7 +131,6 @@ def quantize_bf16_group(
             ROWS,
             GROUPS,
             GROUP_SIZE,
-            ACTIVATION_SCALE_MULTIPLIER,
             group,
             1,
             False,
@@ -154,7 +150,6 @@ def quantize_bf16_batched(
     ROWS: T.constexpr = 16,
     GROUPS: T.constexpr = 40,
     GROUP_SIZE: T.constexpr = 256,
-    ACTIVATION_SCALE_MULTIPLIER: T.constexpr = 128.0,
 ):
     with T.Kernel(GROUPS, kind="vector") as group:
         _quantize_group(
@@ -166,7 +161,6 @@ def quantize_bf16_batched(
             ROWS,
             GROUPS,
             GROUP_SIZE,
-            ACTIVATION_SCALE_MULTIPLIER,
             group,
             BATCHES,
             True,
@@ -186,7 +180,6 @@ def _gemm_blocked(
     K,
     GROUPS,
     GROUP_SIZE,
-    ACTIVATION_SCALE_MULTIPLIER,
     BM,
     BN,
     OUT_DTYPE,
@@ -226,8 +219,10 @@ def _gemm_blocked(
         row_part = T.alloc_ub((PACK, VM, BN), T.f16, slots=PART_SLOTS)
         a_scale = T.alloc_ub((PACK, VM), T.f16, slots=2)
         w_scale = T.alloc_ub((PACK, VN), T.f16, slots=2)
-        row_sw = T.alloc_ub((2, BN), T.f16)
-        row_coeff = T.alloc_ub((VM + 1, BN), T.f16)
+        # Preserve coefficient/accumulator bank phases with two leading rows
+        # and one trailing row, without a separate scale temporary.
+        row_coeff_storage = T.alloc_ub((VM + 3, BN), T.f16)
+        row_coeff = row_coeff_storage[2 : VM + 2, :]
         broadcast = T.alloc_ub((VM, 16), T.f16)
         row_total = T.alloc_ub((2, VM, 64), T.f32)
         row_output = T.alloc_ub((VM, 64), OUT_DTYPE)
@@ -236,8 +231,9 @@ def _gemm_blocked(
         col_part = T.alloc_ub((PACK * VM, VN), T.f16, slots=PART_SLOTS)
         a_scale = T.alloc_ub((PACK, VM), T.f16, slots=2)
         w_scale = T.alloc_ub((PACK, VN), T.f16, slots=2)
-        col_coeff = T.alloc_ub((VM, VN), T.f16)
-        col_sw = T.alloc_ub((VN,), T.f16)
+        # The trailing row preserves the accumulator's existing bank phase.
+        col_coeff_storage = T.alloc_ub((VM + 1, VN), T.f16)
+        col_coeff = col_coeff_storage[:VM, :]
         col_total = T.alloc_ub((VM, VN), T.f32)
         col_output = T.alloc_ub((VM, VN), OUT_DTYPE)
         broadcast = T.alloc_ub((VM, 16), T.f16)
@@ -401,75 +397,42 @@ def _gemm_blocked(
                                             w_scale.at(generation)[p, :],
                                         )
                                 if ROW_SPLIT:
-                                    if ACTIVATION_SCALE_MULTIPLIER == GROUP_SIZE / 2.0:
-                                        T.copy(
-                                            source_ws[
-                                                kg : kg + valid_groups,
-                                                col + 64 : col + BN,
-                                            ],
-                                            w_scale.at(generation)[:valid_groups, :64],
-                                        )
-                                        T.copy(
-                                            source_ws[
-                                                kg : kg + valid_groups, col : col + 64
-                                            ],
-                                            w_scale.at(generation)[:valid_groups, 64:],
-                                        )
-                                    else:
-                                        for p in T.unroll(valid_groups):
-                                            T.copy(
-                                                source_ws[
-                                                    kg + p, vector_col : vector_col + VN
-                                                ],
-                                                w_scale.at(generation)[p, :],
-                                            )
+                                    T.copy(
+                                        source_ws[
+                                            kg : kg + valid_groups, col + 64 : col + BN
+                                        ],
+                                        w_scale.at(generation)[:valid_groups, :64],
+                                    )
+                                    T.copy(
+                                        source_ws[
+                                            kg : kg + valid_groups, col : col + 64
+                                        ],
+                                        w_scale.at(generation)[:valid_groups, 64:],
+                                    )
                         with T.Vector() as sid, T.Stage(3, name="reduce"):
                             for p in T.unroll(valid_groups):
                                 if ROW_SPLIT:
-                                    if ACTIVATION_SCALE_MULTIPLIER == GROUP_SIZE / 2.0:
-                                        scaled = w_scale.at(generation)[p, :]
-                                    else:
-                                        T.mul(
-                                            w_scale.at(generation)[p, 64:],
-                                            GROUP_SIZE
-                                            / (2.0 * ACTIVATION_SCALE_MULTIPLIER),
-                                            out=row_sw[0, :64],
-                                        )
-                                        T.mul(
-                                            w_scale.at(generation)[p, :64],
-                                            GROUP_SIZE
-                                            / (2.0 * ACTIVATION_SCALE_MULTIPLIER),
-                                            out=row_sw[0, 64:],
-                                        )
-                                        scaled = row_sw[0, :]
                                     T.brcb(a_scale.at(generation)[p, :], out=broadcast)
                                     T.mul_row_blocks(
-                                        scaled, broadcast, out=row_coeff[:VM, :]
+                                        w_scale.at(generation)[p, :],
+                                        broadcast,
+                                        out=row_coeff,
                                     )
                                     T.fma(
                                         row_part.at(generation)[p, :, :64],
-                                        row_coeff[:VM, 64:],
+                                        row_coeff[:, 64:],
                                         accum=row_total[0, :, :],
                                     )
                                     T.fma(
                                         row_part.at(generation)[p, :, 64:],
-                                        row_coeff[:VM, :64],
+                                        row_coeff[:, :64],
                                         accum=row_total[1, :, :],
                                     )
                                 else:
-                                    if ACTIVATION_SCALE_MULTIPLIER == GROUP_SIZE / 2.0:
-                                        ws = w_scale.at(generation)[p, :]
-                                    else:
-                                        ws = T.mul(
-                                            w_scale.at(generation)[p, :],
-                                            GROUP_SIZE
-                                            / (2.0 * ACTIVATION_SCALE_MULTIPLIER),
-                                            out=col_sw,
-                                        )
                                     coeff = T.mul(
-                                        ws[None, :],
+                                        w_scale.at(generation)[p, :][None, :],
                                         a_scale.at(generation)[p, :VM][:, None],
-                                        out=col_coeff[0:VM, :],
+                                        out=col_coeff,
                                         scratch=broadcast,
                                     )
                                     T.fma(
@@ -505,9 +468,7 @@ def _gemm_blocked(
 
 
 @T.inline
-def _gemm_macro(
-    A, W, AS, WS, C, group, M, N, K, GROUPS, GROUP_SIZE, ACTIVATION_SCALE_MULTIPLIER
-):
+def _gemm_macro(A, W, AS, WS, C, group, M, N, K, GROUPS, GROUP_SIZE):
     BRIDGE_SLOTS = 4
     assert GROUP_SIZE == 128 or GROUP_SIZE == 256, "group128/256 required"
     assert N > 0 and N % 256 == 0, "complete 256x256 macro tiles required"
@@ -529,8 +490,8 @@ def _gemm_macro(
     asc = T.alloc_ub((256,), T.f16, slots=2)
     wsc = T.alloc_ub((2, BN), T.f16, slots=2)
     # Keep the coefficient and FP32 accumulator bank phases separate.
-    sw = T.alloc_ub((2, BN), T.f16)
-    coeff = T.alloc_ub((VM + 1, BN), T.f16)
+    coeff_storage = T.alloc_ub((VM + 3, BN), T.f16)
+    coeff = coeff_storage[2 : VM + 2, :]
     brcb = T.alloc_ub((VM, 16), T.f16)
     z = T.alloc_ub((4, 2, VM, 64), T.f32)
     out = T.alloc_ub((VM, 64), T.bf16)
@@ -609,21 +570,13 @@ def _gemm_macro(
                     ],
                     part.at(p),
                 )
-                if ACTIVATION_SCALE_MULTIPLIER == GROUP_SIZE / 2.0:
-                    scaled = wsc.at(generation)[jn, :]
-                else:
-                    scaled = T.mul(
-                        wsc.at(generation)[jn, :],
-                        GROUP_SIZE / (2.0 * ACTIVATION_SCALE_MULTIPLIER),
-                        out=sw[0, :],
-                    )
                 T.brcb(
                     asc.at(generation)[im * BM + sid * VM : im * BM + (sid + 1) * VM],
                     out=brcb,
                 )
-                T.mul_row_blocks(scaled, brcb, out=coeff[:VM, :])
-                T.fma(part.at(p)[:, :64], coeff[:VM, 64:], accum=z[p, 0, :, :])
-                T.fma(part.at(p)[:, 64:], coeff[:VM, :64], accum=z[p, 1, :, :])
+                T.mul_row_blocks(wsc.at(generation)[jn, :], brcb, out=coeff)
+                T.fma(part.at(p)[:, :64], coeff[:, 64:], accum=z[p, 0, :, :])
+                T.fma(part.at(p)[:, 64:], coeff[:, :64], accum=z[p, 1, :, :])
                 if kg == K // GROUP_SIZE - 1:
                     for half in T.unroll(2):
                         result = T.cast(z[p, half, :, :], out=out)
@@ -660,7 +613,6 @@ def w8a8_group(
     C0_SLOTS: T.constexpr = 2,
     B0_SLOTS: T.constexpr = 2,
     GROUP_SIZE: T.constexpr = 128,
-    ACTIVATION_SCALE_MULTIPLIER: T.constexpr = 1.0,
     BRIDGE_SLOTS: T.constexpr = 2,
     IMPLEMENTATION: T.constexpr = "blocked",
 ):
@@ -678,7 +630,6 @@ def w8a8_group(
                 K,
                 GROUPS,
                 GROUP_SIZE,
-                ACTIVATION_SCALE_MULTIPLIER,
             )
         else:
             _gemm_blocked(
@@ -693,7 +644,6 @@ def w8a8_group(
                 K,
                 GROUPS,
                 GROUP_SIZE,
-                ACTIVATION_SCALE_MULTIPLIER,
                 BM,
                 BN,
                 OUT_DTYPE,
@@ -727,7 +677,6 @@ def w8a8_batched(
     C0_SLOTS: T.constexpr = 2,
     B0_SLOTS: T.constexpr = 1,
     GROUP_SIZE: T.constexpr = 256,
-    ACTIVATION_SCALE_MULTIPLIER: T.constexpr = 128.0,
     BRIDGE_SLOTS: T.constexpr = 2,
 ):
     with T.Kernel(GROUPS, kind="mixed") as group:
@@ -743,7 +692,6 @@ def w8a8_batched(
             K,
             GROUPS,
             GROUP_SIZE,
-            ACTIVATION_SCALE_MULTIPLIER,
             BM,
             BN,
             "bf16",

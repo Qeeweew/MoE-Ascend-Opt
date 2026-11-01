@@ -297,18 +297,19 @@ def draft_pv(kv, table, p, products, p1, v1, a0, b0, c0, batch, first, visible, 
 
 @jit(disjoint_external=True)
 def draft_swa(
-    q: N.Tensor((T, 64, 512), N.bf16),
+    q: N.Tensor((T, H, 512), N.bf16),
     kv: N.Tensor((PAGES, 128, 1, 512), N.bf16),
     table: N.Tensor((B, COLUMNS), N.i32),
     cu: N.Tensor((CU,), N.i32),
     lengths: N.Tensor((B,), N.i32),
-    sinks: N.Tensor((64,), N.f32),
-    out: N.Tensor((T, 64, 512), N.bf16, access="write", write_disjoint=True),
+    sinks: N.Tensor((H,), N.f32),
+    out: N.Tensor((T, H, 512), N.bf16, access="write", write_disjoint=True),
     PAGES: N.i64(minimum=1),
     COLUMNS: N.i64(minimum=1),
     CU: N.i64(minimum=2),
     B: N.i64(minimum=1),
     T: N.i64(minimum=1),
+    H: N.constexpr = 64,
     S: N.constexpr = 256,
     GROUPS: N.constexpr = 20,
 ):
@@ -316,26 +317,27 @@ def draft_swa(
         assert S > 0 and S % 128 == 0, (
             "complete DSpark window panels"
         )
+        assert H == 32 or H == 64, "draft attention local heads"
         WORKERS = GROUPS
-        Score = N.alloc_workspace((WORKERS, 2, 64, S), N.f32, name="Score")
-        P = N.alloc_workspace((WORKERS, 2, 64, S), N.bf16, name="P")
-        PV = N.alloc_workspace((WORKERS, 2, 64, 512), N.f32, name="PV")
+        Score = N.alloc_workspace((WORKERS, 2, H, S), N.f32, name="Score")
+        P = N.alloc_workspace((WORKERS, 2, H, S), N.bf16, name="P")
+        PV = N.alloc_workspace((WORKERS, 2, H, 512), N.f32, name="PV")
         scores = N.slotted_view(Score[group, :, :, :])
         probabilities = N.slotted_view(P[group, :, :, :])
         products = N.slotted_view(PV[group, :, :, :])
-        q1 = N.alloc_l1((64, 512), N.bf16)
+        q1 = N.alloc_l1((H, 512), N.bf16)
         kv1 = N.alloc_l1((128, 256), N.bf16, slots=2)
-        p1 = N.alloc_l1((64, 128), N.bf16, slots=2)
-        a0 = N.alloc_l0a((64, 128), N.bf16, slots=4)
+        p1 = N.alloc_l1((H, 128), N.bf16, slots=2)
+        a0 = N.alloc_l0a((H, 128), N.bf16, slots=4)
         b0 = N.alloc_l0b((128, 128), N.bf16, slots=2)
-        c0 = N.alloc_l0c((64, 256), N.f32)
+        c0 = N.alloc_l0c((H, 256), N.f32)
         score = N.alloc_ub((16, S), N.f32)
         prob = N.alloc_ub((16, S), N.bf16)
         bias = N.alloc_ub((S,), N.f32)
         sink = N.alloc_ub((16,), N.f32)
         maximum = N.alloc_ub((16,), N.f32)
         denom = N.alloc_ub((16,), N.f32)
-        final_l = N.alloc_ub((32,), N.f32, slots=2)
+        final_l = N.alloc_ub((H // 2,), N.f32, slots=2)
         partial = N.alloc_ub((16 * (S // 8 + (S // 64 if S > 512 else 0)),), N.f32)
         broadcast = N.alloc_ub((16, 8), N.f32)
         pv = N.alloc_ub((8, 512), N.f32)
@@ -372,7 +374,7 @@ def draft_swa(
                     visible,
                     S,
                     0.04419417382415922,
-                    64,
+                    H,
                     16,
                 )
             with N.Cube(), N.Stage(1, name="pv"):
@@ -402,5 +404,5 @@ def draft_swa(
                     (pv, output, inverse, refine, ones, update_broadcast),
                     sid,
                     True,
-                    64,
+                    H,
                 )

@@ -41,6 +41,7 @@ _EXPORTS = {
     "W8A8Group": "w8a8",
     "PreparedW8A8": "w8a8",
     "quantize_weight_group": "w8a8",
+    "fold_weight_scales_": "w8a8",
 }
 __all__ = list(_EXPORTS)
 

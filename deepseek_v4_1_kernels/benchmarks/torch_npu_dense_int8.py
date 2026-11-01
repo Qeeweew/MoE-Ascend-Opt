@@ -256,7 +256,6 @@ def main():
             op = W8A8Group(
                 group_size=params["GROUP_SIZE"],
                 weight_layout=params["WEIGHT_LAYOUT"],
-                activation_scale_multiplier=params["ACTIVATION_SCALE_MULTIPLIER"],
             )
             g = op.group_size
             layout = identity["parameters"]["WEIGHT_LAYOUT"]
@@ -272,9 +271,7 @@ def main():
                 )
                 for w in group_pools[g, layout]
             ]
-            qr, sr = quantize_group(
-                inputs_cpu[row_cpu], g, scale_multiplier=op.activation_scale_multiplier
-            )
+            qr, sr = quantize_group(inputs_cpu[row_cpu], g)
             torch.testing.assert_close(
                 prepared_group.quantized_input[rows].cpu(), qr, rtol=0, atol=0
             )
@@ -288,7 +285,6 @@ def main():
                 sr,
                 sw_cpu[:, columns_cpu],
                 group_size=g,
-                activation_scale_multiplier=op.activation_scale_multiplier,
                 fix_partial=True,
                 fp16_coefficient=True,
                 dtype=torch.float64,
@@ -313,7 +309,6 @@ def main():
                         group_size=g,
                         layout=layout,
                         implementation=params["IMPLEMENTATION"],
-                        activation_scale_multiplier=op.activation_scale_multiplier,
                     )
                 elif name.startswith("bf16"):
                     bs = pools[name]

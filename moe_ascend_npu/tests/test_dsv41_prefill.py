@@ -442,6 +442,43 @@ class CEDNPU(unittest.TestCase):
             torch.testing.assert_close(actual, before, atol=0, rtol=0)
         backend.exit_late_layer_tail(saved, fb)
 
+    def test_prefill_fusions_keep_full_hidden_return_gate(self):
+        from moe_ascend_npu.patches.dsv41_mhc import prefill_fusions_enabled
+        from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            forward_context,
+        )
+        from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+
+        backend = SimpleNamespace(
+            invalidate_ced_requests=lambda: None,
+            restore_late_layer_tail=lambda fb: None,
+        )
+        for aux, mode, layers, expected in (
+            (True, CaptureHiddenMode.FULL, [37, 38, 39], True),
+            (False, CaptureHiddenMode.NULL, None, True),
+            (False, CaptureHiddenMode.FULL, None, False),
+            (True, CaptureHiddenMode.FULL, None, False),
+        ):
+            def prepare(ids, batch, embeds, expected=expected):
+                self.assertEqual(prefill_fusions_enabled(), expected)
+                raise RuntimeError("reuse gate probe")
+
+            model = SimpleNamespace(
+                config=self.config, capture_aux_hidden_states=aux,
+                model=SimpleNamespace(dspark_layers_to_capture=layers,
+                    _check_late_layer_tail_readers=lambda fb: None),
+                prepare_language_model_inputs=prepare,
+            )
+            fb = self.batch([33])
+            fb.capture_hidden_mode = mode
+            with self.subTest(aux=aux, mode=mode, layers=layers), \
+                 forward_context(ForwardContext(attn_backend=backend)), \
+                 self.assertRaisesRegex(RuntimeError, "reuse gate probe"):
+                DeepseekV4ForCausalLM.forward(model, fb.input_ids, fb.positions, fb)
+            self.assertFalse(prefill_fusions_enabled())
+
     def test_real_layer_loop_and_vision_routing_rows(self):
         from sglang.srt.model_executor.forward_context import (
             ForwardContext,

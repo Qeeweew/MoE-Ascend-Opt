@@ -191,8 +191,10 @@ class SparseAttention:
 class DraftAttention:
     """BF16 noncausal DSpark attention, directly reading paged KV."""
 
-    def __init__(self, runtime=None, *, capacity=256):
-        self.kernel = draft_swa.compile(runtime=runtime, S=capacity)
+    def __init__(self, runtime=None, *, capacity=256, heads=64):
+        if heads not in (32, 64):
+            raise ValueError("draft attention supports 32 or 64 local heads")
+        self.kernel = draft_swa.compile(runtime=runtime, S=capacity, H=heads)
 
     def bind(self, q, kv, table, cu, lengths, sinks, *, out):
         if q.shape[0] == 0:

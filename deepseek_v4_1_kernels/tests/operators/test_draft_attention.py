@@ -26,17 +26,18 @@ def run_case(
     capture=False,
     *,
     capacity=256,
+    heads=64,
 ):
     blocks = max(1, batch * 8)
-    op = DraftAttention(runtime, capacity=capacity)
-    q = torch.randn(total, 64, 512).bfloat16()
+    op = DraftAttention(runtime, capacity=capacity, heads=heads)
+    q = torch.randn(total, heads, 512).bfloat16()
     kv = (torch.randn(blocks, 128, 1, 512) * 0.2).bfloat16()
     table = torch.randperm(blocks).int().reshape(batch, 8)
     cu = torch.tensor(
         [0] + list(torch.tensor(counts).cumsum(0).tolist()), dtype=torch.int32
     )
     lengths = torch.tensor([p + n for p, n in zip(prefix, counts)], dtype=torch.int32)
-    sinks = torch.randn(64)
+    sinks = torch.randn(heads)
     if counts[0] > 1:
         # Earliest query must attend the last *future* draft row. A causal
         # substitution cannot pass this deliberately separated numerical case.
@@ -66,6 +67,7 @@ def run_case(
     records.append(
         {
             "kind": "eager",
+            "heads": heads,
             "counts": counts,
             "prefix": prefix,
             "max_abs": (output.cpu().float() - expected.float()).abs().max().item(),
@@ -86,7 +88,7 @@ def run_case(
         )
         lengths = torch.tensor([n + generation * 63 for n in counts], dtype=torch.int32)
         table = torch.randperm(blocks).int().reshape(batch, 8)
-        sinks = torch.randn(64) * (100 if generation == 2 else 1)
+        sinks = torch.randn(heads) * (100 if generation == 2 else 1)
         for dst, src in zip(device, (q, kv, table, cu, lengths, sinks)):
             dst.copy_(src)
         torch.npu.synchronize()
@@ -100,6 +102,7 @@ def run_case(
         records.append(
             {
                 "kind": "graph",
+                "heads": heads,
                 "generation": generation,
                 "max_abs": (output.cpu().float() - expected.float()).abs().max().item(),
             }
@@ -109,6 +112,7 @@ def run_case(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--physical", type=int, default=6)
+    parser.add_argument("--heads", type=int, nargs="+", default=[64, 32])
     parser.add_argument("--build", action="store_true")
     parser.add_argument("--build-output", type=Path, default=ROOT / "build/tests/draft-attention")
     parser.add_argument("--large-window", action="store_true")
@@ -117,7 +121,8 @@ def main():
     assert os.environ.get("ASCEND_RT_VISIBLE_DEVICES") == str(args.physical)
     if args.build:
         for capacity in ((256, 512) if args.large_window else (256,)):
-            build_operator("draft_swa", args.build_output / f"s{capacity}", S=capacity)
+            for heads in args.heads:
+                build_operator("draft_swa", args.build_output / f"s{capacity}_h{heads}", S=capacity, H=heads)
     torch.npu.set_device(0)
     torch.set_num_threads(4)
     torch.manual_seed(12309)
@@ -128,9 +133,10 @@ def main():
     if args.large_window:
         cases.append(([257], [127], True, 512))
     with TorchRuntime() as runtime:
-        for counts, prefix, capture, capacity in cases:
-            run_case(runtime, len(counts), sum(counts), counts, prefix, records,
-                     capture, capacity=capacity)
+        for heads in args.heads:
+            for counts, prefix, capture, capacity in cases:
+                run_case(runtime, len(counts), sum(counts), counts, prefix, records,
+                         capture, capacity=capacity, heads=heads)
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(dict(status="passed", physical_device=args.physical,
                                           paged_kv=True, cases=records), indent=2) + "\n")

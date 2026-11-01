@@ -1,7 +1,6 @@
 """Default launch geometry must fit real 910B memories and retain overlap."""
 
 import pytest
-
 from deepseek_v4_1_kernels.builders.w8a8 import w8a8_policy
 
 
@@ -31,8 +30,7 @@ def test_default_policy_retains_two_buffers_and_fits_real_memories(m, n, k, grou
             2 * 64 * 128 * 2
             + 2 * 256 * 2
             + 2 * 2 * 128 * 2
-            + 2 * 128 * 2
-            + 65 * 128 * 2
+            + 67 * 128 * 2  # two leading rows and one trailing row
             + 64 * 16 * 2
             + 4 * 2 * 64 * 64 * 4
             + 64 * 64 * 2
@@ -42,8 +40,7 @@ def test_default_policy_retains_two_buffers_and_fits_real_memories(m, n, k, grou
         ub = (
             2 * pack * rows * bn * 2
             + 2 * pack * (rows + bn) * 2
-            + (rows + 1) * bn * 2
-            + 2 * bn * 2
+            + (rows + 3) * bn * 2
             + rows * 16 * 2
             + rows * bn * 4
             + rows * 64 * 2
@@ -54,8 +51,7 @@ def test_default_policy_retains_two_buffers_and_fits_real_memories(m, n, k, grou
             p["PART_SLOTS"] * pack * bm * columns * 2
             + 2 * pack * bm * 2  # A scales
             + 2 * pack * columns * 2  # W scales
-            + bm * columns * 2  # half coefficients
-            + columns * 2  # WS64
+            + (bm + 1) * columns * 2  # half coefficients + trailing row
             + bm * columns * 4  # FP32 total
             + bm * columns * 2  # BF16 final cast
             + bm * 16 * 2  # BRCB scratch
@@ -72,18 +68,6 @@ def test_default_policy_retains_two_buffers_and_fits_real_memories(m, n, k, grou
 def test_invalid_shape_policy_is_rejected_before_build(options):
     with pytest.raises(ValueError):
         w8a8_policy(**(dict(m=6, n=8192, k=8192) | options))
-
-
-@pytest.mark.parametrize("multiplier", [0, -1, 129, float("inf"), float("nan")])
-def test_invalid_activation_scale_multiplier_is_rejected(multiplier):
-    with pytest.raises(ValueError, match="activation_scale_multiplier"):
-        w8a8_policy(
-            m=6,
-            n=8192,
-            k=8192,
-            group_size=256,
-            activation_scale_multiplier=multiplier,
-        )
 
 
 @pytest.mark.parametrize(

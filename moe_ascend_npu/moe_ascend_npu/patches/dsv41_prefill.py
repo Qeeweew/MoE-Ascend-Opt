@@ -221,6 +221,9 @@ def apply():
                     return original_validate(checked)
         return original_validate(args)
 
+    from moe_ascend_npu.patches.dsv41_aux import apply as apply_aux
+
+    apply_aux()
     original_forward = deepseek_v4.DeepseekV4ForCausalLM.forward
     original_scatter = deepseek_v4._scatter_tail_rows
     original_batch = ForwardBatch.init_new.__func__
@@ -264,10 +267,6 @@ def apply():
 
     @wraps(original_forward)
     def forward_impl(model, input_ids, positions, forward_batch, *args, **kwargs):
-        if model.config.model_type == "deepseek_v41" and input_ids.device.type == "npu":
-            # The model consumes each layer's Q/attention result before the
-            # next layer. Standalone layer/operator calls keep owned outputs.
-            forward_batch._dsv41_reuse_outputs = True
         if not (
             model.config.model_type == "deepseek_v41"
             and get_exec().features.enable_decoder_swa_bounded_replay
@@ -299,18 +298,26 @@ def apply():
 
     @wraps(original_forward)
     def forward(model, input_ids, positions, forward_batch, *args, **kwargs):
-        from moe_ascend_npu.patches.dsv41_mhc import reuse_prefill_outputs
+        from moe_ascend_npu.patches.dsv41_mhc import prefill_fusions
 
-        recycle = (
+        fuse_outputs = (
             model.config.model_type == "deepseek_v41"
             and input_ids.device.type == "npu"
             and forward_batch.forward_mode.is_extend_without_speculative()
-            and not model.capture_aux_hidden_states
-            and forward_batch.capture_hidden_mode == CaptureHiddenMode.NULL
+            and (
+                # FULL DSpark capture fuses residual mean and packing into
+                # an independent per-forward output.
+                (
+                    model.capture_aux_hidden_states
+                    and model.model.dspark_layers_to_capture is not None
+                )
+                or (
+                    not model.capture_aux_hidden_states
+                    and forward_batch.capture_hidden_mode == CaptureHiddenMode.NULL
+                )
+            )
         )
-        with reuse_prefill_outputs(
-            recycle, backend=get_attn_backend() if recycle else None
-        ):
+        with prefill_fusions(fuse_outputs):
             return forward_impl(
                 model, input_ids, positions, forward_batch, *args, **kwargs
             )

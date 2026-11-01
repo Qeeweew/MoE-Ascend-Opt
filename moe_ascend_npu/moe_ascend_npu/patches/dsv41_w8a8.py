@@ -110,12 +110,13 @@ class W8A8LinearMethod(UnquantizedLinearMethod):
                 from deepseek_v4_1_kernels.ascendflow_ops.w8a8 import (
                     quantize_bf16_group,
                 )
+                from deepseek_v4_1_kernels.ops.w8a8 import fold_weight_scales_
 
                 quantize_bf16_group(
                     self.pending, param, layer.w8a8_scale,
                     K=self.k, ROWS=32, GROUP_SIZE=256,
-                    ACTIVATION_SCALE_MULTIPLIER=1.0,
                 )
+                fold_weight_scales_(layer.w8a8_scale, group_size=256)
                 self.pending = None
             return result
 
@@ -135,29 +136,12 @@ class W8A8LinearMethod(UnquantizedLinearMethod):
             # Keep ND so that view remains a zero-copy operation.
             self.layout = "linear"
             _WO_A[layer.weight.data_ptr()] = layer
-        self.op = W8A8Group(group_size=256, weight_layout=self.layout,
-                            activation_scale_multiplier=128)
+        self.op = W8A8Group(group_size=256, weight_layout=self.layout)
 
     def apply(self, layer, x, bias=None):
-        from moe_ascend_npu.patches.dsv41_mhc import (
-            prefill_outputs_enabled,
-            projection_output,
-        )
-
         shape = x.shape[:-1] + (self.n,)
         flat = x.reshape(-1, self.k)
-        if getattr(layer, "_dsv41_output_role", None) and prefill_outputs_enabled():
-            from moe_ascend_npu.patches.dsv41_dp_buffers import row_buffer
-
-            out = projection_output(layer._dsv41_output_role, flat.shape[0], self.n)
-            if out is None:
-                stream = torch.npu.current_stream(x.device).npu_stream
-                out = row_buffer(
-                    layer._dsv41_output_role, x.device, stream, self.n
-                ).get(flat.shape[0])
-            out = out.view(shape)
-        else:
-            out = torch.empty(shape, dtype=torch.bfloat16, device=x.device)
+        out = torch.empty(shape, dtype=torch.bfloat16, device=x.device)
         return self.apply_into(layer, flat, out.view(-1, self.n), bias).view(shape)
 
     def apply_into(self, layer, x, output, bias=None):
@@ -175,24 +159,10 @@ class W8A8LinearMethod(UnquantizedLinearMethod):
         return self.apply(layer, x, bias).add_(addend)
 
     def batched(self, layer, x):
-        from moe_ascend_npu.patches.dsv41_mhc import (
-            prefill_outputs_enabled,
-            projection_output,
-        )
-
         if x.shape[0] == 0:
             return x.new_empty((0, self.batches, self.n // self.batches))
-        out = None
-        if prefill_outputs_enabled():
-            from moe_ascend_npu.patches.dsv41_dp_buffers import row_buffer
-
-            out = projection_output("wo_a", x.shape[0], self.n)
-            if out is None:
-                stream = torch.npu.current_stream(x.device).npu_stream
-                out = row_buffer("wo_a", x.device, stream, self.n).get(x.shape[0])
-            out = out.view(x.shape[0], self.batches, self.n // self.batches)
         return self.op.bind(
-            x, layer.weight, layer.w8a8_scale, out=out, scratch=scratch(x)
+            x, layer.weight, layer.w8a8_scale, scratch=scratch(x)
         )()
 
 
@@ -218,9 +188,6 @@ def apply():
     def init(self, config, layer_id, quant_config, prefix, **kwargs):
         original(self, config, layer_id, quant_config, prefix, **kwargs)
         if self.is_dsv41 and enabled_for(quant_config):
-            # wo_a/wo_b results are consumed by this sublayer's post before
-            # another serial prefill sublayer can reuse their storage.
-            self.wo_b._dsv41_output_role = "wo_b"
             layer = self.wo_a
             # Upstream intentionally gives wo_a no FP8 quant method; its
             # forward reads the parameter directly for a batched contraction.

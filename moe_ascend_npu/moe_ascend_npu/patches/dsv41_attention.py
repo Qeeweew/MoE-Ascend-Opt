@@ -159,15 +159,6 @@ class DSV41AttentionBackend(AttentionBackend):
             qli_plans={},
             candidates=None,
             late_layer_tail=None,
-            # Layers consume Q/output before the next layer starts. Reuse
-            # these large tensors instead of accumulating allocator events
-            # for one pair of [tokens,heads,512] allocations per layer.
-            query=torch.empty(
-                (rows, self.local_heads, 512), dtype=torch.bfloat16, device=self.device
-            ),
-            attention_out=torch.empty(
-                (rows, self.local_heads, 512), dtype=torch.bfloat16, device=self.device
-            ),
         )
         # QLI and attention use the same exact request and query extents.
         cu = torch.tensor([0] * batch + [rows], dtype=torch.int32, device="cpu")
@@ -621,15 +612,9 @@ class DSV41AttentionBackend(AttentionBackend):
         query = q
         cache = self.pool.get_swa_buffer(layer.layer_id)
         sinks = attn_sink.contiguous()
-        output = (
-            m.attention_out
-            if getattr(forward_batch, "_dsv41_reuse_outputs", False)
-            else None
-        )
         if compress_ratio == 0:
             out = m.swa(
                 query, cache, m.table, m.cu, m.lengths, sinks, m.window,
-                out=output,
             )
         else:
             r = compress_ratio
@@ -646,7 +631,6 @@ class DSV41AttentionBackend(AttentionBackend):
                 m.residual[r],
                 m.window,
                 sinks,
-                out=output,
             )
         return out
 

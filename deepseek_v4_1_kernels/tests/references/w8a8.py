@@ -8,7 +8,7 @@ GROUP_SIZE = 128
 FIX_SCALE = 2.0**-6
 
 
-def quantize_group(x, group_size=128, *, scale_multiplier=1.0):
+def quantize_group(x, group_size=128):
     """Symmetric absmax, FP16 stored scales, then direct FP32→INT8 RNE.
 
     Scale is clamped to the minimum positive FP16 subnormal. Finite source
@@ -21,10 +21,7 @@ def quantize_group(x, group_size=128, *, scale_multiplier=1.0):
     if not torch.isfinite(values).all() or not torch.isfinite(scale).all():
         raise ValueError("group scale must be finite and representable in FP16")
     quant = (values / scale.float()[..., None]).round().clamp(-127, 127).to(torch.int8)
-    stored = (scale.float() * scale_multiplier).half()
-    if not torch.isfinite(stored).all():
-        raise ValueError("multiplied activation scales must be finite in FP16")
-    return quant.reshape(x.shape).contiguous(), stored.T.contiguous()
+    return quant.reshape(x.shape).contiguous(), scale.T.contiguous()
 
 
 def quantize_group128(x):
@@ -41,11 +38,11 @@ def grouped_reference(
     fp16_coefficient=False,
     dtype=torch.bfloat16,
     group_size=128,
-    activation_scale_multiplier=1.0,
 ):
     """INT64 dot per group, optionally round the scaled FIX result.
 
     The reduction is independent FP64. Scales are consumed after FP16 storage.
+    Weight scales already include G/2; activation scales remain raw.
     This oracle does not reproduce the kernel's Vector instruction order.
     """
     a = a.detach().cpu().to(torch.int64)
@@ -71,16 +68,12 @@ def grouped_reference(
         value = dot.double()
         if fix_partial:
             value = (value / compensation).half().double() * compensation
+        coefficient = sa[g, :, None] * sw[g, None, :] / compensation
         if fp16_coefficient:
             if not fix_partial:
                 raise ValueError("FP16 coefficients require FIX partial reference")
-            scaled_w = (
-                (sw[g] * (compensation / activation_scale_multiplier)).half().double()
-            )
-            coefficient = (sa[g, :, None] * scaled_w[None, :]).half().double()
-            total.add_((value / compensation) * coefficient)
-        else:
-            total.add_(
-                value * (sa[g, :, None] / activation_scale_multiplier) * sw[g, None, :]
-            )
+            coefficient = (
+                sa[g, :, None] * sw[g, None, :]
+            ).half().double() / compensation
+        total.add_(value * coefficient)
     return total.to(dtype)

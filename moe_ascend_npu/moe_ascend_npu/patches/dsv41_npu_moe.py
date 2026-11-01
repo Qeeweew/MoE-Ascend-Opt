@@ -1,6 +1,6 @@
 """Resident rank-INT4 experts for V4.1: attention DP, routed-expert NPU TP/EP.
 
-The official decoder owns the DP gather/scatter and TP completion. This module
+The patched decoder owns DP dispatch/combine and TP completion. This module
 owns bounded checkpoint repacking, routing, local projections and token combine.
 """
 
@@ -54,40 +54,6 @@ def activation(width):
     from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import MXFP4SwiGLU
 
     return MXFP4SwiGLU(logical_d=width, prefix=True)
-
-
-def gate_logits(gate, x, allocator=None):
-    """Keep the original router rounding, without layer-sized temporary churn."""
-    from sglang.srt.runtime_context import get_exec
-
-    from moe_ascend_npu.patches.dsv41_dp_buffers import row_buffer
-    from moe_ascend_npu.patches.dsv41_mhc import prefill_outputs_enabled
-
-    if (
-        not prefill_outputs_enabled()
-        or x.shape[0] <= gate.tiny_router_gemm_max_tokens
-        or gate.weight.dtype not in (torch.bfloat16, torch.float32)
-        or get_exec().deterministic.enable_deterministic_inference
-    ):
-        return gate(x, allocator).float()
-    stream = torch.npu.current_stream(x.device).npu_stream
-    value = x
-    if x.dtype != gate.weight.dtype:
-        value = row_buffer(
-            "router_input", x.device, stream, x.shape[1], gate.weight.dtype
-        ).get(x.shape[0])
-        value.copy_(x)
-    raw = row_buffer(
-        "router_raw", x.device, stream, gate.weight.shape[0], gate.weight.dtype
-    ).get(x.shape[0])
-    torch.mm(value, gate.weight.t(), out=raw)
-    if raw.dtype == torch.float32:
-        return raw
-    logits = row_buffer(
-        "router_logits", x.device, stream, gate.weight.shape[0], torch.float32
-    ).get(x.shape[0])
-    logits.copy_(raw)
-    return logits
 
 
 class ExpertScratch:
@@ -404,7 +370,7 @@ def apply():
             )
         if not hasattr(self, "_dsv41_resident_router"):
             self._dsv41_resident_router = Router(device=hidden_states.device)
-        logits = gate_logits(self.gate, hidden_states, gemm_output_zero_allocator)
+        logits = self.gate(hidden_states, gemm_output_zero_allocator).float()
         alternate = getattr(self.gate, "e_score_correction_bias_vl", None)
         image_mask = None
         if alternate is not None and input_ids_global is not None:

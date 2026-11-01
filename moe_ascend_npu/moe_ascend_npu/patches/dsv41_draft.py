@@ -38,6 +38,10 @@ class DSV41DraftBackend(AttentionBackend):
         self.device = torch.device("npu", torch.npu.current_device())
         self.runtime = default_runtime()
         self.position = PositionQuant(device=self.device)
+        heads = int(getattr(runner.model_config.hf_config, "num_attention_heads", 64))
+        args = runner.server_args
+        attn_tp = getattr(args, "tp_size", 1) // getattr(args, "attn_dp_size", 1)
+        self.local_heads = heads // attn_tp
         self.capacity = runner.server_args.max_running_requests
         self.window_capacity = int(os.environ.get("DSV41_DRAFT_WINDOW_CAPACITY", "256"))
         if (
@@ -114,6 +118,7 @@ class DSV41DraftBackend(AttentionBackend):
                 attention=DraftAttention(
                     self.runtime,
                     capacity=self.window_capacity,
+                    heads=self.local_heads,
                 ),
             )
         return self.buckets[key]
@@ -345,7 +350,7 @@ def apply():
             kv,
             self.attn,
             forward_batch,
-            attn_sink=self._local_attn_sink(),
+            attn_sink=self._local_attn_sink(kernel_num_heads=self.n_local_heads),
             save_kv_cache=False,
         )
         o = rotate(self, o, positions, inverse=True)

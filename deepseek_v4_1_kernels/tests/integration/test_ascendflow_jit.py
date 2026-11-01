@@ -186,14 +186,14 @@ def main():
 
         x = torch.randn(6, 512, dtype=torch.bfloat16).npu()
         w = torch.randint(-127, 128, (256, 512), dtype=torch.int8).npu()
-        sw = torch.full((2, 256), 0.001, dtype=torch.float16, device="npu:0")
-        op = W8A8Group(runtime=owner, group_size=256, activation_scale_multiplier=128)
+        sw = torch.full((2, 256), 0.001 * 128, dtype=torch.float16, device="npu:0")
+        op = W8A8Group(runtime=owner, group_size=256)
         bound = op.bind(x, w, sw)
         libraries.update([op.quantize.library._name, op.gemm.library._name])
         wc, swc = w.cpu(), sw.cpu()
 
         def reference(v):
-            q, s = quantize_group(v, 256, scale_multiplier=128)
+            q, s = quantize_group(v, 256)
             return grouped_reference(
                 q,
                 wc,
@@ -202,7 +202,6 @@ def main():
                 fix_partial=True,
                 fp16_coefficient=True,
                 group_size=256,
-                activation_scale_multiplier=128,
             )
 
         check("w8a8_group", bound, x, bound.output, reference)

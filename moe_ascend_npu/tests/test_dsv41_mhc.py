@@ -17,6 +17,179 @@ import torch
     "requires the offline kernels and one mapped 910B",
 )
 class SGLangMHC(unittest.TestCase):
+    def test_packed_auxiliary_mean_and_graph(self):
+        from moe_ascend_npu.patches.dsv41_mhc import operator
+
+        torch.npu.set_device(0)
+        torch.set_num_threads(1)
+        op = operator()
+        for rows in (1, 6, 33, 8192):
+            residual = torch.randn(rows, 4, 5120, device="npu", dtype=torch.bfloat16)
+            packed = torch.full((rows, 15360), 9, device="npu", dtype=torch.bfloat16)
+            expected = residual.float().mean(dim=1).bfloat16()
+            view = op.mean_packed(residual, packed, 1)
+            torch.testing.assert_close(view, expected, rtol=0.008, atol=0.0001)
+            self.assertTrue(bool((packed[:, :5120] == 9).all()))
+            self.assertTrue(bool((packed[:, 10240:] == 9).all()))
+            if rows == 6:
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph):
+                    op.mean_packed(residual, packed, 1)
+                residual.add_(0.125)
+                graph.replay()
+                expected = residual.float().mean(dim=1).bfloat16()
+                torch.testing.assert_close(view, expected, rtol=0.008, atol=0.0001)
+            for column in (0, 2):
+                view = op.mean_packed(residual, packed, column)
+                torch.testing.assert_close(view, expected, rtol=0.008, atol=0.0001)
+
+    def test_prefill_head_fuses_norm_with_owned_output(self):
+        from types import SimpleNamespace
+
+        from moe_ascend_npu.patches.dsv41_mhc import (
+            _head_combine,
+            _head_norm,
+            operator,
+            prefill_fusions,
+        )
+        from sglang.srt.layers.layernorm import RMSNorm
+
+        torch.npu.set_device(0)
+        torch.set_num_threads(1)
+        model = SimpleNamespace(norm=RMSNorm(5120, eps=1e-20).npu())
+        rng = torch.Generator().manual_seed(41424)
+        for rows in (6, 33, 8192):
+            residual = torch.randn(rows, 4, 5120, generator=rng).bfloat16().npu()
+            pre = torch.randn(rows, 4, generator=rng).npu()
+            collapsed = operator().collapse(residual, pre)
+            expected = model.norm(collapsed)
+            with prefill_fusions(True):
+                actual = _head_combine(model, residual.flatten(1), pre, 4, torch.bfloat16)
+                self.assertIs(_head_norm(model, actual), actual)
+                torch.testing.assert_close(actual, expected, rtol=0.008, atol=0.0001)
+                # An independent call must preserve the previous output.
+                previous, saved = actual, actual.clone()
+                residual.add_(0.125)
+                actual = _head_combine(model, residual.flatten(1), pre, 4, torch.bfloat16)
+                torch.testing.assert_close(previous, saved, rtol=0, atol=0)
+                changed = model.norm(operator().collapse(residual, pre))
+                torch.testing.assert_close(actual, changed, rtol=0.008, atol=0.0001)
+                if rows == 6:
+                    stream = torch.npu.Stream()
+                    stream.wait_stream(torch.npu.current_stream())
+                    with torch.npu.stream(stream):
+                        _head_combine(
+                            model, residual.flatten(1), pre, 4, torch.bfloat16
+                        )
+                    stream.synchronize()
+                    graph = torch.npu.NPUGraph()
+                    with torch.npu.graph(graph, stream=stream):
+                        captured = _head_combine(
+                            model, residual.flatten(1), pre, 4, torch.bfloat16
+                        )
+                        captured = _head_norm(model, captured)
+                    residual.add_(-0.25)
+                    graph.replay()
+                    reference = model.norm(operator().collapse(residual, pre))
+                    torch.testing.assert_close(captured, reference, rtol=0.008, atol=0.0001)
+
+    def test_prefill_broadcast_has_independent_storage(self):
+        from moe_ascend_npu.patches.dsv41_mhc import apply, prefill_fusions
+        from sglang.kernels.ops.layernorm import mhc
+
+        apply()
+        torch.npu.set_device(0)
+        x = torch.randn(6, 5120, dtype=torch.bfloat16, device="npu")
+        expected = x[:, None].expand(-1, 4, -1).clone()
+        with prefill_fusions(True):
+            state = mhc.hc_broadcast(x, 4)
+            x.add_(0.125)
+            repeated = mhc.hc_broadcast(x, 4)
+            self.assertNotEqual(state.data_ptr(), repeated.data_ptr())
+            torch.testing.assert_close(state, expected, rtol=0, atol=0)
+            torch.testing.assert_close(repeated, x[:, None].expand(-1, 4, -1), rtol=0, atol=0)
+
+    def test_draft_forward_head_and_graph(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        from moe_ascend_npu.patches.dsv41_mhc import apply
+        from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
+
+        apply()
+        torch.npu.set_device(0)
+        residual = torch.randn(80, 4, 5120).bfloat16().npu()
+        pre = torch.randn(80, 4).npu()
+        model = SimpleNamespace(
+            config=SimpleNamespace(model_type="deepseek_v41"), hc_mult=4,
+            hc_pre_from_prev_sublayer=True,
+            stages=[lambda positions, x, batch, previous: (x, pre)],
+        )
+        forward = DeepseekV4ForCausalLMDSpark.forward
+        recorder = SimpleNamespace(disable_this_region=nullcontext)
+        with patch.dict(forward.__globals__, get_global_expert_distribution_recorder=lambda: recorder):
+            actual = forward(model, None, None, None, input_embeds=residual)
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph):
+                captured = forward(model, None, None, None, input_embeds=residual)
+            residual.add_(0.125)
+            graph.replay()
+            r, p = residual.cpu().float(), pre.cpu()
+            expected = r[:, 0] * p[:, 0, None]
+            for index in range(1, 4):
+                expected += r[:, index] * p[:, index, None]
+            self.assertEqual(actual.hidden_states.dtype, torch.bfloat16)
+            torch.testing.assert_close(captured.hidden_states.cpu(), expected.bfloat16(), atol=0, rtol=0)
+
+    def test_head_collapse_large_and_graph(self):
+        from moe_ascend_npu.patches.dsv41_mhc import apply, operator
+
+        apply()
+        torch.npu.set_device(0)
+        torch.set_num_threads(1)
+        rng = torch.Generator().manual_seed(41419)
+        op = operator()
+
+        def reference(residual, pre):
+            result = residual[:, 0].float() * pre[:, 0, None]
+            for stream in range(1, 4):
+                result += residual[:, stream].float() * pre[:, stream, None]
+            return result.bfloat16()
+
+        for rows in (6, 33, 8192):
+            residual = torch.randn(rows, 4, 5120, generator=rng).bfloat16()
+            pre = torch.randn(rows, 4, generator=rng)
+            nr, np = residual.npu(), pre.npu()
+            expected = reference(residual, pre)
+            actual = op.collapse(nr, np)
+            torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+            if rows == 6:
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph):
+                    op.collapse(nr, np, out=actual)
+                for step in (0.125, -0.25):
+                    residual.add_(step)
+                    nr.copy_(residual)
+                    graph.replay()
+                    torch.testing.assert_close(actual.cpu(), reference(residual, pre), atol=0, rtol=0)
+
+    def test_model_head_cast_is_npu_only(self):
+        import inspect
+        from types import SimpleNamespace
+
+        from moe_ascend_npu.patches.dsv41_mhc import _head_input, apply
+        from sglang.srt.models.deepseek_v4 import DeepseekV4Model
+        from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
+
+        apply()
+        self.assertIn("_dsv41_head_input", inspect.unwrap(DeepseekV4Model.forward).__code__.co_names)
+        self.assertIn("_dsv41_head_input", inspect.unwrap(DeepseekV4ForCausalLMDSpark.forward).__code__.co_names)
+        model = SimpleNamespace(config=SimpleNamespace(model_type="deepseek_v41"))
+        residual = torch.ones(6, 20480, dtype=torch.bfloat16, device="npu")
+        self.assertIs(_head_input(model, residual), residual)
+        cpu = residual.cpu()
+        self.assertEqual(_head_input(model, cpu).dtype, torch.float32)
+
     def test_checkpoint_state_machine_and_graph(self):
         import torch_npu  # noqa: F401
         from moe_ascend_npu.patches.dsv41_mhc import apply, cache_norm_weight, operator
@@ -99,11 +272,11 @@ class SGLangMHC(unittest.TestCase):
                 next=None,
                 world_size=1,
             )
-            # This is the actual DeepseekV4Model.forward head sequence, including
-            # the upstream FP32 flat input to its local hc_combine import.
+            # The patched model keeps the residual in BF16; hc_combine performs
+            # its FP32 accumulation without a full-size FP32 HBM temporary.
             head = head_norm(
                 kernels.hc_combine(
-                    state.residual.flatten(1).float(), state.pre, 4, torch.bfloat16
+                    state.residual.flatten(1), state.pre, 4, torch.bfloat16
                 )
             )
             return (
