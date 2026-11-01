@@ -4,12 +4,14 @@ CPU: PYTHONPATH=moe_ascend_npu python -m unittest discover -s moe_ascend_npu/tes
 NPU: set MOE_DSV41_TEST_NPU=1 MOE_DSV41_910B=1 and a physical device mapping.
 """
 
+import importlib.util
 import json
 import os
 from pathlib import Path
 import unittest
 import tempfile
 import time
+from unittest.mock import patch
 
 import torch
 
@@ -84,6 +86,38 @@ class StreamingWeightsTest(unittest.TestCase):
             (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
             self.assertEqual(set(ExpertCheckpoint(root).groups), {"layers.0.ffn.experts.0"})
             self.assertEqual(set(ExpertCheckpoint(root, draft=True).groups), {"mtp.0.ffn.experts.0"})
+
+
+@unittest.skipUnless(importlib.util.find_spec("acl"), "requires the CANN Python runtime for SGLang imports")
+class LinearPolicyTest(unittest.TestCase):
+    def test_w8a8_preserves_shared_and_draft_bf16(self):
+        from moe_ascend_npu.patches.dsv41_weights import apply
+        from moe_ascend_npu.patches.dsv41_w8a8 import W8A8LinearMethod, enabled_for
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.quantization.fp8 import Fp8Config
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        with patch.dict(os.environ, MOE_DSV41_910B="1", MOE_DSV41_W8A8="1"):
+            apply()
+            config = Fp8Config(True, "dynamic", weight_block_size=[32, 32], scale_fmt="ue8m0")
+            config._moe_dsv41_bf16_dense = True
+            layer = LinearBase.__new__(LinearBase)
+            for root in ("model.layers.0", "stages.0"):
+                for projection in ("gate_up_proj", "down_proj"):
+                    method = config.get_quant_method(layer, f"{root}.mlp.shared_experts.{projection}")
+                    self.assertIs(type(method), UnquantizedLinearMethod)
+                self.assertIsInstance(
+                    config.get_quant_method(layer, f"{root}.self_attn.wq_a"),
+                    W8A8LinearMethod,
+                )
+            config._moe_dsv41_is_draft = True
+            self.assertFalse(enabled_for(config))
+            for projection in ("main_proj", "self_attn.wq_a", "self_attn.wo_a",
+                               "mlp.shared_experts.gate_up_proj"):
+                self.assertIs(
+                    type(config.get_quant_method(layer, f"stages.0.{projection}")),
+                    UnquantizedLinearMethod,
+                )
 
 
 @unittest.skipUnless(os.environ.get("MOE_DSV41_TEST_NPU") == "1", "set MOE_DSV41_TEST_NPU=1 for real checkpoint/NPU validation")

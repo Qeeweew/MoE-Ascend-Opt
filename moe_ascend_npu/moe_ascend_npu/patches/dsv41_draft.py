@@ -322,6 +322,7 @@ def apply():
             return original_attention(self, positions, hidden_states, forward_batch)
         import torch_npu
         from sglang.srt.model_executor.forward_context import get_attn_backend
+        from sglang.srt.models.deepseek_v4 import _apply_wo_a_bf16_matmul
 
         if forward_batch.forward_mode.is_idle():
             return torch.zeros_like(hidden_states)
@@ -350,7 +351,10 @@ def apply():
         o = rotate(self, o, positions, inverse=True)
         grouped = o.view(o.shape[0], self.n_local_groups, -1)
         weight = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
-        o = torch.einsum("tgd,grd->tgr", grouped, weight)
+        o = _apply_wo_a_bf16_matmul(
+            grouped, weight, is_decode=forward_batch.forward_mode.is_decode(),
+            is_target_verify=forward_batch.forward_mode.is_target_verify(),
+        )
         return self.wo_b(o.reshape(o.shape[0], -1))[0]
 
     @wraps(original_inject)

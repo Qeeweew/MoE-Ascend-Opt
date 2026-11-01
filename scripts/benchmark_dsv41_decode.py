@@ -230,6 +230,15 @@ def main():
                 )
             begin = max(row["events"][0][0] for row in requests)
             end = min(row["events"][-1][0] for row in requests)
+            if end <= begin:
+                report["cases"].append({
+                    "concurrency": concurrency,
+                    "iteration": iteration,
+                    "warmup": iteration == 0,
+                    "status": "no_common_steady_decode_interval",
+                    "requests": requests,
+                })
+                save()
             assert end > begin, "no common steady decode interval"
             steady_tokens = [
                 max(count for timestamp, count in row["events"] if timestamp <= end)

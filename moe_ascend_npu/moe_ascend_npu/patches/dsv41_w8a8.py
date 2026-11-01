@@ -1,4 +1,4 @@
-"""Original FP8 projections -> G256 W8A8; BF16 model boundaries, TP1 shared.
+"""Target FP8 projections -> G256 W8A8; BF16 draft and shared experts.
 
 Weights quantize as each local checkpoint matrix finishes loading. Only one
 BF16 local matrix is staged; persistent parameters are INT8 from construction.
@@ -24,6 +24,12 @@ def enabled():
     import os
 
     return os.environ.get("MOE_DSV41_W8A8") == "1"
+
+
+def enabled_for(quant_config):
+    # DSpark consumes target intermediate states. Applying the target's INT8
+    # policy to its projections regresses draft acceptance; keep them BF16.
+    return enabled() and not getattr(quant_config, "_moe_dsv41_is_draft", False)
 
 
 class QuantScratch:
@@ -209,9 +215,9 @@ def apply():
         return
 
     @wraps(original)
-    def init(self, *args, **kwargs):
-        original(self, *args, **kwargs)
-        if self.is_dsv41:
+    def init(self, config, layer_id, quant_config, prefix, **kwargs):
+        original(self, config, layer_id, quant_config, prefix, **kwargs)
+        if self.is_dsv41 and enabled_for(quant_config):
             # wo_a/wo_b results are consumed by this sublayer's post before
             # another serial prefill sublayer can reuse their storage.
             self.wo_b._dsv41_output_role = "wo_b"

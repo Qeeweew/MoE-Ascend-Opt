@@ -40,6 +40,22 @@ case "${DSV41_MOE_EP_SIZE}" in
     *) echo "DSV41_MOE_EP_SIZE must be 1, 2, 4 or 8" >&2; exit 2 ;;
 esac
 DSV41_ATTN_TP_SIZE=$((8 / DSV41_ATTN_DP_SIZE))
+DSV41_ENABLE_DSPARK="${DSV41_ENABLE_DSPARK:-0}"
+DSV41_SPECULATIVE_ARGS=()
+case "${DSV41_ENABLE_DSPARK}" in
+    0) ;;
+    1)
+        if [[ "${DSV41_ATTN_TP_SIZE}" != 1 ]]; then
+            echo "DSpark MoE draft currently requires attention DP8/TP1" >&2
+            exit 2
+        fi
+        export SGLANG_RAGGED_VERIFY_MODE="${SGLANG_RAGGED_VERIFY_MODE:-static}"
+        export SGLANG_DSPARK_USE_GREEDY_DRAFT="${SGLANG_DSPARK_USE_GREEDY_DRAFT:-1}"
+        DSV41_SPECULATIVE_ARGS=(--speculative-algorithm DSPARK
+            --speculative-dspark-block-size 5 --enable-dp-lm-head)
+        ;;
+    *) echo "DSV41_ENABLE_DSPARK must be 0 or 1" >&2; exit 2 ;;
+esac
 DSV41_REQUESTS=${DSV41_MAX_RUNNING_REQUESTS:-64}
 DSV41_LOCAL_REQUESTS=$(((DSV41_REQUESTS + DSV41_ATTN_DP_SIZE - 1) / DSV41_ATTN_DP_SIZE))
 DSV41_GRAPH_MAX=$(((DSV41_LOCAL_REQUESTS + DSV41_ATTN_TP_SIZE - 1) / DSV41_ATTN_TP_SIZE * DSV41_ATTN_TP_SIZE))
@@ -52,6 +68,8 @@ if [[ "${1:-}" == --check-only ]]; then exit 0; fi
 # The global budget is divided by attention DP: default to 4096 tokens/rank.
 # For single 16K requests, DSV41_PREFILL_CHUNK_SIZE=65536 gives 8192/rank.
 # Decode Graph buckets align to attention TP and cover balanced global concurrency.
+# BF16 shared/draft parameters need a larger static planning budget; the
+# explicit max-total-tokens cap still bounds the allocated KV pool.
 exec "${DSV41_PYTHON}" -m sglang.launch_server \
     --model-path "${DSV41_MODEL_PATH:-/mnt/models/DeepSeek-V4.1-Flash-1017}" \
     --tp-size 8 --attn-dp-size "${DSV41_ATTN_DP_SIZE}" --dp-size 1 --ep-size "${DSV41_MOE_EP_SIZE}" \
@@ -60,10 +78,11 @@ exec "${DSV41_PYTHON}" -m sglang.launch_server \
     --mm-attention-backend ascend_attn --image-processor-backend pil \
     --tool-call-parser deepseekv41 --reasoning-parser deepseek-v41 \
     --attention-backend dsv4 --cuda-graph-bs-decode "${DSV41_GRAPH_BATCHES[@]}" \
+    "${DSV41_SPECULATIVE_ARGS[@]}" \
     --watchdog-timeout 1800 \
     --max-running-requests "${DSV41_MAX_RUNNING_REQUESTS:-64}" \
     --chunked-prefill-size "${DSV41_PREFILL_CHUNK_SIZE:-$((4096 * DSV41_ATTN_DP_SIZE))}" \
     --max-total-tokens "${DSV41_MAX_TOTAL_TOKENS:-262144}" \
     --context-length "${DSV41_CONTEXT_LENGTH:-65536}" \
-    --mem-fraction-static "${DSV41_MEM_FRACTION_STATIC:-0.85}" \
+    --mem-fraction-static "${DSV41_MEM_FRACTION_STATIC:-0.90}" \
     --host 127.0.0.1 --port "${DSV41_PORT:-31088}" "$@"
