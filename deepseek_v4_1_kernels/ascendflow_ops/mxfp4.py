@@ -34,15 +34,18 @@ def tile_coordinates(index, mtiles, ntiles, SWIZZLE):
 
 
 @T.inline
-def decode_rank_ninner(packed, scales, buffers, constants, MICRO_K, WIDTH):
+def decode_rank_ninner(packed, scales, buffers, constants, MICRO_K, WIDTH, INT4=False):
     absolute, decoded = buffers
-    mask, threshold = constants
     r = T.cast_packed(packed, out=decoded)
-    b = T.bitcast(r, T.i16)
-    a = T.bitwise_and(b, mask, out=absolute)
-    d = T.sub_relu(a, threshold, out=absolute)
-    corrected = T.add(b, d, out=b)
-    twice = T.bitcast(corrected, T.f16)
+    if INT4:
+        twice = r
+    else:
+        mask, threshold = constants
+        b = T.bitcast(r, T.i16)
+        a = T.bitwise_and(b, mask, out=absolute)
+        d = T.sub_relu(a, threshold, out=absolute)
+        corrected = T.add(b, d, out=b)
+        twice = T.bitcast(corrected, T.f16)
     for group in T.unroll(T.ceildiv(MICRO_K, 32)):
         T.mul(
             twice[group * 32 : T.min((group + 1) * 32, MICRO_K), :],
@@ -70,7 +73,7 @@ def load_ninner(P, S2, raw, scale, panel, n, k_offset, N, PANEL_K, ROWS, WIDTH, 
 
 @T.inline
 def decode_ninner_panel(
-    p, scales, absolute, decoded, constants, ROWS, MICRO_K, WIDTH, K_PHASE
+    p, scales, absolute, decoded, constants, ROWS, MICRO_K, WIDTH, K_PHASE, INT4=False
 ):
     for micro in T.serial(ROWS // MICRO_K):
         kk = micro * MICRO_K
@@ -84,6 +87,7 @@ def decode_ninner_panel(
             constants,
             MICRO_K,
             WIDTH,
+            INT4,
         )
 
 
@@ -104,7 +108,7 @@ def publish_panel(decoded, workspace, panel, group, sid, PANEL_K, BN, WORKSPACE_
 
 
 @T.inline
-def vector_panel(inputs, buffers, constants, geometry, coordinates):
+def vector_panel(inputs, buffers, constants, geometry, coordinates, INT4=False):
     P, S2, workspace = inputs
     raw, scale, absolute, decoded_pool = buffers
     PANEL_K, BN, MICRO_K, N, WORKSPACE_SLOTS, PACK_K = geometry
@@ -132,7 +136,7 @@ def vector_panel(inputs, buffers, constants, geometry, coordinates):
     with T.Vector() as sid, T.Stage(1, name="decode"):
         phase = (sid * rows) % 32 if BN <= 128 else 0
         decode_ninner_panel(
-            pv, sv, absolute, decoded, constants, rows, MICRO_K, width, phase
+            pv, sv, absolute, decoded, constants, rows, MICRO_K, width, phase, INT4
         )
     with T.Vector() as sid, T.Stage(2, name="publish"):
         publish_panel(
@@ -170,7 +174,7 @@ def cube_panel(inputs, buffers, coordinates, geometry, UNIT_FLAG):
 
 
 @T.inline
-def gemm_panel(inputs, buffers, coordinates, geometry, UNIT_FLAG):
+def gemm_panel(inputs, buffers, coordinates, geometry, UNIT_FLAG, INT4=False):
     A, P, S2, C, workspace = inputs
     a1, b1, a0, b0, c0, raw, scale, absolute, decoded, constants = buffers
     panel, row, col, group, valid_rows, first, generation = coordinates
@@ -182,6 +186,7 @@ def gemm_panel(inputs, buffers, coordinates, geometry, UNIT_FLAG):
         constants,
         (PANEL_K, BN, MICRO_K, N, workspace_slots, PACK_K),
         (panel, col, group, generation),
+        INT4,
     )
     with T.Cube(), T.Stage(0, name="import"):
         av = T.copy(
@@ -220,7 +225,15 @@ def gemm_panel(inputs, buffers, coordinates, geometry, UNIT_FLAG):
 
 
 @T.inline
-def compute_tiles(inputs, buffers, coordinates, geometry, UNIT_FLAG):
+def compute_tiles(
+    inputs,
+    buffers,
+    coordinates,
+    geometry,
+    UNIT_FLAG,
+    INT4=False,
+    INITIALIZE_CONSTANTS=False,
+):
     worker, groups, begin, rows, group = coordinates
     K, N, BM, BN, CK, PANEL_K, MICRO_K, SWIZZLE, STREAM_TILES, PACK_K = geometry
     panels, ntiles = K // PANEL_K, N // BN
@@ -235,6 +248,25 @@ def compute_tiles(inputs, buffers, coordinates, geometry, UNIT_FLAG):
     batches = 1 if STREAM_TILES else tiles
     steps = tiles * panels if STREAM_TILES else panels
     if tiles > 0:
+        ready_buffers = buffers
+        if INITIALIZE_CONSTANTS:
+            a1, b1, a0, b0, c0, raw, scale, absolute, decoded, constants = buffers
+            mask, threshold = constants
+            with T.Vector():
+                mv = T.fill(mask, 0x7FFF)
+                tv = T.fill(threshold, 0x4400)
+            ready_buffers = (
+                a1,
+                b1,
+                a0,
+                b0,
+                c0,
+                raw,
+                scale,
+                absolute,
+                decoded,
+                (mv, tv),
+            )
         for batch in T.serial(batches):
             for generation in T.Dataflow(
                 steps,
@@ -249,7 +281,7 @@ def compute_tiles(inputs, buffers, coordinates, geometry, UNIT_FLAG):
                 panel = generation % panels
                 gemm_panel(
                     inputs,
-                    buffers,
+                    ready_buffers,
                     (
                         panel,
                         begin + mi * BM,
@@ -261,18 +293,29 @@ def compute_tiles(inputs, buffers, coordinates, geometry, UNIT_FLAG):
                     ),
                     (N, BM, BN, CK, PANEL_K, BN, panels, PANEL_K, MICRO_K, PACK_K),
                     UNIT_FLAG,
+                    INT4,
                 )
 
 
 @T.inline
-def gemm_rows(inputs, buffers, coordinates, geometry, UNIT_FLAG):
+def gemm_rows(
+    inputs,
+    buffers,
+    coordinates,
+    geometry,
+    UNIT_FLAG,
+    INT4=False,
+    INITIALIZE_CONSTANTS=False,
+):
     worker, groups, begin, rows, group = coordinates
     _K, _N, BM, _BN, _CK, _PANEL_K, _MICRO_K, _SWIZZLE, _STREAM_TILES, _PACK_K = (
         geometry
     )
     if _K <= _PANEL_K:
         # Single-panel projections need no unitflag retirement split.
-        compute_tiles(inputs, buffers, coordinates, geometry, False)
+        compute_tiles(
+            inputs, buffers, coordinates, geometry, False, INT4, INITIALIZE_CONSTANTS
+        )
     else:
         full = (rows // BM) * BM
         compute_tiles(
@@ -281,6 +324,8 @@ def gemm_rows(inputs, buffers, coordinates, geometry, UNIT_FLAG):
             (worker, groups, begin, full, group),
             geometry,
             UNIT_FLAG and _K > _PANEL_K,
+            INT4,
+            INITIALIZE_CONSTANTS,
         )
         if rows > full:
             compute_tiles(
@@ -295,12 +340,14 @@ def gemm_rows(inputs, buffers, coordinates, geometry, UNIT_FLAG):
                 ),
                 geometry,
                 False,
+                INT4,
+                INITIALIZE_CONSTANTS,
             )
 
 
 @T.inline
 def allocate_buffers(
-    groups, K, N, BM, BN, CK, PANEL_K, MICRO_K, DECODE_SLOTS, INITIALIZE
+    groups, K, N, BM, BN, CK, PANEL_K, MICRO_K, DECODE_SLOTS, INITIALIZE, INT4=False
 ):
     vk = PANEL_K // 2 if BN <= 128 else PANEL_K
     width = T.min(BN, 128)
@@ -321,19 +368,28 @@ def allocate_buffers(
     # Keep the two sources of And/SubRelu/Add in opposite 256-byte
     # halves of the 512-byte UB bank-group period. Two extra rows preserve
     # the phase of later allocations; only the middle rows are used.
-    shift = 128 // width
-    absolute = T.alloc_ub((MICRO_K + 2 * shift, width), T.i16)[
-        shift : MICRO_K + shift, :
-    ]
-    decoded = T.alloc_ub((vk, width), T.f16, slots=DECODE_SLOTS)
-    mask = T.alloc_ub((MICRO_K + 2 * shift, width), T.i16)[shift : MICRO_K + shift, :]
-    threshold = T.alloc_ub((MICRO_K, width), T.i16)
-    if INITIALIZE:
-        with T.Vector():
-            mv = T.fill(mask, 0x7FFF)
-            tv = T.fill(threshold, 0x4400)
+    if INT4:
+        absolute = None
     else:
-        mv, tv = mask, threshold
+        shift = 128 // width
+        absolute = T.alloc_ub((MICRO_K + 2 * shift, width), T.i16)[
+            shift : MICRO_K + shift, :
+        ]
+    decoded = T.alloc_ub((vk, width), T.f16, slots=DECODE_SLOTS)
+    if INT4:
+        constants = ()
+    else:
+        mask = T.alloc_ub((MICRO_K + 2 * shift, width), T.i16)[
+            shift : MICRO_K + shift, :
+        ]
+        threshold = T.alloc_ub((MICRO_K, width), T.i16)
+        if INITIALIZE:
+            with T.Vector():
+                mv = T.fill(mask, 0x7FFF)
+                tv = T.fill(threshold, 0x4400)
+        else:
+            mv, tv = mask, threshold
+        constants = (mv, tv)
     buffers = (
         a1,
         b1,
@@ -344,7 +400,7 @@ def allocate_buffers(
         scale,
         absolute,
         decoded,
-        (mv, tv),
+        constants,
     )
     return workspace, buffers
 
@@ -390,7 +446,7 @@ def mxfp4_gemm(
             "whole fractal decode microtiles required"
         )
         workspace, buffers = allocate_buffers(
-            groups, K, N, BM, BN, CK, PANEL_K, MICRO_K, DECODE_SLOTS, True
+            groups, K, N, BM, BN, CK, PANEL_K, MICRO_K, DECODE_SLOTS, False
         )
         gemm_rows(
             (A, P, S2, C, workspace),
@@ -398,34 +454,34 @@ def mxfp4_gemm(
             (group, groups, 0, M, group),
             (K, N, BM, BN, CK, PANEL_K, MICRO_K, 1, True, PANEL_K),
             UNIT_FLAG,
+            False,
+            True,
         )
 
 
-@jit(disjoint_external=True)
-def mxfp4_grouped_gemm(
-    A: T.Tensor((capacity, K), T.f16),
-    P: T.Tensor((E, (K // PANEL_K) * N * (PANEL_K // 8)), T.i32),
-    S2: T.Tensor((E, (K // PANEL_K) * N * (PANEL_K // 32)), T.f16),
-    Routing: T.Tensor((routing_size,), T.i64),
-    C: T.Tensor(
-        (capacity, N), T.f16, access="write", write_disjoint=True, cache=OUTPUT_CACHE
-    ),
-    capacity: T.i64,
-    routing_size: T.i64,
-    E: T.constexpr,
-    K: T.constexpr,
-    N: T.constexpr,
-    PANEL_K: T.constexpr = 256,
-    STEP_K: T.constexpr = 0,
-    BM: T.constexpr = 16,
-    BN: T.constexpr = 128,
-    CK: T.constexpr = 64,
-    MICRO_K: T.constexpr = 128,
-    DECODE_SLOTS: T.constexpr = 2,
-    OUTPUT_CACHE: T.constexpr = "bypass",
-    IS_METADATA: T.constexpr = True,
+@T.inline
+def grouped_gemm(
+    A,
+    P,
+    S2,
+    Routing,
+    C,
+    capacity,
+    routing_size,
+    E,
+    K,
+    N,
+    PANEL_K,
+    STEP_K,
+    BM,
+    BN,
+    CK,
+    MICRO_K,
+    DECODE_SLOTS,
+    IS_METADATA,
+    INT4=False,
 ):
-    """One selected BM; full and partial rows share this single kernel entry."""
+    """One grouped schedule for MXFP4 ranks and actual signed INT4 values."""
     step_k = PANEL_K if STEP_K == 0 else STEP_K
     assert PANEL_K % step_k == 0 and K % step_k == 0, (
         "whole packed compute steps required"
@@ -434,7 +490,7 @@ def mxfp4_grouped_gemm(
     with T.Kernel(groups, kind="mixed") as group:
         if BM >= 128 and K > step_k:
             workspace, buffers = allocate_buffers(
-                groups, K, N, BM, BN, CK, step_k, MICRO_K, DECODE_SLOTS, True
+                groups, K, N, BM, BN, CK, step_k, MICRO_K, DECODE_SLOTS, True, INT4
             )
             active = E
             if IS_METADATA:
@@ -471,21 +527,25 @@ def mxfp4_grouped_gemm(
                     (worker, groups, begin, rows, group),
                     (K, N, BM, BN, CK, step_k, MICRO_K, 8, K <= step_k, PANEL_K),
                     True,
+                    INT4,
                 )
                 begin = end
         else:
             workspace, buffers = allocate_buffers(
-                groups, K, N, BM, BN, CK, step_k, MICRO_K, DECODE_SLOTS, False
+                groups, K, N, BM, BN, CK, step_k, MICRO_K, DECODE_SLOTS, False, INT4
             )
             a1, b1, a0, b0, c0, raw, scale, absolute, decoded_pool, constants = buffers
             total = T.load_index(Routing[:1], minimum=0)
             tiles = T.ceildiv(T.max(0, total - group), groups)
             if tiles > 0:
-                mask, threshold = constants
-                with T.Vector():
-                    mv = T.fill(mask, 0x7FFF)
-                    tv = T.fill(threshold, 0x4400)
-                ready_constants = (mv, tv)
+                if INT4:
+                    ready_constants = ()
+                else:
+                    mask, threshold = constants
+                    with T.Vector():
+                        mv = T.fill(mask, 0x7FFF)
+                        tv = T.fill(threshold, 0x4400)
+                    ready_constants = (mv, tv)
                 panels = K // step_k
                 workspace_slots = 2
                 rows = step_k // 2 if BN <= 128 else step_k
@@ -540,6 +600,7 @@ def mxfp4_grouped_gemm(
                             MICRO_K,
                             width,
                             phase,
+                            INT4,
                         )
                     with T.Vector() as sid, T.Stage(2, name="publish"):
                         publish_panel(
@@ -605,3 +666,51 @@ def mxfp4_grouped_gemm(
                             (BM, CK, BN, panels, step_k),
                             False,
                         )
+
+
+@jit(disjoint_external=True)
+def mxfp4_grouped_gemm(
+    A: T.Tensor((capacity, K), T.f16),
+    P: T.Tensor((E, (K // PANEL_K) * N * (PANEL_K // 8)), T.i32),
+    S2: T.Tensor((E, (K // PANEL_K) * N * (PANEL_K // 32)), T.f16),
+    Routing: T.Tensor((routing_size,), T.i64),
+    C: T.Tensor(
+        (capacity, N), T.f16, access="write", write_disjoint=True, cache=OUTPUT_CACHE
+    ),
+    capacity: T.i64,
+    routing_size: T.i64,
+    E: T.constexpr,
+    K: T.constexpr,
+    N: T.constexpr,
+    PANEL_K: T.constexpr = 256,
+    STEP_K: T.constexpr = 0,
+    BM: T.constexpr = 16,
+    BN: T.constexpr = 128,
+    CK: T.constexpr = 64,
+    MICRO_K: T.constexpr = 128,
+    DECODE_SLOTS: T.constexpr = 2,
+    OUTPUT_CACHE: T.constexpr = "bypass",
+    IS_METADATA: T.constexpr = True,
+):
+    """One selected BM; full and partial rows share this single kernel entry."""
+    grouped_gemm(
+        A,
+        P,
+        S2,
+        Routing,
+        C,
+        capacity,
+        routing_size,
+        E,
+        K,
+        N,
+        PANEL_K,
+        STEP_K,
+        BM,
+        BN,
+        CK,
+        MICRO_K,
+        DECODE_SLOTS,
+        IS_METADATA,
+        False,
+    )

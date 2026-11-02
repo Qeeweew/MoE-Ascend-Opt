@@ -16,15 +16,20 @@ def kernel_replay_boundaries(runtime):
     """
     import ascendflow.runtime.torch as backend
 
-    class ReplayLaunch(backend.KernelLaunch):
-        def bind(self, *tensors):
-            launch = super().bind(*tensors)
+    class ReplayKernel(backend.TensorKernel):
+        def bind(self, *args, **kwargs):
+            launch = super().bind(*args, **kwargs)
 
             def invoke():
-                runtime.call("aclrtSynchronizeStream", [ct.c_void_p], self.stream)
+                stream = runtime.torch.npu.current_stream(runtime.device_index)
+                runtime.call(
+                    "aclrtSynchronizeStream",
+                    [ct.c_void_p],
+                    ct.c_void_p(stream.npu_stream),
+                )
                 launch()
 
             return invoke
 
-    with patch.object(backend, "KernelLaunch", ReplayLaunch):
+    with patch.object(backend, "TensorKernel", ReplayKernel):
         yield

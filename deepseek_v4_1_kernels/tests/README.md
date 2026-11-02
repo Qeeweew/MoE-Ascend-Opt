@@ -80,6 +80,19 @@ PYTHONPATH=Int8-gemm/build/lib:moe_ascend_npu:.:"${PYTHONPATH:-}" \
 参数、真实checkpoint开关、性能边界与多卡
 未部署范围见[Grouped GEMM](../docs/mxfp4_grouped_gemm.md)。
 
+`operators:int4_gemm` 使用独立 signed INT4/group32 参考，覆盖 −8…7、零/次正规/
+非二次幂scale、M0/1/6/17/129/513、输出canary、非默认stream与更新A/P/scale的Graph。
+需要传入唯一 `--output` 目录；`--shapes 5120:576 288:5120` 选择TP8原生尺寸。
+`--decode-slots 1 --micro-k 64` 选择实测小batch配置，`--weight-format mxfp4`
+对同一plain流水做独立E2M1回归。大问题数值检查最多抽17行，小问题检查完整输出；
+canary始终完整检查。性能入口为 `benchmarks.int4_gemm`，见[INT4合同与PMU](../docs/int4_gemm.md)。
+
+`operators:mxfp4_grouped_gemm --weight-format int4` 验证独立INT4 grouped入口，
+默认仍为MXFP4。两格式共用空专家/尾行/canary、非默认stream及更新A/P/scale/路由的
+Graph资格；INT4使用独立signed −8…7及FP16 group32参考。`--metadata`选择紧凑表，
+省略则检查GroupList。性能入口`benchmarks.int4_grouped_gemm`分别记录唯一权重量与
+M tile重读量，并用Default PMU逐次核对AIV实际GM→UB字节；见[权重带宽](../docs/int4_grouped_gemm.md)。
+
 原 `repros/mhc_nested_raw.py` 已纳入 `probes/mhc_nested_raw.py` 和
 `compiler/test_nested_raw.py`。CPU 反例与同步回归属于 AscendFlow 自身的
 `tests/sync/test_nested_cell_channels.py`；不再保留一个无验收入口的悬置复现。

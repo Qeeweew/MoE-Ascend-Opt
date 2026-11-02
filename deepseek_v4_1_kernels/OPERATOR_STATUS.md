@@ -26,6 +26,8 @@ AscendFlow 缺失能力暂用 Ascend C；小型通用编译器特性单独验证
 | CPU MXFP4 MoE | packed4bit、单字节重编码scale、group32激活、内部NUMA TP、4×20 worker | GEMM/MoE/真实checkpoint验证见外层CPU MoE文档；新增有界packed export |
 | NPU 流式 MXFP4 MoE | packed ABI4；NUMA注册pinned ring、CPU压缩rank重排、双缓冲tile解码、FP32 scale广播及BF16专家GEMM | 全nibble/E0..254与负零、CPU TP1/2/4/8完整/尾tile逐位解码、真实3专家M1/6/33、ring/跨engine、原语及C++桥接Graph、真实SGLang适配器通过；当前ABI的HTTP性能未复测；[合同](docs/mxfp4_prefill.md) |
 | MXFP4 × FP16 NPU grouped GEMM | 本项目plain/grouped共用rank-INT4 v2解码与FP16 S/2；router直接metadata、融合FP32 SwiGLU、原生TP8 K/N无padding；显式SGLang runner | 数值/Graph、本地TP1/2/4/8及路由兼容回归通过；旧padding性能资格撤回；原生TP8上下投影12配置×3轮快于匹配plain；TP1持续gate/up8192行、down512行及AICPU部分配置仍未达性能门槛；真实层前6专家八卡TP8数值/Graph通过，完整模型HTTP待验收；[合同与性能](docs/mxfp4_grouped_gemm.md) |
+| INT4 group32 × FP16 GEMM | AscendFlow；复用MXFP4 panel流水，signed −8…7、FP16 scale、FP16反量化/FP32 Cube累加；JIT、预绑定与Graph | INT4 90项、MXFP4 plain/grouped 84项回归与49项CPU检查通过；覆盖原生TP8尺寸、尾行/canary、更新A/P/scale的Graph。msprof op下M6上/下投影加速1.269×/1.161×，8192²为1.238×；大M约1%差异。独立plain算子，尚未接入模型或验收INT4重量化质量；[合同与PMU](docs/int4_gemm.md) |
+| INT4 group32 × FP16 grouped GEMM | 独立INT4入口与MXFP4共用分组调度、路由计划和panel流水；支持metadata/GroupList、提前bind与Graph | INT4 90项、MXFP4 45项数值/Graph回归及51项CPU检查通过。360次BasicInfo task、18次Default读取量核对通过；B6/36活跃专家，两次GMM的权重读取吞吐TP1约594 GB/s、TP8本地尺寸约330 GB/s。含scale，重读与L2另计；未接入INT4模型；[权重带宽与PMU](docs/int4_grouped_gemm.md) |
 
 TP8 grouped已移除权重与中间张量padding，严格使用gate/up K5120/N576、
 down K288/N5120、激活[M,576]→[M,288]。旧共同padding基线的性能结论撤回；

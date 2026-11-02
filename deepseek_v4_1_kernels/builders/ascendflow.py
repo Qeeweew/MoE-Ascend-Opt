@@ -36,6 +36,8 @@ OPERATORS = {
     "dense_projection": ("projection.py", "dense_projection"),
     "wo_a_projection": ("projection.py", "wo_a_projection"),
     "mxfp4_gemm": ("mxfp4.py", "mxfp4_gemm"),
+    "int4_gemm": ("int4.py", "int4_gemm"),
+    "int4_grouped_gemm": ("int4.py", "int4_grouped_gemm"),
     "mxfp4_grouped_gemm": ("mxfp4.py", "mxfp4_grouped_gemm"),
     "c1": ("sparse_attention.py", "sparse_mla"),
     "c2": ("sparse_attention.py", "sparse_mla"),

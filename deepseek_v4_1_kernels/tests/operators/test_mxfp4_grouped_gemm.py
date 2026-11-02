@@ -1,4 +1,4 @@
-"""910B qualification: independent E2M1 reference, guards and changing Graph inputs."""
+"""910B INT4/MXFP4 qualification: independent references, guards and Graph updates."""
 
 from __future__ import annotations
 
@@ -44,6 +44,8 @@ def check(actual, x, weights, ends):
 
 
 def run(args):
+    if args.weight_format == "int4" and (args.model is not None or args.build):
+        raise ValueError("INT4 qualification uses synthetic INT4 payloads and JIT")
     from ascendflow.device import health_snapshot
 
     output = args.output.resolve()
@@ -65,11 +67,17 @@ def run(args):
     from ascendflow import TorchRuntime
     from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import MXFP4GroupedGemm
 
+    op_type = MXFP4GroupedGemm
+    if args.weight_format == "int4":
+        from deepseek_v4_1_kernels.ops.int4 import Int4GroupedGemm
+
+        op_type = Int4GroupedGemm
+
     torch.npu.set_device(0)
     rng = np.random.default_rng(31)
     records = []
     with TorchRuntime() as runtime:
-        op = MXFP4GroupedGemm(
+        op = op_type(
             runtime,
             logical_k=args.k,
             logical_n=args.n,
@@ -79,6 +87,38 @@ def run(args):
             panel_k=args.panel_k,
         )
         e, n, k = op.experts, op.n, op.k
+
+        def prepare(seed=17):
+            if args.weight_format == "int4":
+                from deepseek_v4_1_kernels.ops.int4 import pack_int4_group32
+                from deepseek_v4_1_kernels.tests.references.int4 import (
+                    fixture as int_fixture,
+                )
+                from deepseek_v4_1_kernels.tests.references.int4 import (
+                    weight as int_weight,
+                )
+
+                pp, ss, ww = [], [], []
+                for expert in range(e):
+                    c, s = int_fixture(n, k, seed=seed + expert)
+                    p, scale = pack_int4_group32(c, s, panel_k=pk, block_n=bn)
+                    pp.append(p)
+                    ss.append(scale)
+                    ww.append(int_weight(c, s))
+                return np.stack(pp), np.stack(ss), ww
+            codes, exponents = (
+                fixture(e, n, k, seed=seed)
+                if args.model is None or seed != 17
+                else checkpoint(
+                    args.model,
+                    np.linspace(0, 383, e, dtype=int),
+                    projection=args.projection,
+                )
+            )
+            pp, ss = pack_experts(
+                zip(codes, exponents), n=n, k=k, count=e, panel_k=pk, block_n=bn
+            )
+            return pp, ss, [weight(c, s, k) for c, s in zip(codes, exponents)]
 
         def compute(x, p, s, gl, out, metadata):
             op(x, p, s, metadata if args.metadata else gl, out=out)
@@ -94,22 +134,11 @@ def run(args):
             values[4 : 4 + len(records)] = torch.tensor(records, dtype=torch.int64)
             return values
 
-        codes, exponents = (
-            fixture(e, n, k)
-            if args.model is None
-            else checkpoint(
-                args.model,
-                np.linspace(0, 383, e, dtype=int),
-                projection=args.projection,
-            )
-        )
         # Infer PK from the actual artifact, including TP K tails.
         policy = op.params
         pk = policy["PANEL_K"]
-        p_host, s_host = pack_experts(
-            zip(codes, exponents), n=n, k=k, count=e, panel_k=pk
-        )
-        weights = [weight(c, s, k) for c, s in zip(codes, exponents)]
+        bn = min(policy["BN"], 128)
+        p_host, s_host, weights = prepare()
         p, s = torch.from_numpy(p_host).npu(), torch.from_numpy(s_host).npu()
         cases = [([0] * e, 0), ([0] * e, 19)]
         for rows in (1, 6, 17, 33, 65, 129, 513, 1537):
@@ -157,12 +186,8 @@ def run(args):
                 compute(x, p, s, gl, out, metadata)
             addresses = [t.data_ptr() for t in (x, p, s, gl, out)]
             for number in range(4):
-                # Both rank payload and S/2 change, as do A and routing boundaries.
-                c, ex = fixture(e, n, k, seed=53 + number)
-                ph, sh = pack_experts(
-                    zip(c, ex), n=n, k=k, count=e, panel_k=pk
-                )
-                weights = [weight(a, b, k) for a, b in zip(c, ex)]
+                # Packed codes/scales, A and routing boundaries all change.
+                ph, sh, weights = prepare(53 + number)
                 p.copy_(torch.from_numpy(ph))
                 s.copy_(torch.from_numpy(sh))
                 source = (rng.standard_normal((capacity, k)) / 8).astype(np.float16)
@@ -189,6 +214,7 @@ def run(args):
         torch.npu.synchronize()
     record = {
         "status": "passed",
+        "weight_format": args.weight_format,
         "health": health,
         "policy": policy,
         "cases": records,
@@ -213,6 +239,7 @@ def main():
     parser.add_argument("--k", type=int, default=256)
     parser.add_argument("--n", type=int, default=256)
     parser.add_argument("--policy", choices=("small", "large"), default="small")
+    parser.add_argument("--weight-format", choices=("mxfp4", "int4"), default="mxfp4")
     parser.add_argument("--panel-k", type=int)
     parser.add_argument("--logical-k", type=int)
     parser.add_argument("--logical-n", type=int)
