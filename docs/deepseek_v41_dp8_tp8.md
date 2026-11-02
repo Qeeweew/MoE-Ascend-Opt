@@ -1,11 +1,11 @@
 # DeepSeek V4.1：Attention DP4/TP2 + MoE EP8 + DSpark
 
 八张 Ascend 910B3，共八个 rank。启动参数为 `--tp-size 8 --attn-dp-size 4
---dp-size 1 --ep-size 8`；路由专家按 EP8 分布，MoE TP1。入口文件名保留不变。
+--dp-size 1 --ep-size 8`；路由专家按 EP8 分布，MoE TP1。入口为 `scripts/serve_dsv41_8npu.sh`。
 
 ```bash
-bash scripts/serve_dsv41_dp8_tp8.sh --check-only
-bash scripts/serve_dsv41_dp8_tp8.sh
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash scripts/serve_dsv41_8npu.sh --check-only
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash scripts/serve_dsv41_8npu.sh
 ```
 
 模型默认为 `/mnt/models/DeepSeek-V4.1-Flash-1017`，监听 `127.0.0.1:31088`。
@@ -24,6 +24,9 @@ bash scripts/serve_dsv41_dp8_tp8.sh
 | `DSV41_PREFILL_CHUNK_SIZE` | `16384`，上游除以 attention DP4，得到本地 chunk4096 |
 | `DSV41_MEM_FRACTION_STATIC` | `0.94` |
 | `PYTORCH_NPU_ALLOC_CONF` | `expandable_segments:True,per_process_memory_fraction:0.94`，为 CANN 独立分配保留空间 |
+| `DSV41_NATIVE_DIR` | `deepseek_v4_1_kernels/build/native`，与单卡入口共用不可变库 |
+| `TASK_QUEUE_ENABLE` | `0`，Torch 与 ACL 直接提交 |
+| `MOE_DSV41_W8A8` | `1`，主模型 G256；draft/shared 保持 BF16 |
 | `MOE_DSV41_MOE_SP` | `1`，在符合条件的 MoE 边界启用本地 token 分片 |
 
 单流单独验收 local chunk8192 时设置 `DSV41_PREFILL_CHUNK_SIZE=32768`；
@@ -56,7 +59,11 @@ Engram 在主机保留共享的 FP8 codes 和 E8M0 scales，通过注册 host me
 
 AscendFlow 算子使用工具链 JIT，在 Graph 捕获前预热。native 组件按需增量构建，
 启动脚本将 `DSV41_NATIVE_DIR` 解析为不可变版本目录，后续构建发布不覆盖已加载的库。
-`--check-only` 检查 native 入口和 JIT 依赖。
+`--check-only` 检查 native 入口和 JIT 依赖，允许放在参数任意位置。
+公共环境与 native 构建命令见[部署指南](deepseek_v41.md)。
+通过 `--max-running-requests` 覆盖并发时，默认 Graph 桶也会相应扩展。
+默认开启 cache report；Radix 缓存按 attention DP rank 独立管理，前缀复用需要命中
+同一 DP rank。
 
 多卡独立验收入口见 [测试说明](../deepseek_v4_1_kernels/tests/README.md)。
 完整 1M 请求、完整任务质量和跨 batch 数值一致性需要分别验收；

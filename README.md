@@ -4,10 +4,13 @@
 `sgl-kernel-npu` 源码的前提下，通过 `moe_ascend_npu` 独立包、运行时 monkey
 patch 与 `.pth` 自动注入接入优化能力。
 
-当前重点是 **DeepSeek V4.1 / Ascend 910B**：CPU压缩MXFP4 routed experts、
-NPU BF16 shared experts、CED prefill及DSpark Graph。部署入口为
-`scripts/serve_dsv41.sh`，默认开启CED；用`DSV41_ENABLE_CED=0`关闭。
-安装、离线准备与验收边界见[部署指南](docs/deepseek_v41.md)。
+当前重点是 **DeepSeek V4.1 / Ascend 910B**，主模型 dense 使用 W8A8 G256，
+shared/draft 保持 BF16，启用 NPU Graph、Radix 和 DSpark。提供两种部署：
+
+- 八卡：`scripts/serve_dsv41_8npu.sh`，Attention DP4/TP2 + MoE EP8，1M KV 容量。
+- 单卡：`scripts/serve_dsv41_cpu_offload.sh`，压缩 MXFP4 CPU 专家、流式 NPU prefill、CED。
+
+安装、配置与验收边界见[部署指南](docs/deepseek_v41.md)和[八卡部署](docs/deepseek_v41_dp8_tp8.md)。
 
 既有**专家粒度动态卸载**路径继续保留：在固定 NPU 显存预算内缓存高频
 `(layer, expert)` 实例，命中时使用 NPU W4A16 kernel，未命中时由 CPU Q4_0

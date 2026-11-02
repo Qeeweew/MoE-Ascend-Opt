@@ -119,7 +119,7 @@ window reuse 策略为 constexpr。mHC、elementwise、projection 和 W8A8 的 M
 
 ```bash
 deepseek_v4_1_kernels/.venv/bin/python -m pytest deepseek_v4_1_kernels/tests/unit -q
-bash scripts/serve_dsv41.sh --check-only
+bash scripts/serve_dsv41_cpu_offload.sh --check-only
 ```
 
 单元测试验证 CMake 增量编译、头依赖重建、失败保留原发布、共享 runtime 生命周期。

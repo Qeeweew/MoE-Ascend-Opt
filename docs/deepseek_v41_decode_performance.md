@@ -109,7 +109,7 @@ mkdir -p deepseek_v4_1_kernels/runs/decode
 DSV41_ENABLE_DSPARK=0 ASCEND_RT_VISIBLE_DEVICES=0 \
   NANOVLLM_LIBRARY_DIR="$PWD/Int8-gemm/build/decode_bandwidth_20261028/lib" \
   NANOVLLM_MXFP4_PROFILE="$PWD/deepseek_v4_1_kernels/runs/decode/off_moe" \
-  bash scripts/serve_dsv41.sh
+  bash scripts/serve_dsv41_cpu_offload.sh
 
 python scripts/benchmark_dsv41_decode.py --concurrency 1 2 4 8 \
   --tokens 128 --rounds 3 \
