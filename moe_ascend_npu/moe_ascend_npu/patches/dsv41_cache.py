@@ -9,10 +9,12 @@ from __future__ import annotations
 import logging
 import os
 import weakref
+from contextvars import ContextVar
 
 import torch
 
 logger = logging.getLogger(__name__)
+_pool_is_draft = ContextVar("dsv41_pool_is_draft", default=False)
 
 
 def apply():
@@ -95,6 +97,9 @@ def apply():
         _dsv41_910b = True
 
         def __init__(self, *args, **kwargs):
+            # The upstream NPU configurator omits this CUDA-base constructor
+            # argument. Preserve the real builder role, especially under replay.
+            kwargs.setdefault("is_draft_worker", _pool_is_draft.get())
             ratios = kwargs.get("compression_ratios")
             if ratios is None or not set(ratios).issubset({0, 1, 2}):
                 raise ValueError("910B V4.1 cache integration serves ratios 0/1/2")
@@ -108,7 +113,11 @@ def apply():
             DeepSeekV4TokenToKVPool.__init__(self, *args, **kwargs)
             from moe_ascend_npu.patches.dsv41_prefill import ced_enabled
 
-            if ced_enabled():
+            if (
+                ced_enabled()
+                and self.request_window is None
+                and not kwargs["is_draft_worker"]
+            ):
                 from moe_ascend_npu.patches.dsv41_prefill import WindowCoverage
 
                 self._dsv41_ced_coverage = WindowCoverage(
@@ -142,7 +151,6 @@ def apply():
                     buffers.append(pool.kv_score_buffer.kv_score)
             if self.request_window is not None:
                 buffers.extend(self.request_window.state.kv_buffer)
-                buffers.append(self.request_window.tags)
                 if self.request_window.workspace is not None:
                     buffers.extend(self.request_window.workspace.kv_buffer)
             # Source-layer sharing is already represented by one pool buffer;
@@ -152,6 +160,12 @@ def apply():
                 for x in buffers
             }
             return sum(unique.values())
+
+        def get_swa_buffer(self, layer_id, loc=None):
+            if self.request_window is None:
+                return super().get_swa_buffer(layer_id, loc)
+            value = self.request_window.buffer(self._swa_local_layer_id(layer_id))
+            return value if loc is None else value.flatten(0, 1)[loc]
 
         def get_swa_key_bytes_per_token(self):
             return (self.qk_nope_head_dim + self.qk_rope_head_dim) * 2
@@ -258,6 +272,16 @@ def apply():
                 return original_allocator(*args, **kwargs)
             return super().__new__(cls)
 
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            pool = self.get_kvcache()
+            if pool.request_window is not None and not pool.needs_paged_swa_allocator:
+                # Without DSpark no paged SWA storage is needed. The NPU
+                # configurator does not pass req_to_token_pool here; its
+                # registration below completes the existing ring accounting.
+                self._swa_req_ring = True
+                self._swa_ring_cost = pool.request_window.capacity
+
         def free(self, free_index=None, *, req=None, req_to_token_pool=None):
             if free_index is not None:
                 super().free(free_index)
@@ -295,6 +319,11 @@ def apply():
 
         def register_dsv4_allocator(self, allocator):
             self._dsv41_allocator = allocator
+            if getattr(allocator, "swa_req_ring", False):
+                allocator._req_to_token_pool = self
+                allocator._size_swa = (
+                    self.available_size() * allocator.swa_ring_cost_tokens
+                )
 
         def free(self, req):
             if self._dsv41_allocator is not None:
@@ -322,7 +351,20 @@ def _patch_radix_components():
     from dataclasses import replace
 
     from sglang.srt.mem_cache.unified_cache.components import ComponentType
+    from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+    original_validator = SWAComponent.create_match_validator
+
+    def validator(component, match_device_only=False):
+        pool = component.cache.token_to_kv_pool_allocator.get_kvcache()
+        if getattr(pool, "_dsv41_910b", False) and pool.request_window is not None:
+            # Private target rings are rebuilt on admission. Paged SWA belongs
+            # to DSpark's draft and must not cap the main/index KV match.
+            return lambda node: not node.evicted
+        return original_validator(component, match_device_only)
+
+    SWAComponent.create_match_validator = validator
 
     original = UnifiedRadixCache.__init__
     original_match = UnifiedRadixCache.match_prefix
@@ -359,6 +401,8 @@ def _patch_radix_components():
     def match(self, params):
         result = original_match(self, params)
         pool = self.token_to_kv_pool_allocator.get_kvcache()
+        if getattr(pool, "_dsv41_910b", False) and pool.request_window is not None:
+            return result._replace(swa_branching_seqlen=None)
         coverage = getattr(pool, "_dsv41_ced_coverage", None)
         if coverage is None:
             return result
@@ -389,7 +433,9 @@ def _patch_radix_components():
 
     def fast(self):
         pool = self.token_to_kv_pool_allocator.get_kvcache()
-        if getattr(pool, "_dsv41_ced_coverage", None) is not None:
+        if getattr(pool, "_dsv41_ced_coverage", None) is not None or (
+            getattr(pool, "_dsv41_910b", False) and pool.request_window is not None
+        ):
             return False  # Fast tree matching would bypass the coverage check.
         return original_fast(self)
 
@@ -419,7 +465,19 @@ def _patch_radix_components():
 
 
 def _patch_planner():
+    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
     from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
+
+    original_build = KVCacheConfigurator._build_dsv4_kv_pool
+
+    def build(self, **kwargs):
+        token = _pool_is_draft.set(self.is_draft_worker)
+        try:
+            return original_build(self, **kwargs)
+        finally:
+            _pool_is_draft.reset(token)
+
+    KVCacheConfigurator._build_dsv4_kv_pool = build
 
     original = DSV4PoolConfigurator.__init__
 

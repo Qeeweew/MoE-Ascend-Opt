@@ -2,7 +2,7 @@
 
 The upstream model owns HcState selection and DSpark/logits row mapping. This
 module supplies its tail interface and failure boundary for the 910B backend.
-Encoder replay is deliberately gated until its request-window ABI is ready.
+Encoder replay is merged into the normal prefill; cached main/index KV is read-only.
 """
 
 from __future__ import annotations
@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from functools import wraps
 
 import torch
+
+CED_KEEP_TOKENS = 140
 
 
 def ced_enabled():
@@ -50,29 +52,25 @@ def validate_ced_config(config):
 
 
 def ced_tail_window(config):
-    """Keep the final SWA state plus every late layer's causal dependency halo.
-
-    A late SWA layer extends the dependency by window-1 earlier tokens. Rows
-    near the truncated boundary may be incomplete; they must never reach the
-    final window or be published as reusable cache checkpoints.
-    """
-    late_layers = config.num_hidden_layers - validate_ced_config(config)
-    return config.sliding_window + late_layers * (config.sliding_window - 1)
+    """Approximate bounded replay, including DSpark's rollback allowance."""
+    validate_ced_config(config)
+    return CED_KEEP_TOKENS
 
 
 def validate_options(cfg):
     """NPU-specific restrictions, in addition to the unchanged upstream checks."""
-    if cfg.enable_encoder_swa_bounded_replay:
-        raise ValueError(
-            "910B encoder SWA bounded replay requires the not-yet-integrated "
-            "request-window attention ABI (M2/M3)"
-        )
-    if not cfg.enable_decoder_swa_bounded_replay:
+    if not (
+        cfg.enable_decoder_swa_bounded_replay or cfg.enable_encoder_swa_bounded_replay
+    ):
         return
     from sglang.srt.model_executor.cuda_graph_config import Backend
 
     tp, ep = getattr(cfg, "tp_size", 1), getattr(cfg, "ep_size", 1)
     attn_dp = getattr(cfg, "attn_dp_size", 1)
+    if cfg.enable_encoder_swa_bounded_replay and (tp, ep, attn_dp) != (1, 1, 1):
+        raise ValueError(
+            "910B encoder SWA replay currently requires model TP/EP/attention DP=1"
+        )
     resident_dp = (
         tp == attn_dp == 8
         and ep in (1, 2, 4, 8)
@@ -114,8 +112,94 @@ def validate_options(cfg):
             raise ValueError(f"910B CED does not support {name} yet")
     if cfg.page_size != 128:
         raise ValueError("910B CED prefix caching requires page_size=128")
-    if not cfg.chunked_prefill_size or cfg.chunked_prefill_size < 1:
-        raise ValueError("910B CED requires a positive chunked-prefill-size")
+    if not cfg.chunked_prefill_size or cfg.chunked_prefill_size < 256:
+        raise ValueError("910B bounded replay requires chunked-prefill-size >= 256")
+
+
+def merged_prefill(batch, runner):
+    """A worker-only view: leave scheduler allocation/accounting unchanged.
+
+    The scheduler already charges 128 replay rows on request admission. Cached
+    locations are retained for reads; the backend projects/writes sources only
+    for the original uncached suffix.
+    """
+    window = runner.token_to_kv_pool.request_window
+    if (
+        window is None
+        or not batch.forward_mode.is_extend_without_speculative()
+        or getattr(batch, "_dsv41_main_prefix", None) is not None
+    ):
+        return batch
+    view = copy(batch)
+    prefixes, counts, ids, locations, floors, history = [], [], [], [], [], []
+    replayed = False
+    offset = 0
+    hasher = runner.model.model.engram_hasher
+    history_size = hasher.max_ngram_size - 1 if hasher is not None else 0
+    resets = batch.encoder_swa_reset
+    requests = batch.req_pool_indices_cpu
+    for i, (req, prefix, count) in enumerate(
+        zip(batch.reqs, batch.prefix_lens, batch.extend_lens)
+    ):
+        reset = resets[i]
+        start = max(0, prefix - 128) if reset else prefix
+        if reset and prefix % 128:
+            raise ValueError("SWA replay requires a page-aligned cached prefix")
+        if start < prefix and (
+            req.multimodal_inputs is not None
+            or req.input_embeds is not None
+            or req.positional_embed_overrides is not None
+        ):
+            raise ValueError("cached encoder SWA replay requires token-only text")
+        request = int(requests[i])
+        if reset:
+            window.valid_starts[request] = start
+        floors.append(window.valid_starts.get(request, 0))
+        prefixes.append(start)
+        counts.append(prefix - start + count)
+        if start < prefix:
+            replayed = True
+            ids.append(
+                torch.tensor(
+                    req.full_untruncated_fill_ids[start:prefix],
+                    dtype=torch.int64,
+                    device=runner.device,
+                )
+            )
+            # Replay queries read cache pages through req_to_token. They have
+            # no write locations, including for DSpark's draft KV injection.
+            locations.append(
+                torch.full(
+                    (prefix - start,), -1, dtype=torch.int64, device=runner.device
+                )
+            )
+        locations.append(batch.out_cache_loc[offset : offset + count])
+        ids.append(batch.input_ids[offset : offset + count])
+        offset += count
+        if history_size:
+            h = list(
+                req.full_untruncated_fill_ids[max(0, start - history_size) : start]
+            )
+            history.append([0] * (history_size - len(h)) + h)
+    # Preserve the scheduler's resolved device suffix (including future IDs).
+    # Only cached replay IDs need a new transfer on this forward stream.
+    view.input_ids = torch.cat(ids) if replayed else batch.input_ids
+    view.prefill_input_ids_cpu = None
+    view.prefix_lens, view.extend_lens = prefixes, counts
+    view.extend_num_tokens = sum(counts)
+    view.out_cache_loc = torch.cat(locations) if replayed else batch.out_cache_loc
+    view.extend_logprob_start_lens = [
+        n + p - s
+        for n, p, s in zip(batch.extend_logprob_start_lens, batch.prefix_lens, prefixes)
+    ]
+    view.engram_history = (
+        torch.tensor(history, dtype=torch.int32, device=runner.device)
+        if history_size
+        else None
+    )
+    view._dsv41_main_prefix = list(batch.prefix_lens)
+    view._dsv41_swa_floor = floors
+    return view
 
 
 @dataclass(frozen=True)
@@ -205,20 +289,24 @@ def apply():
             validate_options(cfg)
             if cfg.enable_decoder_swa_bounded_replay:
                 validate_ced_config(model_config_of(args).hf_config)
-                if getattr(cfg, "attn_dp_size", 1) > 1:
-                    # The 910B eligibility checks above own decoder CED. Keep
-                    # upstream's common V4.1 checks without its CUDA/HIP-only
-                    # DP platform gate. Prefill graphs are already disabled,
-                    # so this validation-only copy cannot lose resolutions.
-                    checked = copy(args)
-                    checked._resolved_overrides = [
-                        *(getattr(args, "_resolved_overrides", None) or ()),
-                        (
-                            "910B decoder CED validation",
-                            {"enable_decoder_swa_bounded_replay": False},
-                        ),
-                    ]
-                    return original_validate(checked)
+            if cfg.enable_encoder_swa_bounded_replay or (
+                cfg.enable_decoder_swa_bounded_replay
+                and getattr(cfg, "attn_dp_size", 1) > 1
+            ):
+                # Eligibility is checked above; retain the other upstream
+                # V4.1 checks without its CUDA-only bounded-replay gates.
+                checked = copy(args)
+                checked._resolved_overrides = [
+                    *(getattr(args, "_resolved_overrides", None) or ()),
+                    (
+                        "910B bounded replay validation",
+                        {
+                            "enable_decoder_swa_bounded_replay": False,
+                            "enable_encoder_swa_bounded_replay": False,
+                        },
+                    ),
+                ]
+                return original_validate(checked)
         return original_validate(args)
 
     from moe_ascend_npu.patches.dsv41_aux import apply as apply_aux
@@ -229,6 +317,14 @@ def apply():
     original_batch = ForwardBatch.init_new.__func__
     original_enter_dp = deepseek_v4.enter_late_layer_dp
     original_exit_dp = deepseek_v4.exit_late_layer_dp
+
+    @dataclass
+    class ReplayForwardBatch(ForwardBatch):
+        # EagerRunner and its input registry use dataclasses.replace(). Only
+        # declared fields survive those views; dynamic attributes are dropped.
+        _dsv41_main_prefix: list[int] | None = None
+        _dsv41_swa_floor: list[int] | None = None
+        _dsv41_prompt_lengths: list[int] | None = None
 
     def enter_dp(fb, counts):
         saved = original_enter_dp(fb, counts)
@@ -257,7 +353,20 @@ def apply():
             raise ValueError(
                 "910B CED cannot return hidden states of all prompt tokens"
             )
-        return original_batch(cls, batch, runner, *args, **kwargs)
+        batch_type = (
+            ReplayForwardBatch
+            if not runner.is_draft_worker
+            and runner.model_config.hf_config.model_type == "deepseek_v41"
+            and batch.forward_mode.is_extend_without_speculative()
+            else cls
+        )
+        fb = original_batch(batch_type, batch, runner, *args, **kwargs)
+        for name in ("_dsv41_main_prefix", "_dsv41_swa_floor"):
+            setattr(fb, name, getattr(batch, name, None))
+        fb._dsv41_prompt_lengths = [
+            max(r.extend_end, len(r.origin_input_ids)) for r in batch.reqs
+        ]
+        return fb
 
     def scatter_tail(tail, rows, num_tokens):
         if not isinstance(tail, TailRows):
@@ -330,6 +439,8 @@ def apply():
     @wraps(original_prefill)
     def prefill(worker, *args, **kwargs):
         backend = worker.model_runner.attn_backend
+        if backend.pool.request_window is not None:
+            args = (merged_prefill(args[0], worker.model_runner), *args[1:])
         if not getattr(backend, "ced_enabled", False):
             return original_prefill(worker, *args, **kwargs)
         try:
@@ -348,3 +459,87 @@ def apply():
     deepseek_v4.enter_late_layer_dp = enter_dp
     deepseek_v4.exit_late_layer_dp = exit_dp
     DSparkWorkerV2._forward_prefill = prefill
+    _install_encoder_replay()
+
+
+def _install_encoder_replay():
+    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.tp_worker import TpModelWorker
+    from sglang.srt.model_executor import encoder_swa_replay
+    from sglang.srt.model_executor.runner.base_runner import BaseRunner
+    from sglang.srt.runtime_context import get_exec
+
+    from moe_ascend_npu.patches.dsv41_window import install
+
+    install()
+    original_prepare = ScheduleBatch.prepare_for_extend
+    original_worker = TpModelWorker.forward_batch_generation
+    original_replay = encoder_swa_replay.run_encoder_swa_replay
+    original_cap = Req._compute_max_prefix_len
+    original_dummy = BaseRunner._dummy_run
+
+    def prepare(batch):
+        if not get_exec().features.enable_encoder_swa_bounded_replay:
+            return original_prepare(batch)
+        resets = [r.kv.req_pool_idx is None or r.is_retracted for r in batch.reqs]
+        for req in batch.reqs:
+            if req.return_logprob and req.logprob_start_len not in (
+                -1,
+                len(req.origin_input_ids),
+            ):
+                raise ValueError(
+                    "encoder SWA replay cannot return cached prompt logprobs"
+                )
+        # The upstream guard also rejects cold multimodal requests. Only
+        # cached replay needs that restriction; merged_prefill checks it.
+        with get_exec().features.override(enable_encoder_swa_bounded_replay=False):
+            result = original_prepare(batch)
+        batch.encoder_swa_reset = resets
+        return result
+
+    def cap(req, length):
+        limit = original_cap(req, length)
+        if get_exec().features.enable_encoder_swa_bounded_replay:
+            if any(
+                getattr(req, name, None) is not None
+                for name in (
+                    "multimodal_inputs",
+                    "input_embeds",
+                    "positional_embed_overrides",
+                )
+            ):
+                # Media/embedding replay needs its own prepared-input contract.
+                # Keep these requests functional through ordinary cold prefill.
+                return 0
+            # Leave a complete decoder/draft window in the newly allocated suffix.
+            limit = min(limit, max(0, length - CED_KEEP_TOKENS))
+        return limit
+
+    @wraps(original_worker)
+    def worker_forward(worker, batch=None, *args, **kwargs):
+        if (
+            batch is not None
+            and worker.model_runner.token_to_kv_pool.request_window is not None
+        ):
+            batch = merged_prefill(batch, worker.model_runner)
+        return original_worker(worker, batch, *args, **kwargs)
+
+    def replay(worker, batch):
+        if worker.model_runner.token_to_kv_pool.request_window is None:
+            return original_replay(worker, batch)
+        # Already merged into this same model forward, including MoE collectives.
+
+    @wraps(original_dummy)
+    def dummy(runner, *args, **kwargs):
+        if runner.model_runner.is_draft_worker:
+            # The upstream dummy runner treats the target's global feature as
+            # a draft request-window flag; DSpark's draft stays paged.
+            with get_exec().features.override(enable_encoder_swa_bounded_replay=False):
+                return original_dummy(runner, *args, **kwargs)
+        return original_dummy(runner, *args, **kwargs)
+
+    ScheduleBatch.prepare_for_extend = prepare
+    Req._compute_max_prefix_len = cap
+    TpModelWorker.forward_batch_generation = worker_forward
+    encoder_swa_replay.run_encoder_swa_replay = replay
+    BaseRunner._dummy_run = dummy

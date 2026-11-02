@@ -39,6 +39,7 @@ def workspace_case(config):
     torch.set_num_threads(1)
     cache = torch.zeros((2, 128, 1, 512), dtype=torch.bfloat16, device="npu")
     pool = SimpleNamespace(
+        request_window=None,
         register_request_state_owner=lambda owner: None,
         get_swa_buffer=lambda layer: cache,
         index_pools={

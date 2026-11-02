@@ -26,6 +26,7 @@ def main():
     mapping = torch.cat((mapping_cpu, torch.tensor([-1]))).to(device)
     pool = SimpleNamespace(
         num_req_slots=slots,
+        request_window=None,
         register_request_state_owner=lambda owner: None,
         translate_loc_from_full_to_swa=lambda indices: mapping[indices],
     )

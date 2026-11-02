@@ -41,7 +41,10 @@ class Contracts(unittest.TestCase):
         validate_options(options)
         options.enable_decoder_swa_bounded_replay = True
         validate_options(options)
-        for name, value in (("enable_encoder_swa_bounded_replay", True), ("tp_size", 2),
+        options.enable_encoder_swa_bounded_replay = True
+        validate_options(options)
+        options.enable_encoder_swa_bounded_replay = False
+        for name, value in (("tp_size", 2),
                             ("enable_lora", True), ("page_size", 64), ("enable_session_radix_cache", True)):
             invalid = copy.copy(options)
             setattr(invalid, name, value)
@@ -68,7 +71,7 @@ class Contracts(unittest.TestCase):
         config = SimpleNamespace(**json.loads((MODEL / "config.json").read_text())["text_config"])
         config.hc_pre_from_prev_sublayer = True
         self.assertEqual(validate_ced_config(config), 21)
-        self.assertEqual(ced_tail_window(config), 2541)
+        self.assertEqual(ced_tail_window(config), 140)
         for name, value in (("engram_layer_ids", [21]), ("dspark_target_layer_ids", [20, 38, 39]),
                             ("sliding_window", 64), ("hc_pre_from_prev_sublayer", False)):
             invalid = copy.copy(config)
@@ -704,9 +707,13 @@ class CEDNPU(unittest.TestCase):
             return backend.forward(query, None, None, layer, None, compress_ratio=0, attn_sink=sinks)
 
         with torch.inference_mode():
-            forward()
+            stream = torch.npu.Stream()
+            stream.wait_stream(torch.npu.current_stream())
+            with torch.npu.stream(stream):
+                forward()
+            stream.synchronize()
             graph = torch.npu.NPUGraph()
-            with torch.npu.graph(graph):
+            with torch.npu.graph(graph, stream=stream):
                 output = forward()
             addresses = (pinned.cu.data_ptr(), pinned.table.data_ptr(), query.data_ptr())
             for counts in ([8192], [129, 6], [257], [8192]):

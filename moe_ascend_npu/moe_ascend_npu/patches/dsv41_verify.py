@@ -13,6 +13,7 @@ from functools import wraps
 from types import SimpleNamespace
 
 import torch
+
 from moe_ascend_npu.patches.dsv41_projection import gather_rope
 
 logger = logging.getLogger(__name__)
@@ -100,6 +101,9 @@ def _metadata_in_graph(self, fb):
     for ratio in (1, 2):
         meta.cmp_lengths[ratio].copy_(total // ratio)
         meta.residual[ratio].copy_(total % ratio)
+    if self.request_window is not None:
+        meta.ring_window = self.request_window
+        self.request_window.prepare(meta, width=width)
 
 
 def _record(self, layer, source):
@@ -219,6 +223,8 @@ def _commit_sources(meta):
             rope_positions=record.committed_rope,
             status=record.status,
         )
+    if hasattr(meta, "ring_window"):
+        meta.ring_window.commit_verify(meta)
 
 
 def _commit_graph(meta, device):

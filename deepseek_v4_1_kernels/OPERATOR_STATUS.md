@@ -79,8 +79,9 @@ cache owner、实际 MQA C0/C1/C2、mHC、Engram、CPU routed/NPU shared 重叠�
 差异；**跨 batch 一致性和任务质量仍未验收**。
 Radix 128/256-token 前缀缓存的 10 请求回归已通过，5 组冷/热/共享前缀/请求释放后
 重入的输出 token 与 selected logprob 完全一致，DSpark 与 Graph batch 1..8 保持开启。
-CED已接通真实上游层循环，13项局部检查、跨chunk及图文server回归通过；
-同进程固定prompt、零缓存命中时TTFT实测加速1.81348倍。encoder replay尚未实现。
+CED已接通真实上游层循环。单卡CPU卸载路径的请求私有BF16 SWA与合并encoder replay
+已通过局部数值/Graph、真实eager输入registry、Radix SWA驱逐及32K重复请求、32769-token
+跨chunk的有限HTTP回归。多卡encoder replay尚未接入；完整任务质量与最长上下文仍待验收。
 不能从这些回归推断完整适配。部署入口与验收边界见
 [部署指南](../docs/deepseek_v41.md)。
 

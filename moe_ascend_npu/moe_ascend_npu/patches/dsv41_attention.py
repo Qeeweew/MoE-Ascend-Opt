@@ -46,7 +46,9 @@ class DSV41AttentionBackend(AttentionBackend):
             raise ValueError("V4.1/910B attention CP is not qualified")
         attn_tp = args.tp_size // args.attn_dp_size
         if args.tp_size % args.attn_dp_size or attn_tp not in (1, 2, 4):
-            raise ValueError("V4.1/910B supports attention TP1/2/4 with complete DP groups")
+            raise ValueError(
+                "V4.1/910B supports attention TP1/2/4 with complete DP groups"
+            )
         self.local_heads = self.config.num_attention_heads // attn_tp
         self.batch_capacity = args.max_running_requests
         chunk = args.chunked_prefill_size
@@ -63,6 +65,7 @@ class DSV41AttentionBackend(AttentionBackend):
         self.sources = {}
         self.request_prefixes = {}
         self.pool.register_request_state_owner(self)
+        self.request_window = self.pool.request_window
         self.forward_metadata = None
         self.low_ratio_prefill_graph = False
         self.tail_forward_metadata = None
@@ -86,6 +89,8 @@ class DSV41AttentionBackend(AttentionBackend):
 
     def clear_request_state(self, request):
         self.request_prefixes.pop(request, None)
+        if self.request_window is not None:
+            self.request_window.valid_starts.pop(request, None)
         self.invalid_requests.discard(request)
         for source in self.sources.values():
             source.state.committed_lengths[request].zero_()
@@ -124,7 +129,10 @@ class DSV41AttentionBackend(AttentionBackend):
                 swa=WindowAttention(self.runtime, heads=self.local_heads),
                 sparse={
                     r: SparseAttention(
-                        self.runtime, ratio=r, window_reuse=window_reuse, heads=self.local_heads
+                        self.runtime,
+                        ratio=r,
+                        window_reuse=window_reuse,
+                        heads=self.local_heads,
                     )
                     for r in (1, 2)
                 },
@@ -224,7 +232,9 @@ class DSV41AttentionBackend(AttentionBackend):
         batch, rows = fb.batch_size, fb.input_ids.numel()
         counts = list(fb.extend_seq_lens_cpu)
         if len(counts) != batch or any(n < 0 for n in counts):
-            raise ValueError("V4.1 prefill requires one nonnegative query count per request")
+            raise ValueError(
+                "V4.1 prefill requires one nonnegative query count per request"
+            )
         lengths = fb.seq_lens_cpu[:batch].to(device="cpu", dtype=torch.int32)
         if bool(((lengths < 0) | (lengths > self.context_len)).any()):
             raise ValueError("V4.1 request exceeds deployment context capacity")
@@ -295,7 +305,11 @@ class DSV41AttentionBackend(AttentionBackend):
             torch.where(dummy, 0, torch.tensor(counts, dtype=torch.int32, device="cpu"))
         )
         meta.starts.copy_(
-            torch.where(dummy, 0, lengths.long() - torch.tensor(counts, dtype=torch.int64, device="cpu"))
+            torch.where(
+                dummy,
+                0,
+                lengths.long() - torch.tensor(counts, dtype=torch.int64, device="cpu"),
+            )
         )
         meta.table.copy_(swa_pages)
         meta.compressed_table.copy_(pages)
@@ -319,11 +333,54 @@ class DSV41AttentionBackend(AttentionBackend):
             meta.cmp_lengths[r].copy_(lengths // r)
             meta.residual[r].copy_(lengths % r)
         self.forward_metadata = meta
+        meta.window.zero_()
+        meta.source_rows = None
+        if self.request_window is not None:
+            floors = torch.tensor(
+                fb._dsv41_swa_floor, dtype=torch.int64, device=self.device
+            )
+            self.request_window.prepare(meta, counts=counts, floors=floors)
+            main_prefix = fb._dsv41_main_prefix
+            source_counts = [
+                int(length) - prefix for length, prefix in zip(lengths, main_prefix)
+            ]
+            source_rows = torch.cat(
+                [
+                    torch.arange(int(cu[i + 1]) - count, int(cu[i + 1]), device="cpu")
+                    for i, count in enumerate(source_counts)
+                ]
+            )
+            meta.source_rows = source_rows.to(self.device)
+            meta.source_cu = (
+                torch.tensor([0] + source_counts, dtype=torch.int32)
+                .cumsum(0)
+                .int()
+                .to(self.device)
+            )
+            meta.source_starts = torch.tensor(
+                main_prefix, dtype=torch.int64, device=self.device
+            )
+            meta.source_counts = torch.tensor(
+                source_counts, dtype=torch.int32, device=self.device
+            )
+            meta.source_slots = meta.full_slots.index_select(0, meta.source_rows)
+            meta.window[:, 0].copy_(
+                (
+                    fb.positions
+                    - floors.repeat_interleave(
+                        torch.tensor(counts, device=self.device), output_size=rows
+                    )
+                    + 1
+                )
+                .clamp(1, 128)
+                .int()
+            )
         if self.ced_enabled:
             # CPU coverage bookkeeping happens outside decode/verify capture.
             coverage = self.pool._dsv41_ced_coverage
-            full_cpu = meta.full_slots.cpu()
-            coverage.invalidate(full_cpu)
+            if coverage is not None:
+                full_cpu = meta.full_slots.cpu()
+                coverage.invalidate(full_cpu)
             self._init_tail_metadata(fb, meta, cu, counts, lengths)
 
     def _stage_decode_metadata(self, fb):
@@ -392,17 +449,31 @@ class DSV41AttentionBackend(AttentionBackend):
         for ratio in (1, 2):
             meta.cmp_lengths[ratio].copy_(total // ratio)
             meta.residual[ratio].copy_(total % ratio)
+        if self.request_window is not None:
+            self.request_window.prepare(meta, width=1)
 
     def _init_tail_metadata(self, fb, full, cu, counts, lengths):
-        from deepseek_v4_1_kernels.ops.ced import tail_capacity
         from moe_ascend_npu.patches.dsv41_prefill import TailRows
 
-        rows = tail_capacity(cu, self.ced_window)
-        mapping = self.ced.metadata(
-            full.cu[: full.batch + 1].contiguous(), window=self.ced_window, capacity=rows
-        )
+        prompt_lengths = getattr(fb, "_dsv41_prompt_lengths", None)
+        cutoffs = [
+            max(0, p - self.ced_window)
+            for p in (
+                prompt_lengths if prompt_lengths is not None else lengths.tolist()
+            )
+        ]
+        tail_counts = [
+            max(1, min(n, int(length) - cutoff)) if n else 0
+            for n, length, cutoff in zip(counts, lengths, cutoffs)
+        ]
+        row_map = torch.cat(
+            [
+                torch.arange(int(cu[i + 1]) - n, int(cu[i + 1]), dtype=torch.int32)
+                for i, n in enumerate(tail_counts)
+            ]
+        ).to(self.device)
+        rows = sum(tail_counts)
         tail = self._bucket(full.batch, rows, "tail")
-        tail_counts = [min(n, self.ced_window) for n in counts]
         tail_cu = (
             torch.tensor([0] + tail_counts, dtype=torch.int32, device="cpu")
             .cumsum(0)
@@ -417,8 +488,8 @@ class DSV41AttentionBackend(AttentionBackend):
         tail.accepted.masked_fill_(full.accepted == 0, 0)
         tail.starts.copy_(lengths.long() - torch.tensor(tail_counts, device="cpu"))
         tail.starts.masked_fill_(full.accepted == 0, 0)
-        self.ced.gather(full.full_slots, mapping.row_map, out=tail.full_slots)
-        self.ced.gather(full.swa_slots, mapping.row_map, out=tail.swa_slots)
+        self.ced.gather(full.full_slots, row_map, out=tail.full_slots)
+        self.ced.gather(full.swa_slots, row_map, out=tail.swa_slots)
         for r in (1, 2):
             tail.cmp_lengths[r].copy_(full.cmp_lengths[r])
             tail.residual[r].copy_(full.residual[r])
@@ -435,17 +506,34 @@ class DSV41AttentionBackend(AttentionBackend):
         )
         tail.window[:rows, 0].copy_(floor_lengths)
         tail.late_layer_tail = TailRows(
-            token_indices=mapping.row_map.long(),
-            positions=self.ced.gather(
-                fb.positions.long().contiguous(), mapping.row_map
+            token_indices=row_map.long(),
+            positions=self.ced.gather(fb.positions.long().contiguous(), row_map),
+            extend_seq_lens=torch.tensor(
+                tail_counts, dtype=torch.int32, device=self.device
             ),
-            extend_seq_lens=mapping.tail_cu[1:] - mapping.tail_cu[:-1],
             extend_seq_lens_cpu=tail_counts,
             swa_out_cache_loc=tail.swa_slots,
-            row_map=mapping.row_map,
+            row_map=row_map,
             movement=self.ced,
         )
         self.tail_forward_metadata = tail
+        if self.request_window is not None:
+            floor = torch.maximum(
+                torch.tensor(fb._dsv41_swa_floor, device=self.device),
+                torch.tensor(cutoffs, device=self.device),
+            )
+            plan = self.request_window.prepare(tail, counts=tail_counts, floors=floor)
+            row_floor = floor.repeat_interleave(
+                torch.tensor(tail_counts, device=self.device), output_size=rows
+            )
+            valid = plan.positions >= row_floor
+            tail.swa_slots.masked_fill_(~valid, -1)
+            plan.commit_dst.masked_fill_(~valid, -1)
+            tail.window[:, 0].copy_(
+                (plan.positions - row_floor + 1).clamp(1, 128).int()
+            )
+            self.request_window.activate(full.ring_plan)
+            return
         # No device readback in the layer loop or the completion hooks.
         keep = torch.cat(
             [
@@ -487,6 +575,8 @@ class DSV41AttentionBackend(AttentionBackend):
         for name, value in updates.items():
             setattr(fb, name, value)
         self.forward_metadata = tail
+        if self.request_window is not None:
+            self.request_window.activate(tail.ring_plan)
         return saved
 
     def exit_late_layer_tail(self, saved, fb):
@@ -500,6 +590,8 @@ class DSV41AttentionBackend(AttentionBackend):
             for name, value in fields.items():
                 setattr(fb, name, value)
             self._tail_saved = None
+            if self.request_window is not None:
+                self.request_window.activate(self.forward_metadata.ring_plan)
 
     def publish_ced_prefill(self):
         if self._ced_pending is not None:
@@ -521,6 +613,13 @@ class DSV41AttentionBackend(AttentionBackend):
             self.forward_metadata.swa_slots,
             self.pool.get_swa_buffer(layer_id).squeeze(2),
         )
+        if self.request_window is not None:
+            if forward_batch.forward_mode.is_target_verify():
+                self.forward_metadata.ring_plan.pending[layer_id].copy_(
+                    swa_k.view(-1, 512)
+                )
+            else:
+                self.request_window.commit(layer_id, swa_k)
 
     def _source(self, layer):
         from deepseek_v4_1_kernels.ops import CompressorState, ProjectedCompressor
@@ -549,16 +648,22 @@ class DSV41AttentionBackend(AttentionBackend):
             # its complete C1/C2 rows are already retained with FULL pages and
             # no pending-pair payload is needed. Subsequent odd chunk/decode
             # boundaries use this request's committed pending pair.
-            source.state.committed_lengths[meta.requests.long()] = meta.starts
-            kv, scores = layer.compressor.project(x)
+            selected = getattr(meta, "source_rows", None)
+            source_x = x if selected is None else x.index_select(0, selected)
+            starts = meta.starts if selected is None else meta.source_starts
+            cu = meta.cu if selected is None else meta.source_cu
+            accepted = meta.accepted if selected is None else meta.source_counts
+            full_slots = meta.full_slots if selected is None else meta.source_slots
+            source.state.committed_lengths[meta.requests.long()] = starts
+            kv, scores = layer.compressor.project(source_x)
             prepared = source.prepare(
                 kv.contiguous(),
                 None if scores is None else scores.contiguous(),
-                meta.cu[: meta.batch + 1],
+                cu[: meta.batch + 1],
                 meta.requests,
             )
-            completion, rope_positions, _status = source.commit(prepared, meta.accepted)
-            slots = torch.where(completion >= 0, meta.full_slots // r, -1).long()
+            completion, rope_positions, _status = source.commit(prepared, accepted)
+            slots = torch.where(completion >= 0, full_slots // r, -1).long()
             trig = gather_rope(layer.freqs_cis, rope_positions)
             if layer.indexer is not None and layer.indexer.owns_k:
                 index = layer.indexer
@@ -614,7 +719,13 @@ class DSV41AttentionBackend(AttentionBackend):
         sinks = attn_sink.contiguous()
         if compress_ratio == 0:
             out = m.swa(
-                query, cache, m.table, m.cu, m.lengths, sinks, m.window,
+                query,
+                cache,
+                m.table,
+                m.cu,
+                m.lengths,
+                sinks,
+                m.window,
             )
         else:
             r = compress_ratio

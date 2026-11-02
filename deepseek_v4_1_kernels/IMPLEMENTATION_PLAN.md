@@ -6,8 +6,9 @@
 小 bug / 通用小特性可以在独立 compiler worktree 修复，并单独验证。
 
 2026-10-27 下一步专项见 [CED 与 bounded replay 实施方案](../docs/design/deepseek_v41_prefill_optimizations.md)。
-CED已接通NPU eager prefill，启动脚本默认开启；同进程零缓存命中的TTFT对照为1.81348倍。
-请求私有SWA与encoder replay尚未接入；后续按该顺序实施并分别验收。
+CED已接通NPU eager prefill；单卡CPU卸载入口默认同时开启CED与encoder replay。
+单卡CPU卸载路径已实现请求私有BF16 SWA与合并encoder replay；局部数值、Graph及真实
+batch/缓存分配器回归通过，完整服务验收见部署文档。多卡encoder replay仍未接入。
 NPU流式MXFP4 prefill已实现并通过独立验证，激活留NPU、只传活跃专家，默认行数阈值8192；
 单字节scale和4bit权重保留CPU压缩格式，所有层共享有界workspace。
 pinned ring已绑定物理NPU对应NUMA并验证页归属；CPU worker将压缩panel在普通内存中重排后
@@ -46,7 +47,8 @@ CPU TP 为内部 NUMA 分片和 FP32 规约，默认4 NUMA×20 worker，与 HCCL
 |32–35|1|20|32，消费 candidate|
 |36–39|1|20|36，消费 candidate|
 
-CED cut=21：层0..20全长 prefill，层21..39按请求取最后≤128行；decode/verify 仍跑40层。
+CED cut=21：层0..20全长 prefill，层21..39仅保留prompt末尾140行（含投机回退余量）；
+更早chunk只保留占位行。采用近似bounded replay，decode/verify仍跑40层。
 切点依据最后 KV source；保留全长 KV、tail 映射及 mHC pending，不能仅截 hidden。
 NPU Graph 保持开启；权重/cache/workspace 地址稳定；forward 不进行 JIT。
 流式eager MoE只回读有界expert counts/有效性标记，不回读激活；decode/verify仍使用CPU Graph。

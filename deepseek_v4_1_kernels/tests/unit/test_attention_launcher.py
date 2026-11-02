@@ -97,6 +97,7 @@ def test_single_card_profile(launcher):
     assert command[command.index("--moe-offload-quant-type") + 1] == "mxfp4"
     assert command[command.index("--tp-size") + 1] == "1"
     assert "--enable-decoder-swa-bounded-replay" in command
+    assert "--enable-encoder-swa-bounded-replay" in command
     assert command[-2:] == ["--port", "31090"]
     environment = json.loads(result.stderr.splitlines()[-1])
     assert environment["MOE_DSV41_NPU_EXPERTS"] == "0"

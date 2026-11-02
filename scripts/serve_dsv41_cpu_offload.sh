@@ -18,11 +18,17 @@ export DSV41_NPU_PREFILL_TILE_ROWS="${DSV41_NPU_PREFILL_TILE_ROWS:-1024}"
 export DSV41_NPU_PREFILL_TRANSFER_SLOTS="${DSV41_NPU_PREFILL_TRANSFER_SLOTS:-8}"
 export DSV41_NPU_PREFILL_NUMA_NODE="${DSV41_NPU_PREFILL_NUMA_NODE:-auto}"
 DSV41_ENABLE_CED="${DSV41_ENABLE_CED:-1}"
+DSV41_ENABLE_ENCODER_REPLAY="${DSV41_ENABLE_ENCODER_REPLAY:-1}"
 DSV41_PREFILL_FEATURE_ARGS=()
 case "${DSV41_ENABLE_CED}" in
     0) ;;
     1) DSV41_PREFILL_FEATURE_ARGS+=(--enable-decoder-swa-bounded-replay) ;;
     *) echo "DSV41_ENABLE_CED must be 0 or 1" >&2; exit 2 ;;
+esac
+case "${DSV41_ENABLE_ENCODER_REPLAY}" in
+    0) ;;
+    1) DSV41_PREFILL_FEATURE_ARGS+=(--enable-encoder-swa-bounded-replay) ;;
+    *) echo "DSV41_ENABLE_ENCODER_REPLAY must be 0 or 1" >&2; exit 2 ;;
 esac
 DSV41_REQUESTS=$(dsv41_option --max-running-requests "${DSV41_MAX_RUNNING_REQUESTS:-8}")
 dsv41_positive_integer max-running-requests "${DSV41_REQUESTS}"

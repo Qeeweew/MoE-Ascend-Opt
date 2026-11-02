@@ -22,8 +22,15 @@ SGLang，不修改 SGLang 或 sgl-kernel-npu 源码。
 - CPU NUMA TP 与模型 TP 独立：默认四个 NUMA 节点，每节点20个计算 worker。
 - 两个入口共享 mHC 融合、W8A8、AscendFlow C++ launch、WAR stream 同步和
   allocator 设置。`TASK_QUEUE_ENABLE=0` 让 Torch 与直接 ACL launch 保持提交顺序。
-- 单卡默认开启 CED、Radix、DSpark 和 target/draft NPU Graph。CED 按最后 KV
-  source 确定切点，只在晚层计算请求尾部及必要的 SWA halo。encoder replay 尚未接入。
+- 单卡默认开启 CED、encoder SWA bounded replay、Radix、DSpark 和 target/draft
+  NPU Graph。CED 按最后 KV source 确定切点，晚层仅保留 prompt 尾部140个 query；
+  更早的 chunk 只留一个占位 query，不写 target SWA ring。
+- Target SWA 使用请求私有的 BF16 ring。命中主 KV 后，将前缀末尾128个 token 与未命中
+  后缀合并 prefill；replay 部分只恢复 SWA，不投影或覆盖已缓存的主 KV / Indexer。
+  Decoder SWA 不参与前缀缓存准入；DSpark 只有接受的输入 token 才提交到 ring。
+- Bounded replay 采用官方的近似恢复语义，不要求与全长 prefill 逐位一致。前缀命中为
+  decoder/draft 留出140个 token，再按128-token页对齐。图像和预计算 embedding 请求
+  使用普通冷 prefill，不复用其前缀。
 
 ## 安装与构建
 
@@ -72,6 +79,7 @@ MOE_DSV41_NPU_PREFILL=0 ASCEND_RT_VISIBLE_DEVICES=0 \
 |---|---|
 | `MOE_DSV41_W8A8` | `1`；设 `0` 使用原 dense BF16 路径 |
 | `DSV41_ENABLE_CED` | `1`；设 `0` 关闭脚本默认 CED |
+| `DSV41_ENABLE_ENCODER_REPLAY` | `1`；单卡请求私有 SWA 与合并 replay，设 `0` 使用分页 target SWA |
 | `DSV41_ENABLE_DSPARK` | `1`；每次五个 draft token 加一个 target anchor |
 | `DSV41_PREFILL_CHUNK_SIZE` | `32768` |
 | `DSV41_MEM_FRACTION_STATIC` | `0.60`；为32K活跃张量、流式专家和 Graph 保留空间 |
@@ -108,8 +116,10 @@ Chat API 使用 V4.1 模板以及 `deepseekv41` 工具、`deepseek-v41` 推理�
 ## 验证边界
 
 CPU 压缩权重、NUMA TP、NPU eager/Graph 桥接、流式 prefill 选择与 Graph 回退
-有独立数值验收入口。短 prompt、并发、跨 chunk 和 Radix 的有限回归不能代表
-完整任务质量、跨 batch 数值一致性、encoder replay 或最长上下文验收。
+有独立数值验收入口。单卡私有 SWA / encoder replay 已通过局部数值、更新输入的 Graph、
+实际 eager batch / Radix 驱逐，以及32K重复请求和32769-token跨chunk的有限HTTP回归。
+这些检查不能代表完整任务质量、跨 batch 数值一致性或最长上下文验收；多卡 encoder
+replay 尚未接入。
 
 - [CPU MoE 合同与测试](mxfp4_cpu_moe.md)
 - [流式 NPU prefill](../deepseek_v4_1_kernels/docs/mxfp4_prefill.md)
