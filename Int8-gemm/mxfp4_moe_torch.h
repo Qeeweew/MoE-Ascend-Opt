@@ -54,7 +54,7 @@ struct MXFP4MoEHandle : torch::CustomClassHolder {
     }
     int64_t packed_bytes() const { return int64_t(engine->packed_bytes()); }
     std::vector<int64_t> packed_layout() const { return engine->packed_layout(); }
-    int64_t packed_npu_abi() const { return 3; }
+    int64_t packed_npu_abi() const { return 4; }
     void copy_expert_packed(int64_t expert, const at::Tensor& output) const {
         TORCH_CHECK(expert >= 0 && expert < engine->config().experts, "invalid MXFP4 expert id");
         TORCH_CHECK(output.device().is_cpu() && output.scalar_type() == at::kByte &&

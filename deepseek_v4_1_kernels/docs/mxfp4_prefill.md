@@ -11,9 +11,11 @@ E2M1 的3位幅值编码为 `a=2e+m`。指数为0时数值为 `m/2`，其余为
 双倍幅值相邻增量在编码4、6处改变，因此
 `mag2=a+max(a-4,0)+2*max(a-6,0)`。
 
-910B 直接 `Cast(int4b_t → half)` 得到有符号整数 `q∈[-8,7]`。
-FP4 使用符号幅值，所以 `negative=(q<0)`、`a=q+8*negative`，不能使用 `abs(q)`。
-在 FP16 中精确计算 `mag2` 并恢复符号，再转 FP32。
+CPU 导出时将符号幅值 nibble 无损转换为有符号 rank：正幅值编码为0..7，
+负幅值编码为−1..−7，−8专门保存负零。CPU 驻留的 SDOT 权重布局和编码不变。
+910B 直接 `Cast(int4b_t → half)` 后，对 FP16 位模式执行
+`bits += max(abs_bits - 0x4400, 0)`，将 rank 5/6/7 映射为双倍 E2M1 幅值6/8/12；
+负数使用相同修正，rank −8单独恢复为负零，随后转 FP32。
 CPU 驻留 scale 的编码为 `c=ROR8(E+22,1)`。预取阶段以NEON恢复指数并写成
 单字节 `uint8(E-1)`；设备只需Cast和移位构造 `2^(E-128)` 的IEEE FP32位模式。
 相乘后舍入为 BF16；E=0/1 用次正规位模式，E=255 在 CPU 加载时拒绝。
@@ -26,9 +28,11 @@ tile内按行存放相邻nibble对和scale；末尾不足1024列的tile只存实
 禁止将nibble shuffle的16字节写入和scale的单字节写入直接散布到pinned ring。
 H=5120时每worker最多21.25 KiB，80 worker合计1.66 MiB，按历史最大panel复用，
 不随专家数或模型层数增长；没有新增常驻模型副本。进入NPU路径后统一采用此布局。
-CPU与native都检查packed ABI3，避免旧扩展和新解码库混用。
+CPU与native都检查packed ABI4，避免旧扩展和新解码库混用。
 
 每个专家一次 kernel 解码全部 NUMA shards，输出 BF16 gate/up `[2I,H]`、down `[H,I]`。
+设备内部使用两组压缩输入/BF16输出 tile，分别按搬入和写回完成事件管理生命周期；
+解码与下一 tile 的搬入、上一 tile 的写回重叠。尾 tile 只处理实际元素，不在 UB 补齐K。
 激活为 BF16，gate 仅上限 clamp、up 对称 clamp，FP32 SiLU 后舍入 BF16；
 两次 BF16 GEMM 后按路由权重累计到 FP32 输出，最后舍入 BF16。
 这与 CPU group-32 INT8 激活量化路径有数值差异，不能要求两者逐位一致。

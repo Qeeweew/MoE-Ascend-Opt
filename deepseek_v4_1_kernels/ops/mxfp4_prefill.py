@@ -1,6 +1,6 @@
 """910B MXFP4 streaming decode and bounded routed-expert primitives.
 
-CPU workers stage compact 8x1024 adjacent-nibble tiles and uint8(E8M0-1) scales into a
+CPU workers stage compact 8x1024 signed-rank tiles and uint8(E8M0-1) scales into a
 bounded pinned ring. Payload size is unchanged; no second host model copy.
 """
 
@@ -69,6 +69,11 @@ class MXFP4PrefillOps(NativeOperator):
         self.segments = entries.shape[0]
         self.metadata = entries.to(self.device)
         self.library = load_library(native_library_path(directory=library_dir))
+        abi = getattr(self.library, "mxfp4_packed_abi", None)
+        if abi is None or abi() != 4:
+            raise RuntimeError(
+                "incompatible MXFP4 packed ABI; rebuild native mxfp4_prefill"
+            )
         for name in ("decode", "gather", "scatter", "activate"):
             setattr(self, "_" + name, getattr(self.library, f"mxfp4_{name}"))
 

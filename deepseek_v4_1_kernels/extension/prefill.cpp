@@ -60,6 +60,7 @@ void prefill_expert(const at::Tensor &x, const at::Tensor &order, const at::Tens
 }
 } // namespace
 void register_prefill(torch::Library &m) {
+    m.def("mxfp4_packed_abi() -> int", []() -> int64_t { return 4; });
     m.def("mxfp4_prefill_expert(Tensor x, Tensor order, Tensor routing, Tensor(a!) output, Tensor "
           "gu, Tensor down, Tensor(b!) gathered, Tensor(c!) gateup, Tensor(d!) activated, "
           "Tensor(e!) y, int first, int count, float limit, int cores) -> ()",

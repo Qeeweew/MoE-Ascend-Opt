@@ -227,7 +227,7 @@ class StreamedMXFP4MoE:
         numa_node=None,
     ):
         self.engine, self.experts, self.limit = engine, experts, float(limit)
-        if engine.packed_npu_abi() != 3:
+        if engine.packed_npu_abi() != 4:
             raise RuntimeError("incompatible CPU NPU-export ABI; rebuild nanovllm_ext")
         device = npu_device(device)
         layout = tuple(engine.packed_layout())

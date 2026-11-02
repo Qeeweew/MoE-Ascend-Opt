@@ -14,6 +14,45 @@ from deepseek_v4_1_kernels.tests.references.mxfp4_prefill import dequantize, ref
 from deepseek_v4_1_kernels.tests.support.mxfp4 import check, engine_for, weights
 
 
+def decode_geometry():
+    # Full 1024-column tiles followed by compact tails, including every real
+    # CPU TP shard width (I=2304 -> K=2304/1152/576/288 for down).
+    h, inter = 1280, 2304
+    expert = weights(1, h, inter)[0]
+    expected_gu = torch.cat([dequantize(*expert[j : j + 2]) for j in (0, 2)])
+    expected_down = dequantize(*expert[4:6])
+    for tp in (1, 2, 4, 8):
+        engine = engine_for([expert], h, inter, tp=tp)
+        op = MXFP4PrefillOps(engine.packed_layout(), h, inter)
+        assert engine.packed_npu_abi() == op.library.mxfp4_packed_abi() == 4
+        host = torch.empty(op.bytes, dtype=torch.uint8, pin_memory=True)
+        engine.copy_expert_packed_npu(0, host)
+        packed = host.npu()
+        gu = torch.full(
+            (2 * inter, h), float("nan"), dtype=torch.bfloat16, device="npu"
+        )
+        down = torch.full((h, inter), float("nan"), dtype=torch.bfloat16, device="npu")
+        for replay in (False, True):
+            if replay:
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph):
+                    op.decode(packed, gu, down)
+                gu.fill_(float("nan"))
+                down.fill_(float("nan"))
+                graph.replay()
+            else:
+                op.decode(packed, gu, down)
+            assert torch.equal(
+                gu.cpu().view(torch.int16), expected_gu.view(torch.int16)
+            )
+            assert torch.equal(
+                down.cpu().view(torch.int16), expected_down.view(torch.int16)
+            )
+        print(
+            f"PASS rank decoder full/tail tiles, CPU TP={tp}, eager/Graph", flush=True
+        )
+
+
 def scale_boundaries(op, h, inter):
     expert = []
     for n, k in ((inter, h), (inter, h), (h, inter)):
@@ -201,6 +240,7 @@ def main():
     print("PASS decoder Graph replay with updated compressed bytes", flush=True)
     graph_chain(engine, experts, op, host, packed, gu, down)
     scale_boundaries(op, h, inter)
+    decode_geometry()
     runner = StreamedMXFP4MoE(engine, h, inter, count, tile_rows=64)
     rng = torch.Generator().manual_seed(98)
     stream = torch.npu.Stream()

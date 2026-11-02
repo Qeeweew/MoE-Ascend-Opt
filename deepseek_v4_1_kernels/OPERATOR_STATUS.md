@@ -24,7 +24,7 @@ AscendFlow 缺失能力暂用 Ascend C；小型通用编译器特性单独验证
 | draft noncausal attention | AscendFlow；动态 B/T，分页KV直接读入L1；128context+完整draft block、sink一次；无独立GM window/gather | 本轮22项含single-request257/S512与更新Graph通过；另19项独立FP64参考、future可见性、元数据边界与canary通过；SGLang B1..8/replay接线3项通过（全checkpoint加载项未运行） |
 | DSpark verify预算 | Ascend C；严格FP32 survival、向量排名、position/request稳定平局、32B安全输出 | 主代理5469+30项通过；[接口](docs/dspark_schedule.md) |
 | CPU MXFP4 MoE | packed4bit、单字节重编码scale、group32激活、内部NUMA TP、4×20 worker | GEMM/MoE/真实checkpoint验证见外层CPU MoE文档；新增有界packed export |
-| NPU 流式 MXFP4 MoE | NUMA注册pinned ring、CPU压缩panel分块重排写入、INT4直接Cast+幅值公式、scale广播、活跃专家BF16 GEMM | 全nibble/E0..254、真实3专家M1/6/33、ring/跨engine、原语及C++提交桥接Graph通过；8K/32K单MoE约2.55×/9.17×，32K chunk及32769-token跨块等23项HTTP回归通过；同进程固定32K prompt TTFT加速2.64×；[合同](docs/mxfp4_prefill.md) |
+| NPU 流式 MXFP4 MoE | packed ABI4；NUMA注册pinned ring、CPU压缩rank重排、双缓冲tile解码、FP32 scale广播及BF16专家GEMM | 全nibble/E0..254与负零、CPU TP1/2/4/8完整/尾tile逐位解码、真实3专家M1/6/33、ring/跨engine、原语及C++桥接Graph、真实SGLang适配器通过；当前ABI的HTTP性能未复测；[合同](docs/mxfp4_prefill.md) |
 | MXFP4 × FP16 NPU grouped GEMM | 本项目plain/grouped共用rank-INT4 v2解码与FP16 S/2；router直接metadata、融合FP32 SwiGLU、原生TP8 K/N无padding；显式SGLang runner | 数值/Graph、本地TP1/2/4/8及路由兼容回归通过；旧padding性能资格撤回；原生TP8上下投影12配置×3轮快于匹配plain；TP1持续gate/up8192行、down512行及AICPU部分配置仍未达性能门槛；真实层前6专家八卡TP8数值/Graph通过，完整模型HTTP待验收；[合同与性能](docs/mxfp4_grouped_gemm.md) |
 
 TP8 grouped已移除权重与中间张量padding，严格使用gate/up K5120/N576、

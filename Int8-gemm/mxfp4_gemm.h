@@ -102,7 +102,8 @@ bool pack_weight_panels(PackedWeights& out, const uint8_t* values,
                         size_t panel_begin, size_t panel_end);
 
 // Same byte count, staging-only NPU layout: compact 8x1024 tiles (partial K
-// tiles are unpadded), row-major adjacent-nibble pairs and uint8 E8M0-1 scales.
+// tiles are unpadded), adjacent signed-rank nibbles and uint8 E8M0-1 scales.
+// Ranks +/-1..7 encode signed E2M1 magnitudes; -8 preserves negative zero.
 // Writes disjoint groups of eight rows;
 // never expands weights or changes the resident CPU SDOT representation.
 void repack_npu_panels(const PackedWeights& source, uint8_t* values, uint8_t* scales,

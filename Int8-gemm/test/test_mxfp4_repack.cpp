@@ -100,7 +100,12 @@ static void byte_tests() {
                     for (int j = 0; j < k/2; ++j) {
                         const int g=j/16, first=g/32*32, width=std::min(32,k/32-first);
                         const size_t at=(row/8*(k/32)+first)*128+(row%8*width+g-first)*16+j%16;
-                        assert(nv[at] == (row < size_t(n) ? w[row*ws+j] : 0));
+                        const auto rank = [](uint8_t code) {
+                            const int magnitude = code & 7;
+                            return code == 8 ? 8 : code < 8 ? magnitude : (-magnitude) & 15;
+                        };
+                        const uint8_t raw = row < size_t(n) ? w[row*ws+j] : 0;
+                        assert(nv[at] == uint8_t(rank(raw & 15) | (rank(raw >> 4) << 4)));
                     }
                     for (int j = 0; j < k/32; ++j) {
                         const int first=j/32*32, width=std::min(32,k/32-first);

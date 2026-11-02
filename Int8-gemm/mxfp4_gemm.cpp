@@ -232,6 +232,11 @@ void repack_npu_panels(const PackedWeights& source, uint8_t* values, uint8_t* sc
     auto* staged_scales = compressed_panel.data() + size_t(groups) * 128;
     const auto low_mask = vdupq_n_u8(15);
     const auto high_mask = vdupq_n_u8(240);
+    // Signed ranks use the NPU GEMM's half-bit correction for magnitudes 5..7.
+    // Reserve rank -8 for negative zero so BF16 export stays bit-exact.
+    static constexpr uint8_t rank_codes[16] =
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 15, 14, 13, 12, 11, 10, 9};
+    const auto rank = vld1q_u8(rank_codes);
     for (size_t p = panel_begin; p < panel_end; ++p) {
         for (int g = 0; g < groups; ++g) {
             const auto* src = source.values.data() + (p * groups + g) * 128;
@@ -242,7 +247,9 @@ void repack_npu_panels(const PackedWeights& source, uint8_t* values, uint8_t* sc
             for (int half = 0; half < 8; half += 4) {
                 uint32x4_t step[4];
                 for (int s = 0; s < 4; ++s) {
-                    const auto raw = vld1q_u8(src + s * 32 + half * 4);
+                    const auto codes = vld1q_u8(src + s * 32 + half * 4);
+                    const auto raw = vorrq_u8(vqtbl1q_u8(rank, vandq_u8(codes, low_mask)),
+                                             vshlq_n_u8(vqtbl1q_u8(rank, vshrq_n_u8(codes, 4)), 4));
                     const auto even = vuzp1q_u8(raw, raw), odd = vuzp2q_u8(raw, raw);
                     const auto lo = vorrq_u8(vandq_u8(even, low_mask), vshlq_n_u8(odd, 4));
                     const auto hi = vorrq_u8(vshrq_n_u8(even, 4), vandq_u8(odd, high_mask));
