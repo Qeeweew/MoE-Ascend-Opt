@@ -1,4 +1,4 @@
-"""DSpark mean/packing fusion and removal of unused FULL-capture pruning."""
+"""DSpark mean/packing fusion and prompt-residual lifetime boundaries."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ def capture_aux(model, residual, layer_id):
 
 
 def fuse_aux_capture(original):
-    """Keep captures independent of mHC scratch, writing the final packed rows."""
+    """Pack independent captures and release prompt aliases at their last use."""
     import ast
     import inspect
     import textwrap
@@ -67,6 +67,32 @@ def fuse_aux_capture(original):
         ],
         keywords=[],
     )
+    # HcState owns the live residual. These aliases are last used here, but
+    # ordinary Python locals otherwise retain full prompt tensors across layers.
+    release_after = {
+        "mhc.HcState(hidden_states)": ("hidden_states",),
+        "state.with_residual(hidden_states)": ("before_engram", "hidden_states"),
+    }
+    released = []
+    for node in list(ast.walk(tree)):
+        body = getattr(node, "body", None)
+        if not isinstance(body, list):
+            continue
+        updated = []
+        for statement in body:
+            updated.append(statement)
+            names = ()
+            if isinstance(statement, ast.Assign):
+                names = release_after.get(ast.unparse(statement.value), ())
+            elif isinstance(statement, ast.Expr) and statement.value is captures[0]:
+                names = ("aux",)
+            if names:
+                released.append(names)
+                deletion = ast.Delete([ast.Name(name, ast.Del()) for name in names])
+                updated.append(ast.copy_location(deletion, statement))
+        node.body = updated
+    if sorted(released) != sorted([*release_after.values(), ("aux",)]):
+        raise RuntimeError("V4.1 residual ownership changed; review the model loop")
     ast.fix_missing_locations(tree)
     ast.increment_lineno(tree, first_line - 1)
     namespace = dict(original.__globals__, _dsv41_capture_aux=capture_aux)

@@ -12,6 +12,13 @@ from sglang.srt.utils import logger
 
 def apply():
     """Patch the upstream memory-pool boundary without modifying SGLang."""
+    import torch
+    import torch_npu
+
+    # transfer_to_npu redirects _snapshot but leaves CUDA's newer dump helper,
+    # which passes an unsupported augment_with_fx_traces keyword on MEM export.
+    torch.cuda.memory._dump_snapshot = torch_npu.npu.memory._dump_snapshot
+
     from sglang.srt.model_executor.model_runner import ModelRunner
 
     boundary = "init_memory_pool" if hasattr(ModelRunner, "init_memory_pool") else "alloc_memory_pool"

@@ -33,8 +33,10 @@ def check_cpu_offload(library):
     probe = torch.classes.nanovllm.MXFP4MoE(
         1, V41.hidden, V41.intermediate, 1, [0], 1, 10.0, True
     )
-    if probe.packed_npu_abi() != 3:
-        raise SystemExit("Rebuild the CPU extension: incompatible MXFP4 packed export")
+    if probe.packed_npu_abi() != 4 or library.mxfp4_packed_abi() != 4:
+        raise SystemExit(
+            "Rebuild the CPU extension and native kernels: MXFP4 packed ABI must be 4"
+        )
     layout = probe.packed_layout()
     n, k, _, scale, *_ = layout[-7:]
     if scale + n * k // 32 != 3 * V41.hidden * V41.intermediate * 17 // 32:

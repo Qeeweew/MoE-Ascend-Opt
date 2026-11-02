@@ -94,6 +94,31 @@ def _head_forward(original, *, fuse_norm=False):
         keywords=[],
     )
     if fuse_norm:
+        handoffs = []
+        for branch in ast.walk(tree):
+            if not isinstance(branch, ast.If):
+                continue
+            for index, statement in enumerate(branch.body):
+                call = statement.value if isinstance(statement, ast.Assign) else None
+                if (
+                    isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "_forward_layers_hc_pre_from_prev"
+                ):
+                    handoffs.append((branch, index, call))
+        if len(handoffs) != 1:
+            raise RuntimeError("V4.1 residual handoff changed; review the model forward")
+        branch, index, call = handoffs[0]
+        if len(call.args) != 7 or ast.unparse(call.args[1]) != "hidden_states":
+            raise RuntimeError("V4.1 layer-loop arguments changed")
+        # The outer forward must not pin the initial 4-stream tensor while the
+        # layer loop runs. Pop transfers its sole local reference to that loop;
+        # the outer frame retains only an empty Python list until return.
+        owner = ast.parse("hidden_states = [hidden_states]").body[0]
+        ast.copy_location(owner, branch.body[index])
+        branch.body.insert(index, owner)
+        call.args[1] = ast.parse("hidden_states.pop()", mode="eval").body
+
         casts[0].func = ast.Name(id="_dsv41_head_combine", ctx=ast.Load())
         casts[0].args.insert(0, ast.Name(id="self", ctx=ast.Load()))
         norms = [

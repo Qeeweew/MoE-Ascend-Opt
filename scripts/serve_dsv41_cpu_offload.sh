@@ -49,5 +49,5 @@ exec "${DSV41_PYTHON}" -m sglang.launch_server \
     --cuda-graph-bs-decode "${DSV41_GRAPH_BATCHES[@]}" \
     --max-running-requests "${DSV41_REQUESTS}" \
     --chunked-prefill-size "${DSV41_PREFILL_CHUNK_SIZE:-32768}" \
-    --mem-fraction-static "${DSV41_MEM_FRACTION_STATIC:-0.60}" \
+    --mem-fraction-static "${DSV41_MEM_FRACTION_STATIC:-0.75}" \
     --host 127.0.0.1 --port "${DSV41_PORT:-31086}" "${DSV41_ARGS[@]}"

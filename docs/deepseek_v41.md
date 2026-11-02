@@ -82,7 +82,7 @@ MOE_DSV41_NPU_PREFILL=0 ASCEND_RT_VISIBLE_DEVICES=0 \
 | `DSV41_ENABLE_ENCODER_REPLAY` | `1`；单卡请求私有 SWA 与合并 replay，设 `0` 使用分页 target SWA |
 | `DSV41_ENABLE_DSPARK` | `1`；每次五个 draft token 加一个 target anchor |
 | `DSV41_PREFILL_CHUNK_SIZE` | `32768` |
-| `DSV41_MEM_FRACTION_STATIC` | `0.60`；为32K活跃张量、流式专家和 Graph 保留空间 |
+| `DSV41_MEM_FRACTION_STATIC` | `0.75`；按 910B3 64GB、默认 32K chunk、DSpark 与 Graph 预留临时空间；增大 chunk 或并发后需重新验证 |
 | `DSV41_MAX_RUNNING_REQUESTS` | `8`；默认 Graph 桶覆盖 1 到此值 |
 | `NANOVLLM_TP_SIZE` / `NANOVLLM_TP_THREADS_PER_NODE` | `4` / `20`，CPU 内部资源预算 |
 | `NANOVLLM_LIBRARY_DIR` | `Int8-gemm/build/lib`；拒绝回退到其他位置的 CPU 扩展 |
