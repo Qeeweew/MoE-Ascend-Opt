@@ -68,7 +68,7 @@ void tile_rx8_sdot(int groups, const int8_t* a, const float* as,
         "movi v31.8b, #22\n"
         MX_ZERO_OUT
         "1:\n"
-        "prfm pldl1keep, [%[b], #1024]\n" "prfm pldl1keep, [%[b], #1088]\n"
+        "prfm pldl1keep, [%[b], #2048]\n" "prfm pldl1keep, [%[b], #2112]\n"
         "prfm pldl1keep, [%[bs], #128]\n"
         "movi v8.4s, #0\n" "movi v9.4s, #0\n"
         "movi v10.4s, #0\n" "movi v11.4s, #0\n"
@@ -137,7 +137,7 @@ void tile_rx8_bias_sdot(int groups, const int8_t* a, const float* as,
         "movi v31.4s, #0x40, lsl #16\n"
         MX_ZERO_OUT
         "1:\n"
-        "prfm pldl1keep, [%[b], #1024]\n" "prfm pldl1keep, [%[b], #1088]\n"
+        "prfm pldl1keep, [%[b], #2048]\n" "prfm pldl1keep, [%[b], #2112]\n"
         "prfm pldl1keep, [%[bs], #64]\n"
         "ldr d26, [%[bs]], #8\n"
         "tbl v27.16b, {v26.16b}, v28.16b\n" "tbl v26.16b, {v26.16b}, v29.16b\n"
@@ -218,7 +218,11 @@ void tile_rx4_sdot(int groups, const int8_t* a, const float* as,
         ".endif\n"
         MX_ZERO_OUT
         "1:\n"
-        "prfm pldl1keep, [%[b], #1024]\n" "prfm pldl1keep, [%[bs], #64]\n"
+        // NR4 reads half of each 32-byte step, but still touches both cache
+        // lines in the 128-byte group. Prefetch both, far enough ahead to
+        // overlap DRAM latency with decoding and SDOT.
+        "prfm pldl1keep, [%[b], #2048]\n" "prfm pldl1keep, [%[b], #2112]\n"
+        "prfm pldl1keep, [%[bs], #64]\n"
         ".if %c[bias]\n"
         "ldr s26, [%[bs]], #8\n"
         "tbl v26.16b, {v26.16b}, v29.16b\n" "bif v26.16b, v31.16b, v30.16b\n"

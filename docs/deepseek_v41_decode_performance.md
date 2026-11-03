@@ -1,4 +1,187 @@
-# DeepSeek V4.1 decode：关闭 DSpark 对照
+# DeepSeek V4.1 decode：DSpark 与 CPU MoE
+
+## 当前 W8A8 路径与 CPU 调度优化
+
+2026-11-03，910B3 物理 NPU0/1（均邻接 NUMA6）、Kunpeng 920，模型 TP/EP=1，
+CPU NUMA0–3各20 worker、CPU TP4，共80个计算 worker。主模型 dense 使用默认
+W8A8 G256，draft/shared 使用 BF16；开启 CED、encoder replay、Radix，以及
+target/draft Graph batch 1..8。请求按顺序测试，两个服务不同时运行推理负载。
+
+官方 chat 编码、greedy、`ignore_eos=true`；单请求生成256 token，双请求各128 token。
+每个配置一轮预热、两轮测量，下表为测量轮均值。CPU CSV 与 DSpark event 诊断均开启，
+因此是带诊断的对照；不能直接视为无诊断服务的绝对性能。
+
+| 请求 | 普通 decode token/s | 原 DSpark token/s | 调整后 DSpark token/s | 相对原 DSpark |
+|---|---:|---:|---:|---:|
+| CPU cache / bandwidth 解释 | 19.47 | 21.46 | 24.65 | +14.9% |
+| 合并有序列表的 Python 代码 | 20.54 | 35.48 | 40.56 | +14.3% |
+| prefill / decode 区别解释 | 20.29 | 20.55 | 23.68 | +15.2% |
+| 前两个 prompt 双请求，总吞吐 | 未测 | 33.63 | 37.77 | +12.3% |
+
+新旧 DSpark 对照的15个请求（含预热）、每版本3072个输出 token，token ID、文本、
+verify 次数、正确 draft 数及接受直方图全部一致。这里只验证这些固定请求；
+不代表完整任务质量、一般跨 batch 数值一致性或长上下文性能验收。
+
+### 6-token target 的真实专家复用
+
+每层36条路由平均激活约21.94–22.77个不同专家，为单 token 六个专家的3.66–3.79倍，
+每个活跃专家平均接收约1.58–1.64行。一次验证有6行，不等于权重读取增加6倍，
+也不等于六行全部复用同一组专家。
+
+以 bandwidth 解释请求为例，层均值约22.15个专家，各层均值范围约15.80–30.90。
+按活跃专家数统计，收到1/2/3/4/5/6行的比例分别约为
+67.10% / 17.75% / 7.06% / 3.74% / 2.31% / 2.04%。
+真实调用混合了不同 MR，均匀轮转路由的基准不能充分覆盖这种任务成本差异。
+
+### 已修复的 gate/up 负载不均
+
+原实现将 gate/up 按任务数量连续分给 worker，但每个任务的行数和列宽可以不同。
+部分 worker 因而集中处理高复用专家，其他 worker 已经结束，却必须在 barrier 等待。
+现在仅在 tile 行数或列宽不一致时交错分配；均匀 tile 保留连续读取。
+不改变权重格式、量化、路由、数学运算或 CPU 规约顺序，没有 batch 上限。
+
+独立合成验证：M=6、22个活跃专家，专家行数为`6,5,4,3`加18个`1`，
+每个 token 的 top-k 内专家互不重复；384个专家的权重轮换访问，排除启动 repack。
+原实现 worker 的 gate/up 平均约1.01 ms，最慢约2.92 ms，平均 barrier 等待约1.95 ms；
+交错分配后最慢约1.09 ms，等待约0.08 ms。反序 A/B 的完整 CPU MoE 为
+4.13–4.15 → 2.36–2.37 ms；DDRC 硬件读取约103 → 185 GB/s。
+这是刻意构造的混合行数基准，其加速比不能外推真实服务。
+
+真实 bandwidth 解释请求的 target CPU MoE 每层为2.679 → 2.206 ms，
+有效权重带宽155.4 → 188.8 GB/s。单步设备 event 区间如下，包含 CPU callback 等待：
+
+| 区间 | 原实现 ms | 调整后 ms |
+|---|---:|---:|
+| draft forward / proposal | 7.92 | 8.16 |
+| target forward + folded verify/accept/commit | 135.10 | 116.42 |
+| 整个 DSpark step | 143.06 | 124.62 |
+
+draft 本轮略慢约0.25 ms，总体收益来自 target。folded accept/commit 已包含于 target
+Graph，不能再单独加一次 verify 时间。CPU MoE 与 NPU shared MLP 有重叠，CPU 累计耗时
+也不能与所有 NPU kernel 时间直接相加。
+
+### 带宽、传输与输出波动
+
+同机4×20、本地 first-touch、8 GiB 工作集的纯读约311.9 GB/s。
+真实 target 调整后约189–192 GB/s 的有效权重带宽仍有距离；这个数按每个活跃专家
+计一次压缩权重，包含完整 CPU MoE 时间，并非 DRAM 流量。
+DDRC 32个控制器、无 multiplex、按约32 bytes/count交叉检查：解释请求中CPU专家所在
+NUMA节点的 decode 墙钟读取约125.8 → 143.3 GB/s；分母包含 NPU 与等待，不能当成算子带宽。
+
+独立 M=6、全部共享同一组6个专家时，完整 CPU MoE 约1.26 ms、有效权重带宽约90 GB/s，
+本次调度调整基本不提速。更窄的 NR=4 微核、指令吞吐、缓存和同步仍需继续定位；
+不能从有效字节带宽下降就认定 batch=6 已用满硬件算力。
+
+原实现11个稳定 Graph step 的 trace 中，target/draft 所有设备侧 memcpy 平均合计约
+0.94 ms/step，不到144 ms总延迟的1%；这是 MoE 显式拷贝的上界，还包含其他 Graph 拷贝。
+不含 Engram 的直接 host-memory 读取。BF16输入、路由和FP32输出每层合计约184.6 KB，
+decode 不传输专家权重。大量 `EVENT_WAIT` 是等待 CPU 计算，不能计作PCIe数据拷贝。
+
+解释请求平均接受长度约3.08，代码请求约5.12，概念解释约2.98。
+同样约143–144 ms的原始 step，接受长度不同就会产生约21与35 token/s的差异。
+单次 SSE 返回的是接受的 token 块，收到1–6个 token 的停顿长度接近；
+应同时看块间隔、每块 token 数和较长窗口的吞吐，不能按每个 SSE event 等于一个 token 计时。
+
+### 诊断入口与验收
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 DSV41_PROFILE_DIR="$PWD/runs/dsv41_cpu_profile" \
+  bash scripts/serve_dsv41_cpu_offload.sh
+
+deepseek_v4_1_kernels/.venv/bin/python scripts/benchmark_dsv41_decode.py \
+  --concurrency 1 --chat --prompt-offset 1 --tokens 256 --rounds 2 \
+  --profile-prefix "$PWD/runs/dsv41_cpu_profile/cpu_moe" --dspark-profile \
+  --output runs/dsv41_cpu_profile/http.json
+```
+
+`--dspark-profile`读取并清理上游诊断记录，输出 draft、target、整步延迟和接受分布；
+CPU CSV 额外记录每专家路由行数直方图，报告保留每个 engine 的层级统计。
+上游 observer 还可能记录 overlap scheduler 提前排入的收尾 step；
+实际接受率与输出数量应以请求 meta counters 和流式 token 差为准。
+原始 callback、每层CSV、DDRC、trace和逐请求审计保存在忽略的`runs/dspark_cpu_20261103/`。
+
+新库通过 GEMM/repack、94个 CPU MoE 用例、真实 checkpoint CPU TP=1/2/4/8参考、
+NPU FP16/BF16/FP32 eager与更新输入Graph replay、SGLang桥接及实际 shared/routed overlap
+和padding测试；包级 cache policy、repack、W4A16与fused MoE回归也通过。
+构建使用独立目录，新库按内容哈希原子发布，未覆盖已加载库。
+
+## 进一步优化：权重预取与小行数量化
+
+同日继续以上一轮负载均衡版本为基线，保持 NUMA0–3各20 worker、CPU TP4。
+NR=4 微核原来只预取每个128-byte group的一条 cache line，但实际访问两条；
+现在补齐第二条，并将 NR=4/8 的权重预取距离从1 KiB增至2 KiB。
+不超过8行的输入量化在调用线程完成，减少线程池唤醒与等待；专家计算仍用全部80 worker。
+权重格式、算术、CPU规约顺序和Graph接口不变。
+
+### 同一物理 NPU、单服务驻留的端到端对照
+
+物理NPU0顺序运行基线与本轮版本，保留W8A8、CED、Radix、encoder replay和
+target/draft Graph batch 1..8，随机种子固定。沿用前述chat请求、greedy、
+一轮预热加两轮测量；CPU CSV与DSpark诊断均开启。基线是上一轮负载均衡版本，
+下表为本轮的增量收益，不能与前表不同运行时间的绝对数值混算。
+
+| 请求 | 基线 token/s | 本轮 token/s | 增幅 |
+|---|---:|---:|---:|
+| CPU cache / bandwidth 解释 | 24.55 | 25.63 | 4.4% |
+| 合并有序列表的 Python 代码 | 41.37 | 42.20 | 2.0% |
+| prefill / decode 区别解释 | 24.37 | 24.54 | 0.7% |
+| 前两个 prompt 双请求，总吞吐 | 38.22 | 39.81 | 4.2% |
+
+0.7%的变化接近本次轮间波动，不能视为稳定收益；其余结果也只适用于这些固定请求。
+每版本15个请求、3072个输出token，包含预热；实际非空token ID数组、文本、verify次数、
+正确／提议draft数量及接受直方图逐项一致。
+
+bandwidth解释请求的单步区间如下，target包含folded verify/accept/commit：
+
+| 区间 | 基线 ms | 本轮 ms |
+|---|---:|---:|
+| draft forward / proposal | 7.57 | 7.25 |
+| target forward + folded verify/accept/commit | 117.63 | 112.59 |
+| 整个 DSpark step | 125.25 | 119.88 |
+
+同一请求target CPU MoE层均值2.215 → 2.132 ms，有效权重带宽188.0 → 195.3 GB/s；
+draft CPU MoE层均值1.139 → 1.066 ms。仍与纯读311.9 GB/s有距离。
+接受长度保持约3.08；每次SSE仍可能只接受1–6个token，因此输出速度仍会波动。
+
+首轮同时驻留两个大模型时，后启动服务的部分packed权重落到远端NUMA，
+个别draft层CPU时间明显变长，掩盖了多数层的算子收益；该轮不用于上述性能结论。
+重测改为同一NPU、单服务驻留。候选服务的4496个与packed arena大小相符的VMA中，
+没有两节点各超过10页的混合落点；首轮候选有87个，原始`numa_maps`已留档。
+这项检查用于排除明显落点干扰，不等同于对每个权重buffer的逐页归属验收。
+
+### 独立算子与瓶颈判断
+
+独立CPU测试使用H=5120、I=2304，target轮转384个专家，draft轮转128个专家。
+按基线／候选／另一实验／基线顺序测量，每次7轮取中值；基线列为前后两次均值。
+计时包含量化、路由、三个投影、激活与CPU规约，排除repack和NPU传输。
+
+| 合成路由 | 基线 ms | 本轮 ms | 延迟下降 |
+|---|---:|---:|---:|
+| M=6、top-k=6，全部共享6个专家 | 1.2613 | 1.1863 | 5.9% |
+| M=6、top-k=6，22个专家、混合行数 | 2.2358 | 2.1500 | 3.8% |
+| draft M=5、top-k=3，8个专家、混合行数 | 1.1339 | 1.0407 | 8.2% |
+
+target混合行数为`6,4,3,2,2,2,2`加15个`1`；draft为`5,3,2,1,1,1,1,1`。
+每个token内top-k仍互异。全共享场景有效权重带宽约95 GB/s，混合场景约192 GB/s；
+这里按活跃专家权重计一次有效字节，不能与DRAM实际流量等同。
+PMU独立测量中，混合路由IPC约0.9、backend stall事件／cycles约0.68，
+全共享约1.28／0.56，frontend stall约0.003，计数无multiplex。
+backend stall不能直接归因于DRAM，但预取实测改善说明仍有延迟隐藏空间；
+当前数据不足以声称batch=6已达到CPU计算峰值。
+
+按同机80核纯SDOT实测峰值13.28 TOPS、纯读311.9 GB/s粗估，roofline拐点约
+42.6 ops/byte。全部6行复用同一专家时，矩阵部分按FP4加单字节scale计算约
+`2×6/(0.5+1/32)=22.6 ops/byte`，混合路由更低。
+这个估算支持继续优化访存；实际还要承担FP4解码、分组scale、激活与同步，
+不能用纯SDOT峰值推断当前微核的可达算力，也不能把低有效带宽直接称为compute-bound。
+
+NR16宽微核、MR5/6专用宽微核与额外scale调度未带来足够的稳定增益，未接入。
+显式2 MiB对齐的大页实验虽部分提速，RSS约6.80 → 9.45 GiB，未采用。
+完整GEMM/repack、94个MoE用例、真实checkpoint TP1/2/4/8、NPU eager/Graph、
+SGLang与shared/routed overlap及包级回归均通过。
+原始数据保存在忽略的`runs/dspark_cpu_round2_20261103/`。
+
+## 历史 BF16 路径对照（2026-10-28）
 
 2026-10-28，本机顺序重启 A/B：物理 NPU0（910B3）、Kunpeng 920，模型 TP/EP=1，
 CPU NUMA TP=4、节点0–3各20个计算worker，共80个。两边使用同一份独立构建的CPU扩展，

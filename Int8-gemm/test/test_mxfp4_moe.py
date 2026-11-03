@@ -139,6 +139,18 @@ def main():
         compare(grouped, expected, f"DSpark M=6 unique_experts={unique}")
         compare(separate, expected, f"DSpark token-wise unique_experts={unique}")
         cases += 1
+    # Equal unique-expert counts do not imply equal worker costs. Exercise
+    # mixed MR=1/3/4/5/6 tiles, with distinct top-k entries within each token.
+    mixed_ids = torch.tensor([
+        [0, 1, 2, 3, 4, 5], [0, 1, 2, 3, 6, 7],
+        [0, 1, 2, 3, 8, 9], [0, 1, 2, 10, 11, 12],
+        [0, 1, 13, 14, 15, 16], [0, 17, 18, 19, 20, 21],
+    ], dtype=torch.int32)
+    mixed = shared.forward(block_x, mixed_ids, block_routing)
+    compare(mixed, reference(block_x.float(), mixed_ids, block_routing, shared_weights),
+            "DSpark mixed expert rows 6/5/4/3/18x1")
+    assert torch.equal(mixed, shared.forward(block_x, mixed_ids, block_routing))
+    cases += 1
     # Deliberately hit both clamps and keep a large negative gate unclamped.
     clamp_weights = make_weights(e=2, h=64, i=64)
     for expert in clamp_weights:

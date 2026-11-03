@@ -86,6 +86,7 @@ MOE_DSV41_NPU_PREFILL=0 ASCEND_RT_VISIBLE_DEVICES=0 \
 | `DSV41_MAX_RUNNING_REQUESTS` | `8`；默认 Graph 桶覆盖 1 到此值 |
 | `NANOVLLM_TP_SIZE` / `NANOVLLM_TP_THREADS_PER_NODE` | `4` / `20`，CPU 内部资源预算 |
 | `NANOVLLM_LIBRARY_DIR` | `Int8-gemm/build/lib`；拒绝回退到其他位置的 CPU 扩展 |
+| `DSV41_PROFILE_DIR` | 默认不设置；开启CPU callback CSV与DSpark event诊断，配合decode benchmark的`--dspark-profile`；额外日志与同步会影响墙钟 |
 | `MOE_DSV41_NPU_PREFILL` | `1`；仅大行数 prefill 使用流式 NPU 专家 |
 | `DSV41_NPU_PREFILL_MIN_TOKENS` / `DSV41_NPU_PREFILL_TILE_ROWS` | `8192` / `1024`，按实际进入 MoE 的行数选择 |
 | `DSV41_NPU_PREFILL_TRANSFER_SLOTS` | `8`，全模型共享的压缩权重传输 ring |

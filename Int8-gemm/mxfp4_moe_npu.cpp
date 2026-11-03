@@ -5,6 +5,7 @@
 #include <acl/acl_rt.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <arm_neon.h>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
@@ -72,18 +73,28 @@ public:
         const auto path = std::string(prefix) + "." + std::to_string(getpid()) + ".csv";
         file = std::fopen(path.c_str(), "w");
         TORCH_CHECK(file, "cannot open MXFP4 callback profile: ", path);
-        std::fprintf(file, "start_ns,end_ns,engine,rows,topk,active_experts,routes,weight_bytes,cpu_ms,nodes,workers\n");
+        std::fprintf(file, "start_ns,end_ns,engine,rows,topk,active_experts,routes,weight_bytes,cpu_ms,nodes,workers,experts_m1,experts_m2,experts_m3,experts_m4,experts_m5,experts_m6,experts_m7,experts_m8,experts_m9plus\n");
         std::fflush(file);
     }
     ~CallbackProfile() { if (file) std::fclose(file); }
     bool enabled() const { return file != nullptr; }
     void record(const MXFP4MoEContext& ctx, int64_t start, int64_t end, const mxfp4::MoeStats& stats) {
         std::lock_guard<std::mutex> lock(mutex);
-        std::fprintf(file, "%lld,%lld,%p,%d,%d,%d,%d,%zu,%.9f,%d,%d\n",
+        std::fprintf(file, "%lld,%lld,%p,%d,%d,%d,%d,%zu,%.9f,%d,%d",
                      static_cast<long long>(start), static_cast<long long>(end),
                      static_cast<void*>(ctx.handle->engine.get()), ctx.m, ctx.topk,
                      stats.active_experts, stats.routes, stats.streamed_weight_bytes,
                      stats.elapsed_ms, stats.nodes, stats.active_threads);
+        // Opt-in diagnostics only, outside engine timing. Count actual route
+        // multiplicity rather than inferring it from the number of unique IDs.
+        std::vector<int> counts(ctx.handle->engine->config().experts);
+        const auto* ids = static_cast<const int32_t*>(ctx.ids.data);
+        for (size_t j = 0; j < size_t(ctx.m) * ctx.topk; ++j)
+            if (ids[j] >= 0) ++counts[ids[j]];
+        std::array<int, 9> histogram{};
+        for (int count : counts) if (count) ++histogram[std::min(count, 9) - 1];
+        for (int count : histogram) std::fprintf(file, ",%d", count);
+        std::fputc('\n', file);
         std::fflush(file);
     }
 };

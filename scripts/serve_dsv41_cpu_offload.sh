@@ -11,6 +11,16 @@ export NANOVLLM_TP_SIZE="${NANOVLLM_TP_SIZE:-4}"
 export NANOVLLM_TP_THREADS_PER_NODE="${NANOVLLM_TP_THREADS_PER_NODE:-20}"
 export NANOVLLM_LIBRARY_DIR="${NANOVLLM_LIBRARY_DIR:-${DSV41_REPO_ROOT}/Int8-gemm/build/lib}"
 export PYTHONPATH="${NANOVLLM_LIBRARY_DIR}:${PYTHONPATH}"
+# Optional diagnostics use the real host callbacks and upstream DSpark events,
+# including Graph replay. Keep the extra logging/synchronization opt-in.
+if [[ -n "${DSV41_PROFILE_DIR:-}" ]]; then
+    mkdir -p -- "${DSV41_PROFILE_DIR}"
+    DSV41_PROFILE_DIR=$(cd -- "${DSV41_PROFILE_DIR}" && pwd)
+    export NANOVLLM_MXFP4_PROFILE="${NANOVLLM_MXFP4_PROFILE:-${DSV41_PROFILE_DIR}/cpu_moe}"
+    if [[ "${DSV41_ENABLE_DSPARK}" == 1 ]]; then
+        export SGLANG_DSPARK_DEBUG_DUMP="${SGLANG_DSPARK_DEBUG_DUMP:-all}"
+    fi
+fi
 export DSV41_DRAFT_WINDOW_CAPACITY="${DSV41_DRAFT_WINDOW_CAPACITY:-256}"
 export MOE_DSV41_NPU_PREFILL="${MOE_DSV41_NPU_PREFILL:-1}"
 export DSV41_NPU_PREFILL_MIN_TOKENS="${DSV41_NPU_PREFILL_MIN_TOKENS:-8192}"

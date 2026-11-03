@@ -34,6 +34,43 @@ PROMPTS = [
 ]
 
 
+def distribution(values):
+    values = sorted(values)
+    if not values:
+        return None
+    return {
+        "mean": statistics.fmean(values),
+        "p50": statistics.median(values),
+        "p90": values[int(0.9 * (len(values) - 1))],
+        "p99": values[int(0.99 * (len(values) - 1))],
+        "min": values[0],
+        "max": values[-1],
+    }
+
+
+def summarize_dspark(info):
+    """Upstream event intervals include CPU callbacks on the NPU stream.
+
+    target_verify includes the folded accept/commit epilogue when enabled;
+    adding a separate acceptance interval would count that work twice.
+    """
+    records = [
+        row
+        for state in info.get("internal_states", [])
+        for row in state.get("dspark_info_record", {}).get("records", [])
+    ]
+    result = {"steps": len(records)}
+    for field in ("step_cpu_ms", "step_gpu_ms", "draft_gpu_ms", "target_verify_gpu_ms"):
+        result[field] = distribution(
+            row[field] for row in records if row.get(field) is not None
+        )
+    accepted = [req["acc_len"] for row in records for req in row.get("reqs", [])]
+    result["accepted_tokens_histogram"] = dict(Counter(accepted))
+    result["mean_accepted_tokens"] = statistics.fmean(accepted) if accepted else None
+    result["batch_histogram"] = dict(Counter(row["bs"] for row in records))
+    return result
+
+
 def request(url, path, body=None):
     req = urllib.request.Request(
         url + path,
@@ -93,6 +130,10 @@ def generate(url, text, tokens, barrier=None, dp_rank=None):
         "ttft_ms": (events[0][0] - start) / 1e6,
         "decode_tokens_per_second": (tokens - events[0][1]) / elapsed,
         "tpot_ms": elapsed * 1000 / (tokens - events[0][1]),
+        # SSE emits an accepted block, so pauses and tokens per event must be
+        # considered together; dividing pauses by one token misstates DSpark TPOT.
+        "stream_gap_ms": distribution((b[0] - a[0]) / 1e6 for a, b in zip(events, events[1:])),
+        "stream_tokens_per_event": dict(Counter(b[1] - a[1] for a, b in zip(events, events[1:]))),
         "response": final,
     }
 
@@ -131,7 +172,27 @@ def summarize_profile(prefix, begin, end):
             "effective_weight_GBps": weight_bytes / cpu_ms / 1e6,
             "weight_GBps_over_wall": weight_bytes / (end - begin),
             "cpu_fraction_of_wall": cpu_ms * 1e6 / (end - begin),
+            "active_experts_histogram": dict(Counter(int(row["active_experts"]) for row in rows)),
+            "duplicate_route_fraction": 1 - unique / routes if routes else None,
+            "by_engine": {},
         }
+        if all("experts_m1" in row for row in rows):
+            result[key]["expert_route_rows_histogram"] = {
+                str(count): sum(int(row[f"experts_m{count}"]) for row in rows)
+                for count in range(1, 9)
+            } | {"9+": sum(int(row["experts_m9plus"]) for row in rows)}
+        # Engine addresses identify layers only within one server process.
+        # Preserve first execution order, without assuming a fixed layer count.
+        for engine in dict.fromkeys(row["engine"] for row in rows):
+            layer = [row for row in rows if row["engine"] == engine]
+            ms = sum(float(row["cpu_ms"]) for row in layer)
+            result[key]["by_engine"][engine] = {
+                "calls": len(layer),
+                "rows_histogram": dict(Counter(int(row["rows"]) for row in layer)),
+                "active_experts": distribution(int(row["active_experts"]) for row in layer),
+                "cpu_ms": distribution(float(row["cpu_ms"]) for row in layer),
+                "effective_weight_GBps": sum(int(row["weight_bytes"]) for row in layer) / ms / 1e6,
+            }
     return result
 
 
@@ -159,6 +220,10 @@ def main():
         help="Pin requests to one attention DP rank for paired measurements",
     )
     parser.add_argument("--profile-prefix", type=Path)
+    parser.add_argument(
+        "--dspark-profile", action="store_true",
+        help="Collect upstream DSpark event timing and acceptance records; launch with SGLANG_DSPARK_DEBUG_DUMP=all",
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.tokens < 2 or args.rounds < 1 or any(n < 1 for n in args.concurrency):
@@ -181,6 +246,11 @@ def main():
         "cases": [],
     }
     assert not report["server_info"].get("disable_cuda_graph", False)
+    if args.dspark_profile and not any(
+        state.get("dspark_info_record") is not None
+        for state in report["server_info"].get("internal_states", [])
+    ):
+        parser.error("--dspark-profile requires DSpark with SGLANG_DSPARK_DEBUG_DUMP=all")
     args.output.parent.mkdir(parents=True, exist_ok=True)
 
     def save():
@@ -202,6 +272,8 @@ def main():
     for concurrency in args.concurrency:
         # Warm the exact prompt mix and batch size before measured requests.
         for iteration in range(1 - args.warmup_rounds, args.rounds + 1):
+            if args.dspark_profile:
+                request(args.url, "/set_internal_state", {"server_args": {"dspark_clear_info_records": 1}})
             if args.input_tokens:
                 flush_cache(args.url)
             barrier = threading.Barrier(concurrency)
@@ -270,10 +342,21 @@ def main():
                 assert case["cpu_moe"].get("target", {}).get("calls", 0), (
                     "missing CPU profile"
                 )
+            if args.dspark_profile:
+                state = request(args.url, "/server_info")
+                case["dspark"] = summarize_dspark(state)
+                assert case["dspark"]["steps"], "missing DSpark records: launch with SGLANG_DSPARK_DEBUG_DUMP=all"
+                raw_path = args.output.with_name(
+                    f"{args.output.stem}.c{concurrency}.r{iteration}.dspark.json"
+                )
+                raw_path.write_text(json.dumps(state["internal_states"], ensure_ascii=False) + "\n")
             report["cases"].append(case)
             save()
             print(
-                json.dumps({k: v for k, v in case.items() if k != "requests"}),
+                json.dumps({k: v for k, v in case.items() if k not in ("requests", "cpu_moe")} | {
+                    "cpu_moe": {k: {f: v for f, v in group.items() if f != "by_engine"}
+                                for k, group in case.get("cpu_moe", {}).items()}
+                }),
                 flush=True,
             )
     report["status"] = "passed"

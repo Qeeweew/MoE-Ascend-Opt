@@ -51,7 +51,10 @@ CPU 先完成全部 NUMA 分片的规约，SGLang 再转换为输入 dtype；sha
   每次选用最多 8 行，尾部 5/6/7 行直接使用对应 kernel。
   MR=1..4 使用 NR=8，MR=5..8 使用 NR=4，以适应 32 个 NEON 寄存器；
   同一组权重在寄存器中解码一次供当前 tile 的全部行使用。
-- 输入量化、专家 gather 和较大输出的跨 NUMA 归并均并行进行。
+- gate/up 的 tile 行数或列宽不一致时，任务交错分给 worker，避免高复用专家集中在
+  少数 worker 上；均匀 tile 保持连续分配与流式读取。
+- 不超过 8 行的输入量化直接在调用线程完成，避免为少量行唤醒和等待 NUMA worker；
+  更多行的输入量化、专家 gather 和较大输出的跨 NUMA 归并仍并行进行。
   每个节点持有自己的中间维切片与输出 partial，归并顺序固定。
 - 默认整机预算为 4 个 NUMA 节点、每节点 20 个计算 worker，大小 batch 相同；
   显式 `nodes` / `threads_per_node` 可覆盖默认设置。
@@ -75,6 +78,10 @@ MR=5/6 的第二块激活只读取 1/2 行的紧凑存储，MR=7 的存储有一
 该 lane 不参与计算或输出。权重始终为 4 bit，输入存储格式保持不变。
 反汇编确认 MR=5..8 的快速/回退版本均无 K 循环栈读写，
 每组 NR=4 权重的 8 条 TBL 供当前全部 MR 行共享。
+
+NR=4/8 的压缩权重预取距离为 2 KiB。NR=4 虽然只使用每个 32-byte step 的一半，
+但仍访问每个 128-byte group 的两条 cache line，两条均提前预取。
+这不改变压缩权重格式、解码、量化或累加顺序，也没有增加权重暂存区。
 
 单进程 CPU、内部 TP=4、4 NUMA × 20 worker，H=5120、I=2304、384 专家、top-k=6。
 用可控合成路由让所有 token 共享同一组 6 个专家，并逐次轮转到全部 384 个专家，
@@ -251,6 +258,8 @@ clamp 和路由加权。覆盖空 M、1..17/64/257/2051 行、CPU TP=1/2/4/8、
 真实服务的 CPU callback 可用 `NANOVLLM_MXFP4_PROFILE=/absolute/path/prefix`
 显式开启测量，输出 `prefix.<pid>.csv`；默认关闭。每行记录实际活跃专家、有效路由、
 压缩权重字节数、CPU MoE 时间、NUMA/worker 数及主机单调时钟，Graph replay 同样记录。
+`experts_m1`到`experts_m8`记录恰有对应路由行数的专家数量，`experts_m9plus`记录9行及以上；
+屏蔽路由不计入，重复专家 slot 仍逐项计数。直方图与CSV写入均在CPU计时之外。
 字节数为每次调用中每个活跃专家的三个压缩投影各计一次，包含单字节scale；
 不代表重复读取、cache miss 或实际DRAM流量。
 CPU时间包含INT8量化、路由整理、专家计算、SwiGLU和CPU规约，
@@ -278,6 +287,13 @@ g++ -O3 -std=c++17 -march=armv8.2-a+dotprod+fp16 -pthread -I Int8-gemm \
   Int8-gemm/test/benchmark_mxfp4_moe.cpp -lnuma -o /tmp/benchmark_mxfp4_moe
 /tmp/benchmark_mxfp4_moe --experts 384 --batches 1,4,128,512,2048
 ```
+
+`--topk`默认6，draft可显式传3。`--route-counts`指定每个活跃专家的路由行数，
+总和须为`M×topk`，每行仍构造互异的top-k，并逐调用轮转到全部存储专家。
+例如draft可用`--experts 128 --topk 3 --batches 5 --route-counts 5,3,2,1,1,1,1,1`。
+setup中的`rss_kib`和`anon_huge_kib`在计时开始前读取，用于区分内存占用与大页实验。
+当前DSpark的混合路由、预取与端到端对照见
+[decode性能报告](deepseek_v41_decode_performance.md)。
 
 Kunpeng 920，物理 8 NUMA × 24 核，H=5120、I=2304、top-k=6。
 使用合成压缩权重、均匀轮转路由和合成输入；以下 2026-10-26 历史测试采用

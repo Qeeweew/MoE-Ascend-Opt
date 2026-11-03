@@ -156,13 +156,21 @@ struct MoE::Impl {
                 for (int col = 0; col < inter; col += columns_per_job)
                     jobs.push_back({int(a), row, std::min(row_tile, count - row), col, std::min(columns_per_job, inter - col)});
         }
+        // A verify batch often mixes one-row experts with experts shared by
+        // several tokens. Contiguous equal-count ranges then leave whole
+        // workers on the expensive experts while others wait at the barrier.
+        // Stripe unequal tiles across workers; keep contiguous streaming for
+        // uniform tiles (ordinary decode and regular large batches).
+        const bool unequal_tiles = !jobs.empty() && std::any_of(
+            jobs.begin(), jobs.end(), [&](const GateJob& job) {
+                return job.rows != jobs.front().rows || job.columns != jobs.front().columns;
+            });
         pool.execute_per_thread(threads, [&](int tid) {
             alignas(64) float gate[row_tile * column_tile], up[row_tile * column_tile];
-            // Contiguous static task ownership streams compressed weight panels;
-            // the small-M path still spreads each expert over output columns.
-            const size_t begin = jobs.size() * tid / threads;
-            const size_t end = jobs.size() * (tid + 1) / threads;
-            for (size_t job = begin; job < end; ++job) {
+            const size_t begin = unequal_tiles ? size_t(tid) : jobs.size() * tid / threads;
+            const size_t end = unequal_tiles ? jobs.size() : jobs.size() * (tid + 1) / threads;
+            const size_t step = unequal_tiles ? size_t(threads) : 1;
+            for (size_t job = begin; job < end; job += step) {
                 const auto& task = jobs[job];
                 const auto& active = ws.active[task.active];
                 const auto& expert = node.experts[active.expert];
@@ -296,7 +304,9 @@ MoeStats MoE::forward(int m, int topk, const float* x, const int32_t* ids, const
                 quantize_block32(x + size_t(r) * h + g * 32,
                     ws.input_q.data() + size_t(r) * h + g * 32, ws.input_d.data() + size_t(r) * (h / 32) + g);
     };
-    if (m == 1) quantize_row(0);
+    // A few independent rows are cheaper than waking/joining a NUMA pool.
+    // Expert GEMMs still use the configured full worker budget.
+    if (m <= 8) for (int r = 0; r < m; ++r) quantize_row(r);
     else if (m > 1) {
         const auto& node = impl_->nodes[0];
         node.executor->pool->execute_per_thread(node.threads, [&](int tid) {
