@@ -52,7 +52,10 @@ class DSV41DraftBackend(AttentionBackend):
             raise ValueError(
                 "DSpark draft requires positive batch capacity and a 128-aligned window capacity"
             )
-        self.max_seq = ((runner.model_config.context_len + 127) // 128) * 128
+        token_table = getattr(self.req_pool, 'req_to_token', None)
+        table_capacity = (runner.model_config.context_len if token_table is None
+                          else token_table.shape[1])
+        self.max_seq = ((table_capacity + 127) // 128) * 128
         self.page_columns = torch.arange(0, self.max_seq, 128, device=self.device)
         self.buckets = {}
 

@@ -39,7 +39,12 @@ class DSV41AttentionBackend(AttentionBackend):
         self.runtime = default_runtime()
         self.position = PositionQuant(device=self.device)
         self.context_len = runner.model_config.context_len
-        self.max_seq = ((self.context_len + 127) // 128) * 128
+        # The request pool includes speculative/overlap lanes after the user
+        # context limit. QLI must also see their final page: a six-row verify
+        # can cross the limit even when the accepted output is within it.
+        token_table = getattr(self.req_pool, 'req_to_token', None)
+        table_capacity = self.context_len if token_table is None else token_table.shape[1]
+        self.max_seq = ((table_capacity + 127) // 128) * 128
         self.page_columns = torch.arange(0, self.max_seq, 128, device=self.device)
         args = runner.server_args
         if getattr(args, "attn_cp_size", 1) != 1:
