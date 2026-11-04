@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from deepseek_v4_1_kernels.benchmarks.quant_grouped_gemm import (
+    compare_records,
     panel_weight_traffic,
     summarize,
 )
@@ -194,3 +195,33 @@ def test_profiler_local_indices_cannot_mix_weight_formats(tmp_path):
     summarize(argparse.Namespace(output=workload, profile=profile))
     result = json.loads((workload / "profile.json").read_text())
     assert [r["task_us"] for r in result["records"]] == [10, 40, 20, 30]
+
+
+@pytest.mark.parametrize("samples", [7, 8])
+def test_comparison_cannot_report_launch_order_penalty_as_a_kernel_regression(samples):
+    records = []
+    for sample in range(samples):
+        for backend in ("native", "ascendflow"):
+            # Identical kernels, but whichever runs first pays the same cold-start cost.
+            first = (backend == "native") == (sample % 2 == 0)
+            us = 100 + 20 * first
+            records.append(
+                dict(
+                    k=32,
+                    n=64,
+                    rows=48,
+                    active=48,
+                    format="int4",
+                    backend=backend,
+                    sample=sample,
+                    task_us=us,
+                    unique_weight_GB_s=1000 / us,
+                    issued_weight_GB_s=1000 / us,
+                    useful_MFU=10 / us,
+                )
+            )
+    if samples % 2:
+        with pytest.raises(ValueError, match="both launch orders"):
+            compare_records(records)
+    else:
+        assert compare_records(records)[0]["speedup"] == 1.0

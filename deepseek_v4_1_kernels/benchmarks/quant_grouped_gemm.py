@@ -45,8 +45,10 @@ def panel_weight_traffic(counts, k, n, bm, params):
 
 
 def workload(args):
-    if args.samples < 1 or args.graph_nodes < 1:
-        raise ValueError("positive sample and Graph node counts required")
+    if args.samples < 2 or args.samples % 2 or args.graph_nodes < 1:
+        raise ValueError(
+            "positive even sample count and positive Graph node count required"
+        )
     if (
         os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != str(args.physical)
         or os.environ.get("ASCEND_DEVICE_ID") != "0"
@@ -389,6 +391,12 @@ def compare_records(records):
                 if all(r[k] == v for k, v in dimensions.items())
                 and r["backend"] == backend
             ]
+            if all("sample" in r for r in group):
+                orders = [sum(r["sample"] % 2 == p for r in group) for p in (0, 1)]
+                if not orders[0] or orders[0] != orders[1]:
+                    raise ValueError(
+                        "comparison requires equal samples in both launch orders"
+                    )
             point[backend] = {
                 metric: statistics.median(r[metric] for r in group)
                 for metric in (
@@ -439,7 +447,12 @@ def main():
     parser.add_argument(
         "--distribution", choices=("balanced", "hot"), default="balanced"
     )
-    parser.add_argument("--samples", type=int, default=3)
+    parser.add_argument(
+        "--samples",
+        type=int,
+        default=6,
+        help="positive even count; equal samples in both launch orders",
+    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--profile", type=Path)
     args = parser.parse_args()
