@@ -12,7 +12,7 @@ def test_loader_pins_one_resolved_version(tmp_path, monkeypatch):
     new.touch()
     alias.symlink_to(old)
     loads = []
-    ops = SimpleNamespace(abi=lambda: 4)
+    ops = SimpleNamespace(abi=lambda: 5)
     monkeypatch.setattr(native, "_loaded_path", None)
     monkeypatch.setattr(native.torch.ops, "load_library", loads.append)
     monkeypatch.setattr(native.torch.ops, "dsv41", ops)

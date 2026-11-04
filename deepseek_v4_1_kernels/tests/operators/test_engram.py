@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
 from deepseek_v4_1_kernels.ops.engram import EngramTable, HostBuffer
+from deepseek_v4_1_kernels.paths import ROOT
 from deepseek_v4_1_kernels.tests.references.engram import check, reference
 from deepseek_v4_1_kernels.tests.support.engram_cpu import cpu_function
 
@@ -27,7 +27,7 @@ def run(library=None, allocation="mmap"):
         hbm = EngramTable(codes.tensor.npu(), scales.tensor.npu(), library=library)
         ids = torch.arange(256, dtype=torch.int64)
         oracle = reference(codes.tensor, scales.tensor, ids)
-        cpu = cpu_function(Path(host.library._name).parent)
+        cpu = cpu_function(ROOT / "build/tests/engram_cpu")
         cpu_output = torch.empty_like(oracle)
         cpu(
             codes.tensor.data_ptr(),

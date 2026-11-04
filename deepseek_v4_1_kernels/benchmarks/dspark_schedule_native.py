@@ -121,7 +121,7 @@ def main():
         "rounds": a.rounds,
         "rank_complexity": "O((requests*min(gamma,max_len))^2), vector scans",
         "source_sha256": hashlib.sha256(
-            (ROOT / "native/dspark_schedule.asc").read_bytes()
+            (ROOT / "native/dspark_schedule/dspark_schedule.asc").read_bytes()
         ).hexdigest(),
         "library": str(a.library.resolve()),
         "library_sha256": hashlib.sha256(a.library.read_bytes()).hexdigest(),

@@ -455,7 +455,7 @@ def main():
         "library": str(args.library.resolve()),
         "library_sha256": hashlib.sha256(args.library.read_bytes()).hexdigest(),
         "source_sha256": hashlib.sha256(
-            (ROOT / "native/compressor.asc").read_bytes()
+            (ROOT / "native/compressor/compressor.asc").read_bytes()
         ).hexdigest(),
         "health": health,
     }

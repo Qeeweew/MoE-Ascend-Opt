@@ -158,7 +158,6 @@ class _Workspace:
                         ops._launch(
                             ops._decode,
                             tensors,
-                            ops.segments,
                             stream=self.decode,
                             protect=False,
                         )
@@ -180,7 +179,6 @@ class _Workspace:
                             first,
                             count,
                             limit,
-                            ops.cores,
                         )
                         self.consumed[weight].record(self.compute)
                     self.used_transfer[transfer] = self.used_weight[weight] = True

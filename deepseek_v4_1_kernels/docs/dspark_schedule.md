@@ -1,6 +1,6 @@
 # DSpark verify-budget 调度：910B3 独立算子
 
-实现：`native/dspark_schedule.asc`、`ops.dspark_schedule.py`。
+实现：`native/dspark_schedule/dspark_schedule.asc`、`ops.dspark_schedule.py`。
 这是单个 verify-length 算子的替换，尚未接入 SGLang planner、accepted-count 或
 完整 DSpark 生成链路。没有修改 SGLang、reference 或 AscendFlow 编译器。
 

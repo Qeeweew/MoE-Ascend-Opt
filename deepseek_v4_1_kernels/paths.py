@@ -15,3 +15,12 @@ def native_library_path(library=None, *, directory=None):
         )
         library = root / "libdsv41_kernels.so"
     return Path(library).resolve(strict=True)
+
+
+def quant_family_path(output=None, *, k, n):
+    """Published K/N family; inference never imports geometry/build policy."""
+    root = Path(
+        output
+        or os.environ.get("DSV41_QUANT_GMM_DIR", ROOT / "build/quant_grouped_gemm")
+    )
+    return root.resolve() / "families" / f"K{k}-N{n}.json"

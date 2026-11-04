@@ -10,7 +10,7 @@ Ascend C 算子由 CMake 增量编译，直接链接为一个 Torch-NPU 扩展�
 再链接到 Torch-NPU 扩展；不维护单独的 bisheng 命令或运行库清单。参考 CANN 9.1 的
 `ascendc_kernel_cmake`、CATLASS 和 vllm-ascend 的同类目标组织。
 
-环境需要 CMake ≥3.22、C++17、Torch/Torch-NPU、CANN 9.1，以及 libnuma/libffi 开发库。
+环境需要 CMake ≥3.22、C++17、Torch/Torch-NPU、CANN 9.1，以及 libnuma 开发库。
 910B 使用 `dav-2201`。
 
 ```bash
@@ -37,11 +37,21 @@ cmake --build deepseek_v4_1_kernels/build/cmake --parallel 2
 升级CANN或Torch工具链后使用`--force`完整重建。
 
 扩展直接链接 Engram、QLI、RoPE/quant/cache scatter、Compressor、
-mHC Sinkhorn、Router、CED、FP8 解码、DSpark schedule 与 MXFP4 prefill。
+Router、CED、FP8 解码、DSpark schedule 与 MXFP4 prefill。
 MoE 的 gather/GEMM/activate/GEMM/scatter 整专家提交也在扩展内部，直接调用链接的 kernel。
 draft attention 直接读取分页 KV；已移除独立 GM draft-window gather。
-统一 native ABI 为 4，Engram history 使用紧凑 `[slots,3]` INT32；
+统一 native ABI 为 5，Engram history 使用紧凑 `[slots,3]` INT32；
 旧库须重新构建，不能与新 Python 接口混用。
+
+每个算子目录包含 `binding.cpp` 和一个 `<op>.asc`（量化 GEMM 保留
+`grouped_gemm.asc` 单文件）；只有实际共享的辅助代码放 `native/common/`。
+C++ 从 Tensor 提取 shape、dtype、stride，执行校验和 launch 选择。
+Python 保留调用适配、checkpoint/CPU 元数据加载和显式输出容器；不传裸地址或 tiling 结构。
+
+量化 grouped GEMM 的 BM 选择、按 stream 的 workspace、L2 bypass 和预绑定执行
+均由 C++ `QuantGemm` / `BoundQuantGemm` 管理。编译期 K/N/BM 变体仍显式预构建，
+使用同一个根 CMake 项目的 `dsv41_quant_gmm` target，按不可覆盖 manifest 加载到 C++。
+`--cce-auto-sync=off` 只用于该 kernel；其他算子保持各自的同步合同。
 
 ## AscendFlow
 
@@ -69,8 +79,9 @@ Cube tile 属于算法与存储合同。
 
 | 位置 | 职责 |
 |---|---|
-| `native/` | Ascend C 计算、host tiling 和 launch 声明 |
-| `extension/` | 原生算子的Torch注册、当前流、allocator记录和host memory所有权 |
+| `native/<op>/` | 算子的 Ascend C、C++ Torch binding、tiling 与私有 launch 声明 |
+| `native/common/` | 设备/ND/别名检查、stream 记录、扩展 ABI |
+| `native/host_memory/` | 注册主机内存与 NUMA 所有权 |
 | `ascendflow_ops/` | 直接声明`@jit`的DSL与流水线 |
 | `builders/` | 离线构建与原子发布 |
 | `ops/` | 张量接口、输出/工作区分配及算子组合 |
@@ -126,3 +137,15 @@ bash scripts/serve_dsv41_cpu_offload.sh --check-only
 启动预检检查扩展、AF metadata、CPU 压缩布局与 pinned memory，不加载模型。
 设备数值与 eager/Graph 验证见[测试入口](../tests/README.md)。原始日志与产物保留在忽略的
 `runs/`、`build/` 中，不提交；HTTP 性能验收范围见[算子状态](../OPERATOR_STATUS.md)。
+
+本轮目录与 binding 重构在 910B3 上通过 518 项 CPU 测试、9 项 resident scratch 测试，
+以及 CED、position/quant/cache、Router/plan/grouped、compressor、Engram、FP8、QLI、
+DSpark、MXFP4 pack/prefill/metadata 与 routes 串联的数值和 Graph 回归。
+MXFP4/INT4 × GroupList/metadata 共 116 项 grouped GEMM 数值/canary/Graph 用例通过，
+另检查真实 C++ 绑定的 workspace 按 stream 隔离、复用与 A/C 别名拒绝。
+14 个 device 源文件与重构前逐字节相同。
+
+同卡交错 Graph A/B 覆盖四组 K/N、48 专家、每专家 M=1/16/64/512 和两种权重格式，
+32 点输出逐位一致；原裸 launcher / C++ binding 的耗时比为 0.9899–1.0047，中位 1.0003。
+这是本次 binding 迁移的对照；完整模型 HTTP 与原 AscendFlow 全性能矩阵本轮未重跑。
+原始结果保存在本地忽略的 `runs/native-reorg/`。

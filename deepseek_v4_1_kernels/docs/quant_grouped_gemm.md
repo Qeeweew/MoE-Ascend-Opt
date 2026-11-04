@@ -64,6 +64,8 @@ deepseek_v4_1_kernels/.venv/bin/python -m \
 库以 SHA256 路径原子发布，family 只在所有成员成功后发布。设置
 `DSV41_QUANT_GMM_DIR` 可以统一构建输出与进程加载位置。推理入口只查找并加载
 已准备的 family，不启动编译；启动检查验证所有成员身份和二进制 hash。
+构建成功后原子更新 `families/K<K>-N<N>.json` 索引；推理从索引定位不可覆盖的 family，
+不导入 builder 或重新计算编译几何。
 
 ```python
 from deepseek_v4_1_kernels.ops import NativeGroupedGemm
@@ -147,3 +149,8 @@ Graph捕获、内置预热、`/health`与单请求`/generate` HTTP冒烟（8个�
 
 资格状态见 `OPERATOR_STATUS.md`。原始 JSON/CSV/trace位于忽略的 `runs/quant-gmm/`。
 单算子或六个 checkpoint 专家的结果不代表完整模型任务质量验收。
+
+原生 Torch 扩展 ABI 为 5。Python 只读取并校验不可覆盖 manifest；C++ binding
+负责 BM 策略、ND/别名校验、workspace、L2 bypass 和 launch，预绑定对象持有 Tensor。
+Graph 必须在将要捕获的 stream 上预热 workspace，并保留绑定对象至 Graph 释放。
+预编译变体通过根目录 CMake 的 `dsv41_quant_gmm` target 构建；device 算法保持不变。

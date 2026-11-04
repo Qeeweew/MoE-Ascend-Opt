@@ -117,24 +117,6 @@ class ProjectedCompressor:
         starts=None,
     ):
         tokens, batches = kv.shape[0], request_ids.numel()
-        check_tensor(
-            kv,
-            torch.bfloat16 if self.ratio == 1 else torch.float32,
-            (tokens, 512),
-            self.device,
-            "projected KV",
-        )
-        if self.ratio == 1:
-            if scores is not None:
-                raise ValueError("C1 has no score projection")
-        else:
-            check_tensor(
-                scores, torch.float32, (tokens, 512), self.device, "projected scores"
-            )
-        check_tensor(cu, torch.int32, (batches + 1,), self.device, "Cu")
-        check_tensor(request_ids, torch.int32, (batches,), self.device, "request IDs")
-        if batches == 0 and tokens:
-            raise ValueError("nonempty projected input needs at least one request")
         if out is None:
             out = torch.empty((tokens, 512), device=self.device, dtype=torch.bfloat16)
         if pooled is None:
@@ -145,13 +127,6 @@ class ProjectedCompressor:
             rope_positions = torch.empty(tokens, device=self.device, dtype=torch.int64)
         if starts is None:
             starts = torch.empty(batches, device=self.device, dtype=torch.int64)
-        check_tensor(out, torch.bfloat16, (tokens, 512), self.device, "latent")
-        check_tensor(pooled, torch.float32, (tokens, 512), self.device, "pooled FP32")
-        check_tensor(positions, torch.int64, (tokens,), self.device, "positions")
-        check_tensor(
-            rope_positions, torch.int64, (tokens,), self.device, "RoPE source positions"
-        )
-        check_tensor(starts, torch.int64, (batches,), self.device, "starts")
         tensors = (
             kv,
             scores,
@@ -166,16 +141,7 @@ class ProjectedCompressor:
             rope_positions,
             starts,
         )
-        _disjoint(tensors)
-        if batches:
-            self.library.compressor_prepare(
-                min(40, max(tokens, batches)),
-                *tensors,
-                tokens,
-                batches,
-                self.slots,
-                self.ratio,
-            )
+        self.library.compressor_prepare(*tensors, self.ratio)
         return Provisional(
             out,
             pooled,
@@ -209,26 +175,12 @@ class ProjectedCompressor:
             raise ValueError("provisional result belongs to another compressor")
         p = provisional
         tokens, batches = p.kv.shape[0], p.request_ids.numel()
-        check_tensor(
-            accepted_prefix, torch.int32, (batches,), self.device, "accepted prefix"
-        )
         if positions is None:
             positions = torch.empty(tokens, device=self.device, dtype=torch.int64)
         if rope_positions is None:
             rope_positions = torch.empty(tokens, device=self.device, dtype=torch.int64)
         if status is None:
             status = torch.empty(batches, device=self.device, dtype=torch.int32)
-        check_tensor(
-            positions, torch.int64, (tokens,), self.device, "accepted positions"
-        )
-        check_tensor(
-            rope_positions,
-            torch.int64,
-            (tokens,),
-            self.device,
-            "accepted RoPE source positions",
-        )
-        check_tensor(status, torch.int32, (batches,), self.device, "commit status")
         tensors = (
             p.kv,
             p.scores,
@@ -243,12 +195,5 @@ class ProjectedCompressor:
             status,
         )
         _disjoint((*tensors, p.latent, p.pooled, p.positions, p.rope_positions))
-        if batches:
-            self.library.compressor_commit(
-                min(40, batches),
-                *tensors,
-                batches,
-                self.slots,
-                self.ratio,
-            )
+        self.library.compressor_commit(*tensors, self.ratio)
         return positions, rope_positions, status

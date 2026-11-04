@@ -34,13 +34,13 @@ COMPONENTS = (
     "mxfp4_routes",
     "mxfp4_weight",
     "mxfp4_metadata",
+    "quant_grouped_gemm",
 )
 
 
 def _sources():
     paths = [ROOT / "CMakeLists.txt"]
-    for directory in ("native", "extension"):
-        paths.extend(p for p in (ROOT / directory).rglob("*") if p.is_file())
+    paths.extend(p for p in (ROOT / "native").rglob("*") if p.is_file())
     return {str(p.relative_to(ROOT)): _hash(p) for p in sorted(paths)}
 
 

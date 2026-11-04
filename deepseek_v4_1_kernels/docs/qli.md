@@ -3,7 +3,7 @@
 `ops.qli.py` provides a standalone INT8 Lightning Indexer, copied from the
 vllm-ascend arch22 implementation at commit
 `2581a69bcc16ee6af56e72985a15799bb5f61808`. The arithmetic headers are unchanged;
-`native/vendor/qli/SOURCE.json` records source paths and SHA256 hashes, and
+`native/qli/vendor/qli/SOURCE.json` records source paths and SHA256 hashes, and
 original copyright/license notices are retained. SDK programming references are
 `reference/cann-source/asc-devkit-public-v9.1.0/include` and `impl`.
 

@@ -5,7 +5,6 @@ Projection remains an explicit BF16 GEMM boundary. Imports never build kernels.
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 
 import numpy as np
@@ -13,13 +12,7 @@ import torch
 import torch_npu  # noqa: F401
 
 from deepseek_v4_1_kernels.paths import native_library_path
-from deepseek_v4_1_kernels.runtime.native import (
-    check_tensor as _tensor,
-)
 from deepseek_v4_1_kernels.runtime.native import load_library, record_inputs
-from deepseek_v4_1_kernels.runtime.native import (
-    require_disjoint as _disjoint,
-)
 
 
 class EngramOps:
@@ -33,123 +26,48 @@ class EngramOps:
             self.device = torch.device("npu", torch.npu.current_device())
         self.library = load_library(native_library_path(library))
 
-    def _launch(self, name, tensors, blocks, *integers):
+    def _launch(self, name, tensors, *integers):
         stream = torch.npu.current_stream(self.device)
         record_inputs(self, tensors, stream)
         getattr(self.library, f"engram_{name}")(
-            min(40, blocks),
             *tensors,
             *integers,
         )
 
     def hash(self, ids, positions, cu, slots, history, active, parameters, *, out=None):
-        """Read history without modifying it; return INT64 [2,T,24] layer-major.
-
-        ids INT32[T], positions INT64[T], cu INT32[B+1], slots INT32[B],
-        history INT32[S,3] (oldest-first), active INT32[T].
-        Unique live slots, valid monotonic cu and consecutive per-request positions
-        are caller contracts. Each hash uses only its request's accepted history.
-        """
-        rows, batch = ids.numel(), slots.numel()
-        _tensor(ids, torch.int32, (rows,), self.device, "ids")
-        _tensor(positions, torch.int64, (rows,), self.device, "positions")
-        _tensor(cu, torch.int32, (batch + 1,), self.device, "cu")
-        _tensor(slots, torch.int32, (batch,), self.device, "slots")
-        if history.ndim != 2 or history.shape[1] != 3:
-            raise ValueError("history must be [slots,3], oldest-first")
-        _tensor(history, torch.int32, history.shape, self.device, "history")
-        _tensor(active, torch.int32, (rows,), self.device, "active")
-        if parameters.device != self.device:
-            raise ValueError("hash parameters belong to another device")
-        if out is None:
-            out = torch.empty((2, rows, 24), device=self.device, dtype=torch.int64)
-        _tensor(out, torch.int64, (2, rows, 24), self.device, "out")
-        args = (
-            ids,
-            positions,
-            cu,
-            slots,
-            history,
-            active,
-            parameters.token_map,
-            parameters.multipliers,
-            parameters.primes,
-            parameters.offsets,
-            out,
+        out = (
+            ids.new_empty((2, ids.numel(), 24), dtype=torch.int64)
+            if out is None
+            else out
         )
-        _disjoint((out,), args[:-1])
-        if rows:
-            self._launch(
-                "hash",
-                args,
-                rows * 2,
-                rows,
-                batch,
-                history.shape[0],
-                parameters.token_map.numel(),
-                parameters.pad_id,
-                parameters.image_id,
-                parameters.mm_shift,
-            )
+        self._launch(
+            "hash",
+            (
+                ids,
+                positions,
+                cu,
+                slots,
+                history,
+                active,
+                parameters.token_map,
+                parameters.multipliers,
+                parameters.primes,
+                parameters.offsets,
+                out,
+            ),
+            parameters.pad_id,
+            parameters.image_id,
+            parameters.mm_shift,
+        )
         return out
 
     def commit(self, ids, cu, slots, accepted, history):
-        """Commit accepted query prefixes, excluding bonus; n=0 leaves a slot alone.
-
-        All hashes/readers must precede commit on this stream. Live slots must be
-        distinct, and 0<=accepted[b]<=cu[b+1]-cu[b]. No host sync or .item().
-        Invalid slots -1 are skipped. Each commit writes exactly three INT32s.
-        """
-        rows, batch = ids.numel(), slots.numel()
-        _tensor(ids, torch.int32, (rows,), self.device, "ids")
-        _tensor(cu, torch.int32, (batch + 1,), self.device, "cu")
-        _tensor(slots, torch.int32, (batch,), self.device, "slots")
-        _tensor(accepted, torch.int32, (batch,), self.device, "accepted")
-        if history.ndim != 2 or history.shape[1] != 3:
-            raise ValueError("history must be [slots,3]")
-        _tensor(history, torch.int32, history.shape, self.device, "history")
-        args = (ids, cu, slots, accepted, history)
-        _disjoint((history,), args[:-1])
-        if batch:
-            self._launch("commit", args, batch, rows, batch, history.shape[0])
+        self._launch("commit", (ids, cu, slots, accepted, history))
         return history
 
     def gate(self, hidden, kv, q_weight, k_weight, active, *, out=None):
-        """BF16 [T,B,D] + projected BF16 [T,(B+1)*D], per-branch FP32 RMS/dot.
-
-        q/k_weight BF16[B,D], active INT32[T]. eps=1e-20; signed-square-root
-        clamp=1e-6. No rotated checkpoint support, dtype fallback or hidden GEMM.
-        """
-        if hidden.ndim != 3:
-            raise ValueError("hidden requires [T,branches,D]")
-        rows, branches, hidden_size = hidden.shape
-        if branches < 1 or hidden_size < 64 or hidden_size % 64:
-            raise ValueError("positive branches and D aligned to 64 required")
-        # Three BF16 and five FP32 planes, plus 256 bytes of statistics.
-        if hidden_size * 26 + 256 > 192 * 1024:
-            raise ValueError("Engram gate row exceeds the 910B UB budget")
-        _tensor(hidden, torch.bfloat16, hidden.shape, self.device, "hidden")
-        _tensor(
-            kv, torch.bfloat16, (rows, (branches + 1) * hidden_size), self.device, "kv"
-        )
-        for weight, name in ((q_weight, "q_weight"), (k_weight, "k_weight")):
-            _tensor(weight, torch.bfloat16, (branches, hidden_size), self.device, name)
-        _tensor(active, torch.int32, (rows,), self.device, "active")
-        if out is None:
-            out = torch.empty_like(hidden)
-        _tensor(out, torch.bfloat16, hidden.shape, self.device, "out")
-        args = (hidden, kv, q_weight, k_weight, active, out)
-        _disjoint((out,), args[:-1])
-        if rows:
-            self._launch(
-                "gate",
-                args,
-                rows * branches,
-                rows,
-                hidden_size,
-                branches,
-                1 / math.sqrt(hidden_size),
-            )
+        out = torch.empty_like(hidden) if out is None else out
+        self._launch("gate", (hidden, kv, q_weight, k_weight, active, out))
         return out
 
 

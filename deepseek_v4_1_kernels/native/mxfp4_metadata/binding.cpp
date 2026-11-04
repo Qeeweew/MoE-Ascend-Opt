@@ -1,12 +1,12 @@
-#include "common.h"
+#include "torch.h"
 #include "mxfp4_metadata.h"
 
 namespace dsv41 {
 namespace {
 void mxfp4_metadata(const at::Tensor &ends, const at::Tensor &metadata, int64_t capacity) {
     TORCH_CHECK(ends.device().type() == c10::DeviceType::PrivateUse1 &&
-                    ends.scalar_type() == at::kLong && ends.dim() == 1 &&
-                    ends.is_contiguous() && ends.numel() > 0,
+                    ends.scalar_type() == at::kLong && ends.dim() == 1 && ends.is_contiguous() &&
+                    ends.numel() > 0,
                 "GroupList requires contiguous NPU int64 [E], E > 0");
     TORCH_CHECK(metadata.device() == ends.device() && metadata.scalar_type() == at::kLong &&
                     metadata.dim() == 1 && metadata.is_contiguous() &&
@@ -21,11 +21,10 @@ void mxfp4_metadata(const at::Tensor &ends, const at::Tensor &metadata, int64_t 
     record(ends, stream);
     record(metadata, stream);
     dsv41_mxfp4_metadata_launch(stream.stream(true), ends.data_ptr<int64_t>(),
-                               metadata.data_ptr<int64_t>(), ends.numel(), capacity);
+                                metadata.data_ptr<int64_t>(), ends.numel(), capacity);
 }
 } // namespace
-void register_mxfp4_metadata(torch::Library &m) {
-    m.def("mxfp4_metadata(Tensor ends, Tensor(a!) metadata, int capacity) -> ()",
-          &mxfp4_metadata);
+TORCH_LIBRARY_FRAGMENT(dsv41, m) {
+    m.def("mxfp4_metadata(Tensor ends, Tensor(a!) metadata, int capacity) -> ()", &mxfp4_metadata);
 }
 } // namespace dsv41

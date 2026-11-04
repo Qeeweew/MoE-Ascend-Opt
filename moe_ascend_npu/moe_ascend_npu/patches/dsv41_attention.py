@@ -213,9 +213,8 @@ class DSV41AttentionBackend(AttentionBackend):
                     meta.compressed_table[:batch],
                     residual=meta.residual[r][:batch],
                     page_count=key_storage.numel() // ((128 // r) * 128),
+                    max_key_length=self.max_seq // r,
                 )
-                plan._config.s2Size = self.max_seq // r
-                plan._config.s1Size = plan._config.maxSeqlenQ = rows
             plan = meta.qli_plans[r, mode]
             meta.plans[layer] = plan
             if mode == "source":

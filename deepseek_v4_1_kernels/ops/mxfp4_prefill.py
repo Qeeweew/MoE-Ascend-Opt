@@ -6,8 +6,6 @@ bounded pinned ring. Payload size is unchanged; no second host model copy.
 
 from __future__ import annotations
 
-import math
-
 import torch
 import torch_npu  # noqa: F401
 
@@ -16,7 +14,6 @@ from deepseek_v4_1_kernels.runtime.native import (
     NativeOperator,
     load_library,
     record_inputs,
-    require_disjoint,
 )
 
 
@@ -83,58 +80,18 @@ class MXFP4PrefillOps(NativeOperator):
             record_inputs(self, tensors, stream)
         # The extension flushes Torch producers before each native launch.
         function(
-            self.cores,
             *tensors,
             *scalars,
         )
 
     def decode(self, packed, gateup, down):
-        self._check(packed, torch.uint8, (self.bytes,), "packed expert")
-        self._check(gateup, torch.bfloat16, (2 * self.i, self.h), "gate/up")
-        self._check(down, torch.bfloat16, (self.h, self.i), "down")
-        require_disjoint((gateup, down), (packed, self.metadata))
-        self._launch(self._decode, (packed, gateup, down, self.metadata), self.segments)
+        self._launch(self._decode, (packed, gateup, down, self.metadata))
 
     def gather(self, x, order, out, first, rows, topk):
-        self._check(x, torch.bfloat16, name="activation")
-        self._check(order, torch.int64, name="route order")
-        self._check(out, torch.bfloat16, (rows, self.h), "gather output")
-        if (
-            x.ndim != 2
-            or x.shape[1] != self.h
-            or topk < 1
-            or order.ndim != 1
-            or order.numel() != x.shape[0] * topk
-            or first < 0
-            or rows < 0
-            or first + rows > order.numel()
-        ):
-            raise ValueError("invalid gather shape or route interval")
-        require_disjoint((out,), (x, order))
-        self._launch(self._gather, (x, order, out), first, rows, self.h, topk)
+        self._launch(self._gather, (x, order, out), first)
 
     def activate(self, gateup, out, rows, limit=10.0):
-        self._check(gateup, torch.bfloat16, (rows, 2 * self.i), "gate/up activation")
-        self._check(out, torch.bfloat16, (rows, self.i), "activated output")
-        if not math.isfinite(limit):
-            raise ValueError("nonfinite activation clamp")
-        require_disjoint((out,), (gateup,))
-        self._launch(self._activate, (gateup, out), rows, self.i, limit)
+        self._launch(self._activate, (gateup, out), limit)
 
     def scatter(self, x, order, weights, out, first, rows, topk):
-        self._check(x, torch.bfloat16, (rows, self.h), "expert output")
-        self._check(out, torch.float32, name="routed accumulator")
-        self._check(order, torch.int64, name="route order")
-        self._check(weights, torch.float32, name="route weights")
-        if (
-            out.ndim != 2
-            or out.shape[1] != self.h
-            or weights.shape != (out.shape[0], topk)
-            or order.shape != (weights.numel(),)
-            or first < 0
-            or rows < 0
-            or first + rows > order.numel()
-        ):
-            raise ValueError("invalid scatter shape or route interval")
-        require_disjoint((out,), (x, order, weights))
-        self._launch(self._scatter, (x, order, weights, out), first, rows, self.h, topk)
+        self._launch(self._scatter, (x, order, weights, out), first)

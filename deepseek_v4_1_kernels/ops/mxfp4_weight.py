@@ -9,7 +9,6 @@ from deepseek_v4_1_kernels.runtime.native import (
     NativeOperator,
     load_library,
     record_inputs,
-    require_disjoint,
 )
 
 
@@ -71,14 +70,9 @@ class MXFP4WeightPacker(NativeOperator):
         )
 
     def __call__(self, codes, scales, *, packed, s2):
-        self._check(codes, torch.uint8, (self.n, self.k // 2), "codes")
-        self._check(scales, torch.uint8, (self.n, self.k // 32), "scales")
-        self._check(packed, torch.int32, (self.n * self.k // 8,), "packed")
-        self._check(s2, torch.float16, (self.n * self.k // 32,), "S2")
-        require_disjoint((packed, s2), (codes, scales))
         args = (codes, scales, self.tables, packed, s2)
         record_inputs(self, args, torch.npu.current_stream(self.device))
-        self.library.mxfp4_pack(self.cores, *args, self.pk, self.bn)
+        self.library.mxfp4_pack(*args, self.pk, self.bn)
 
     def load_cpu(self, codes, scales, *, packed, s2):
         """Synchronize before reusing pinned CPU staging; final outputs stay resident.

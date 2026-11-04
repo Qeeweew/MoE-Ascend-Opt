@@ -8,36 +8,11 @@ plan and captured input tensors alive with the Graph.
 
 from __future__ import annotations
 
-from dataclasses import astuple, dataclass
-
 import torch
 import torch_npu  # noqa: F401
 
 from deepseek_v4_1_kernels.paths import native_library_path
 from deepseek_v4_1_kernels.runtime.native import load_library, record_inputs
-
-
-@dataclass
-class _Tiling:
-    bSize: int
-    n2Size: int
-    gSize: int
-    s1Size: int
-    s2Size: int
-    sparseCount: int
-    usedCoreNum: int
-    blockSize: int
-    maxBlockNumPerBatch: int
-    sparseMode: int
-    cmpRatio: int
-    returnValue: int
-    maxSeqlenQ: int
-    keyStride0: int
-    keyDequantScaleStride0: int
-    quantMode: int
-    candidateMode: int
-    candidateTopkBlocks: int
-    candidateBlockSize: int
 
 
 def _cpu_i32(value, name):
@@ -127,9 +102,9 @@ class QLIPlan:
         self._host_metadata = {}
         for name, shape in shapes.items():
             begin, count = offsets[name]
-            self._host_metadata[name] = self._upload_cpu[
-                begin : begin + count
-            ].view(shape)
+            self._host_metadata[name] = self._upload_cpu[begin : begin + count].view(
+                shape
+            )
             setattr(self, name, self._upload_npu[begin : begin + count].view(shape))
         self._control_size = offsets["pages"][0]
         self._bound_metadata = False
@@ -141,35 +116,9 @@ class QLIPlan:
             if self.mode == 1
             else None
         )
-        # Upstream double-buffered S, W, and vec1 TopK scratch, respectively.
-        self.workspace_bytes = self.cores * (
-            2 * 4 * 2048 * 4 + 16 * 128 * 2 * 2 + 4 * 2 * 2 * 2048 * 4
-        )
-        self.workspace = torch.empty(
-            (self.workspace_bytes,), dtype=torch.uint8, device=self.device
-        )
+        self.workspace = self._library.qli_workspace(self.device.index, self.cores)
+        self.workspace_bytes = self.workspace.numel()
         self._last_inputs = ()
-        self._config = _Tiling(
-            self.batch,
-            1,
-            32,
-            self.rows,
-            0,
-            512,
-            self.cores,
-            page_size,
-            self._pages_shape[1],
-            3,
-            ratio,
-            0,
-            self.rows,
-            0,
-            0,
-            0,
-            self.mode,
-            2048,
-            8,
-        )
         self.update(cu_q, lengths, residual=residual, pages=pages)
 
     def update(self, cu_q, lengths, *, residual=None, pages=None):
@@ -228,9 +177,8 @@ class QLIPlan:
             cu.clone(),
             rs.clone(),
         )
-        self._config.s2Size = int(kl.max()) if self.batch else 0
-        self._config.s1Size = int((cu[1:] - cu[:-1]).max()) if self.batch else 0
-        self._config.maxSeqlenQ = self._config.s1Size
+        self._max_k = int(kl.max()) if self.batch else 0
+        self._max_q = int((cu[1:] - cu[:-1]).max()) if self.batch else 0
         for name, value in (("cu_q", cu), ("lengths", kl), ("residual", rs)):
             self._host_metadata[name].copy_(value)
         if pages is not None:
@@ -238,7 +186,9 @@ class QLIPlan:
         count = self._upload_cpu.numel() if pages is not None else self._control_size
         self._upload_npu[:count].copy_(self._upload_cpu[:count], non_blocking=False)
 
-    def bind_metadata(self, cu_q, lengths, pages, *, residual, page_count):
+    def bind_metadata(
+        self, cu_q, lengths, pages, *, residual, page_count, max_key_length=None
+    ):
         """Use caller-owned device metadata, without host reads or a schedule.
 
         Bind before capture and keep these tensors alive with the plan. The
@@ -265,8 +215,15 @@ class QLIPlan:
                 raise ValueError(
                     f"{name} must be contiguous INT32 {shape} on {self.device}"
                 )
-        self.cu_q, self.lengths, self.residual, self.pages = cu_q, lengths, residual, pages
+        self.cu_q, self.lengths, self.residual, self.pages = (
+            cu_q,
+            lengths,
+            residual,
+            pages,
+        )
         self._max_page = page_count - 1
+        self._max_q = -1  # C++ derives the safe dynamic query bound from Q rows.
+        self._max_k = -1 if max_key_length is None else max_key_length
         self._bound_metadata = True
 
     def run(
@@ -291,95 +248,6 @@ class QLIPlan:
         candidate_output = (
             self.candidate_out if candidate_out is None else candidate_out
         )
-        tensors = [
-            (q, torch.int8, (self.rows, 32, 128), "q"),
-            (weights, torch.float16, (self.rows, 32), "weights"),
-            (q_scale, torch.float16, (self.rows, 32), "q_scale"),
-            (output, torch.int32, (self.rows, 512), "out"),
-        ]
-        for value, dtype, shape, name in tensors:
-            if (
-                value.device != self.device
-                or value.dtype != dtype
-                or tuple(value.shape) != shape
-                or not value.is_contiguous()
-            ):
-                raise ValueError(
-                    f"{name} must be contiguous {dtype} {shape} on {self.device}"
-                )
-        if (
-            k.dtype != torch.int8
-            or k.device != self.device
-            or k.ndim != 3
-            or tuple(k.shape[1:]) != (self.page_size, 128)
-            or k.stride(2) != 1
-            or k.stride(1) != 128
-            or k.stride(0) < self.page_size * 128
-        ):
-            raise ValueError("invalid paged K layout")
-        if k.shape[0] <= self._max_page:
-            raise ValueError("physical page ID exceeds K storage")
-        if (
-            k_scale.dtype != torch.float16
-            or k_scale.device != self.device
-            or tuple(k_scale.shape) != tuple(k.shape[:2])
-            or k_scale.stride(1) != 1
-            or k_scale.stride(0) < self.page_size
-        ):
-            raise ValueError("invalid K scale layout")
-        for value, required, name in (
-            (candidates, self.mode == 2, "candidates"),
-            (candidate_output, self.mode == 1, "candidate_out"),
-        ):
-            if required and (
-                value is None
-                or value.device != self.device
-                or value.dtype != torch.int32
-                or tuple(value.shape) != (self.rows, 2048)
-                or not value.is_contiguous()
-            ):
-                raise ValueError(f"{name} must be contiguous INT32 [rows,2048]")
-        if self.mode != 2 and candidates is not None:
-            raise ValueError("candidates require consumer mode")
-        if self.mode != 1 and candidate_out is not None:
-            raise ValueError("candidate_out requires source mode")
-        if k.stride(0) > 0xFFFFFFFF or k_scale.stride(0) > 0xFFFFFFFF:
-            raise ValueError("physical page stride exceeds ABI UINT32")
-
-        # Outputs may be slices of a larger allocation (e.g. graph pools), but
-        # must not overlap any live input, page metadata, or each other.
-        def bounds(tensor):
-            if tensor.numel() == 0:
-                return 0, 0
-            begin = tensor.data_ptr()
-            extent = 1 + sum((n - 1) * s for n, s in zip(tensor.shape, tensor.stride()))
-            return begin, begin + extent * tensor.element_size()
-
-        read = (
-            q,
-            k,
-            weights,
-            q_scale,
-            k_scale,
-            self.cu_q,
-            self.lengths,
-            self.residual,
-            self.pages,
-            candidates,
-            self.workspace,
-        )
-        written = (output,) + ((candidate_output,) if self.mode == 1 else ())
-        for pos, dst in enumerate(written):
-            lo, hi = bounds(dst)
-            for src in read + written[:pos]:
-                if src is not None:
-                    slo, shi = bounds(src)
-                    if max(lo, slo) < min(hi, shi):
-                        raise ValueError(
-                            "QLI outputs must not alias input/workspace/output storage"
-                        )
-        self._config.keyStride0 = k.stride(0)
-        self._config.keyDequantScaleStride0 = k_scale.stride(0)
         stream = torch.npu.current_stream(self.device)
         args = (
             q,
@@ -401,8 +269,12 @@ class QLIPlan:
         record_inputs(self, args, stream, attribute="_last_inputs")
         if self.rows:
             self._launch(
-                self.cores,
-                astuple(self._config),
                 *args,
+                self.ratio,
+                self.mode,
+                self._max_q,
+                self._max_k,
+                self._max_page,
+                self.cores,
             )
         return output, candidate_output

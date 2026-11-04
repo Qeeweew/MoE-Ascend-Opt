@@ -124,38 +124,17 @@ class EngramTable:
         return value
 
     def gather(self, ids, out=None):
-        if (
-            ids.device.type != "npu"
-            or ids.device.index != self.device
-            or ids.dtype != torch.int64
-        ):
-            raise ValueError("IDs must be int64 on the selected NPU")
-        if not ids.is_contiguous():
-            raise ValueError("IDs must be contiguous")
-        shape = (*ids.shape, 256)
-        if out is None:
-            out = torch.empty(shape, dtype=torch.bfloat16, device=ids.device)
-        if (
-            out.shape != shape
-            or out.dtype != torch.bfloat16
-            or out.device != ids.device
-            or not out.is_contiguous()
-        ):
-            raise ValueError(
-                "output must be contiguous BF16 with shape ids.shape + (256,)"
-            )
-        if ids.numel() == 0:
-            return out
-        with torch.npu.device(self.device):
-            self.library.engram(
-                min(40, ids.numel()),
-                self._tensor(self.codes),
-                self._tensor(self.scales),
-                ids,
-                out,
-                self.lut,
-                self.groups,
-                ids.numel(),
-                self.vocab,
-            )
+        out = (
+            ids.new_empty((*ids.shape, 256), dtype=torch.bfloat16)
+            if out is None
+            else out
+        )
+        self.library.engram(
+            self._tensor(self.codes),
+            self._tensor(self.scales),
+            ids,
+            out,
+            self.lut,
+            self.groups,
+        )
         return out

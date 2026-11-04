@@ -1,31 +1,17 @@
-"""Two-launch FP32 DSpark verify-budget scheduling, independent of SGLang."""
-
-from __future__ import annotations
-
-import torch
-import torch_npu  # noqa: F401
+"""FP32 DSpark scheduling through the native Torch binding."""
 
 from deepseek_v4_1_kernels.paths import native_library_path
-from deepseek_v4_1_kernels.runtime.native import (
-    NativeOperator,
-    load_library,
-    overlaps,
-    record_inputs,
-)
+from deepseek_v4_1_kernels.runtime.native import NativeOperator, load_library
 
 
 class DSparkSchedule(NativeOperator):
     def __init__(self, *, library=None, device="npu:0"):
         super().__init__(device)
         self.library = load_library(native_library_path(library))
-        self.prepare = self.library.dspark_schedule_prepare
-        self.finish = self.library.dspark_schedule_finish
-        self._last = ()
 
     @staticmethod
     def workspace_shape(rows, gamma, max_verify_len=0):
-        maximum = max_verify_len or gamma + 1
-        return min(maximum, gamma), (rows + 7) // 8 * 8
+        return min(max_verify_len or gamma + 1, gamma), (rows + 7) // 8 * 8
 
     def __call__(
         self,
@@ -38,66 +24,12 @@ class DSparkSchedule(NativeOperator):
         survival=None,
         out=None,
     ):
-        self._check(confidence, torch.float32, name="confidence")
-        if confidence.ndim != 2 or confidence.shape[1] < 1:
-            raise ValueError("confidence requires FP32 [requests,gamma], gamma>=1")
-        rows, gamma = confidence.shape
-        minimum, maximum = int(min_verify_len), int(max_verify_len) or gamma + 1
-        if not 0 <= minimum <= maximum <= gamma + 1 or maximum >= 2**31:
-            raise ValueError("require 0<=min<=max<=gamma+1 and INT32 output lengths")
-        eps = float(survival_eps)
-        if eps < 0:
-            raise ValueError("survival_eps must be nonnegative")
-        budget = int(budget)
-        if not -(2**63) <= budget < 2**63:
-            raise ValueError("budget must fit INT64")
-        shape = self.workspace_shape(rows, gamma, maximum)
-        survival = (
-            torch.empty(shape, dtype=torch.float32, device=self.device)
-            if survival is None
-            else survival
+        return self.library.dspark_schedule(
+            confidence,
+            budget,
+            min_verify_len,
+            max_verify_len,
+            survival_eps,
+            survival,
+            out,
         )
-        out = (
-            torch.empty(rows, dtype=torch.int32, device=self.device)
-            if out is None
-            else out
-        )
-        self._check(survival, torch.float32, shape, "survival")
-        self._check(out, torch.int32, (rows,), "out")
-        if (
-            overlaps(survival, confidence)
-            or overlaps(out, confidence)
-            or overlaps(survival, out)
-        ):
-            raise ValueError("schedule input, workspace and output must not alias")
-        if not rows:
-            self._last = ()
-            return out
-        stream = torch.npu.current_stream(self.device)
-        record_inputs(self, (confidence, survival, out), stream)
-        columns, stride = shape
-        blocks = min(self.cores, (rows + 7) // 8)
-        with torch.npu.device(self.device):
-            if budget > 0:
-                self.prepare(
-                    blocks,
-                    confidence,
-                    survival,
-                    rows,
-                    gamma,
-                    columns,
-                    stride,
-                    eps,
-                )
-            self.finish(
-                blocks,
-                survival,
-                out,
-                rows,
-                columns,
-                stride,
-                budget,
-                minimum,
-                maximum,
-            )
-        return out

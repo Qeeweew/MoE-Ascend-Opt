@@ -34,11 +34,19 @@ def _bytes(tensor, kind):
 
 @cache
 def _tables(device):
-    codes = torch.arange(256, dtype=torch.uint8, device="cpu").view(torch.float8_e4m3fn).float()
-    scales = torch.tensor([2.0 ** (i - 127) for i in range(255)] + [float("nan")], device="cpu")
+    codes = (
+        torch.arange(256, dtype=torch.uint8, device="cpu")
+        .view(torch.float8_e4m3fn)
+        .float()
+    )
+    scales = torch.tensor(
+        [2.0 ** (i - 127) for i in range(255)] + [float("nan")], device="cpu"
+    )
     with torch.npu.device(device):
         lut = torch.cat([codes, scales]).to(device)
-        groups = (torch.arange(128, dtype=torch.int32, device="cpu") // 32 * 4).to(device)
+        groups = (torch.arange(128, dtype=torch.int32, device="cpu") // 32 * 4).to(
+            device
+        )
         torch.npu.synchronize()
     return lut, groups
 
@@ -56,7 +64,11 @@ def _validate_out(out, shape, device):
 class FP8Weight:
     def __init__(self, library=None, *, device=None):
         self.lib = load_library(library)
-        self.device = torch.device("npu", torch.npu.current_device()) if device is None else torch.device(device)
+        self.device = (
+            torch.device("npu", torch.npu.current_device())
+            if device is None
+            else torch.device(device)
+        )
         if self.device.type != "npu":
             raise ValueError("FP8 decoding requires a selected NPU")
         if self.device.index is None:
@@ -65,43 +77,10 @@ class FP8Weight:
         self.last_load = None
 
     def convert(self, codes, scales, *, out=None):
-        """Asynchronous current-stream decode; inputs are raw compressed NPU data."""
+        """Asynchronous current-stream decode; inputs are compressed NPU data."""
         codes, scales = _bytes(codes, "codes"), _bytes(scales, "scales")
-        if any(t.device != self.device for t in (codes, scales)):
-            raise ValueError(
-                f"convert inputs must be on {self.device}; use load_cpu for CPU data"
-            )
-        rows, cols = codes.shape
-        if scales.shape != ((rows + 31) // 32, (cols + 31) // 32):
-            raise ValueError(
-                "dense E8M0 scales must have shape [ceil(N/32),ceil(K/32)]"
-            )
-        out = (
-            torch.empty(codes.shape, dtype=torch.bfloat16, device=codes.device)
-            if out is None
-            else out
-        )
-        _validate_out(out, codes.shape, self.device)
-        if out.numel():
-            a, b = out.data_ptr(), out.data_ptr() + out.numel() * 2
-            for source in (codes, scales):
-                c, d = source.data_ptr(), source.data_ptr() + source.numel()
-                if a < d and c < b:
-                    raise ValueError(
-                        "FP8 weight output must not alias compressed inputs"
-                    )
-            jobs = ((rows + 31) // 32) * ((cols + 127) // 128)
-            with torch.npu.device(self.device):
-                self.lib.fp8_weight(
-                    min(40, jobs),
-                    codes,
-                    scales,
-                    out,
-                    self.lut,
-                    self.groups,
-                    rows,
-                    cols,
-                )
+        out = codes.new_empty(codes.shape, dtype=torch.bfloat16) if out is None else out
+        self.lib.fp8_weight(codes, scales, out, self.lut, self.groups)
         return out
 
     def load_cpu(

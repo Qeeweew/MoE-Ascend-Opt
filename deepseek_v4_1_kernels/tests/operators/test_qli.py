@@ -77,7 +77,6 @@ def device_metadata_graph(library_dir):
             value.clone() for value in (plan.cu_q, plan.lengths, plan.residual, plan.pages)
         )
         plan.bind_metadata(cu, lengths, pages, residual=residual, page_count=inputs[1].shape[0])
-        plan._config.s1Size = plan._config.maxSeqlenQ = plan.rows
         plan.run(*inputs, candidates=candidate)
         torch.npu.synchronize()
         graph = torch.npu.NPUGraph()

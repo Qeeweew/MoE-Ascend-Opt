@@ -98,7 +98,7 @@ Semantic references read without modification:
 - Ascend C API contracts are read from the local asc-devkit9.1 GlobalTensor,
   TPipe/event, ArithProgression, Duplicate and DataCopyPad implementation.
 
-Component `ced` builds `native/ced.asc` into `libdsv41_kernels.so`. Every compiler
+Component `ced` builds `native/ced/ced.asc` into `libdsv41_kernels.so`. Every compiler
 invocation has a300-second timeout.
 
 ```bash

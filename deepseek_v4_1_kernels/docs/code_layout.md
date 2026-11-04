@@ -9,14 +9,16 @@ deepseek_v4_1_kernels/
     elementwise.py  # RMSNorm、clipped SwiGLU
     projection.py   # dense、wo_a、shared MLP
     ...             # QLI、compressor、mHC、Engram、Router、CED、DSpark
-  runtime/          # native ND/shape/device/alias校验、共享扩展加载
-  extension/        # Torch-NPU注册、直接native调用、stream/host memory
+  runtime/          # 共享扩展加载、streamed prefill/host memory 生命周期
   CMakeLists.txt    # CANN ASC静态目标 + 统一Torch-NPU扩展
   builders/         # 两种后端的增量构建、进程组期限、内容缓存和原子发布
   build.py          # 唯一离线构建 CLI：--backend native / ascendflow
   paths.py          # 包/编译器/CANN 路径；不初始化设备
   ascendflow_ops/   # AscendFlow DSL 与本地 attention helper
-  native/           # Ascend C / host launcher / 固定上游 QLI
+  native/
+    <op>/           # binding.cpp、单文件 device kernel、私有 launch/tiling
+    common/         # C++ Tensor 校验、stream 记录和扩展 ABI
+    host_memory/    # 注册主机内存与 NUMA 所有权
   tests/            # 按验收范围分组；references 与 support 独立共享
   benchmarks/       # 计时与 profiler 摘要脚本
 ```

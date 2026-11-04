@@ -137,47 +137,6 @@ def test_low_expert_occupancy_reuses_panels_without_changing_storage(k):
     )
 
 
-def test_launch_aliases_only_output_and_reuses_stream_workspace(monkeypatch):
-    from types import SimpleNamespace
-
-    import torch
-    from deepseek_v4_1_kernels.ops.quant_grouped_gemm import NativeQuantGroupedGemm
-
-    op = NativeQuantGroupedGemm.__new__(NativeQuantGroupedGemm)
-    op.params = dict(K=64, N=64, BM=128, BN=64, STEP_K=32)
-    op.cores, op.device, op.metadata, op.weight_format = (
-        1,
-        torch.device("cpu"),
-        True,
-        "int4",
-    )
-    op.workspaces, op.output_alias_offset, op.manifest = {}, 1 << 40, "fixture"
-    launches = []
-    op.launch = lambda *args: launches.append(args)
-    monkeypatch.setattr(
-        torch.npu, "current_stream", lambda *args: SimpleNamespace(npu_stream=7)
-    )
-    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
-    x = torch.empty(6, 64, dtype=torch.float16, device="cpu")
-    p = torch.empty(2, 512, dtype=torch.int32, device="cpu")
-    s = torch.empty(2, 128, dtype=torch.float16, device="cpu")
-    routes = torch.empty(12, dtype=torch.int64, device="cpu")
-    out = torch.empty(6, 64, dtype=torch.float16, device="cpu")
-    invoke = op.bind(x, p, s, routes, out=out)
-    again = op.bind(x, p, s, routes, out=out)
-    assert again.workspace is invoke.workspace
-    invoke()
-    assert launches[0][2:6] == tuple(t.data_ptr() for t in (x, p, s, routes))
-    assert launches[0][6] == out.data_ptr() + op.output_alias_offset
-    assert launches[0][7] == invoke.workspace.data_ptr()
-    monkeypatch.setattr(
-        torch.npu, "current_stream", lambda *args: SimpleNamespace(npu_stream=8)
-    )
-    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
-    with pytest.raises(RuntimeError, match="warm native workspace"):
-        op.bind(x, p, s, routes, out=out)
-
-
 def test_family_identity_and_each_binary_are_checked_before_startup(tmp_path):
     import hashlib
     from pathlib import Path

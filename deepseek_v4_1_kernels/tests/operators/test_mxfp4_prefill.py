@@ -125,7 +125,6 @@ def graph_chain(engine, experts, op, host, packed, gu, down):
             0,
             rows * topk,
             10.0,
-            op.cores,
         )
 
     for function, label in ((execute, "primitives"), (submit, "C++ submit bridge")):

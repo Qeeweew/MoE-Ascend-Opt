@@ -235,7 +235,7 @@ def main():
         "cases": records,
         "official_source_sha256": hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
         "native_sha256": hashlib.sha256(
-            (ROOT / "native/dspark_schedule.asc").read_bytes()
+            (ROOT / "native/dspark_schedule/dspark_schedule.asc").read_bytes()
         ).hexdigest(),
         "library": str(a.library.resolve()),
         "library_sha256": hashlib.sha256(a.library.read_bytes()).hexdigest(),

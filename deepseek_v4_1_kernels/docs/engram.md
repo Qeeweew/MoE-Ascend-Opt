@@ -59,7 +59,7 @@ Graph replay 已通过；两 rank 的 backing inode 一致。完整 188.8 GiB �
 
 ## Ascend C 实现和资源合同
 
-`native/engram.asc` 的依据是本地 `asc-devkit-public-v9.1.0` 的公开 API：
+`native/engram/engram.asc` 的依据是本地 `asc-devkit-public-v9.1.0` 的公开 API：
 `DataCopy` / `DataCopyPad`、`Cast`、`ShiftLeft`、`Gather`、`Mul` 及 `TPipe` hard events。
 没有复用只在 A5 开启的 native FP8 cast。
 

@@ -173,7 +173,7 @@ fixed. No device-wide synchronization is inserted in operator calls.
 
 ## Build and verification
 
-The component is `position_quant`, source `native/position_quant.asc`, output
+The component is `position_quant`, source `native/position_quant/position_quant.asc`, output
 `libdsv41_kernels.so`. Each compiler invocation has a300-second ceiling.
 After adding the component to the explicit builder:
 

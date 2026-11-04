@@ -172,6 +172,30 @@ def run(args):
         bn = policy.get("PACK_N", min(policy["BN"], 128))
         p_host, s_host, weights = prepare()
         p, s = torch.from_numpy(p_host).npu(), torch.from_numpy(s_host).npu()
+        if args.native_manifest:
+            # Exercise real C++ ownership and stream isolation, replacing the old
+            # Python-FFI mock. No device work is submitted by bind itself.
+            probe = p.new_zeros((max(k, n),), dtype=torch.float16)
+            xx, yy = probe[:k].view(1, k), probe[:n].view(1, n)
+            gl = p.new_zeros((e,), dtype=torch.int64)
+            metadata = metadata_values([0] * e).npu()
+            routing = metadata if args.metadata else gl
+            yy = torch.empty_like(yy)
+            hints = dict(max_expert_rows=1, mean_expert_rows=0) if family else {}
+            first = op.bind(xx, p, s, routing, out=yy, **hints)
+            again = op.bind(xx, p, s, routing, out=yy, **hints)
+            assert first.workspace.data_ptr() == again.workspace.data_ptr()
+            other_stream = torch.npu.Stream()
+            with torch.npu.stream(other_stream):
+                other = op.bind(xx, p, s, routing, out=yy, **hints)
+            assert other.workspace.data_ptr() != first.workspace.data_ptr()
+            try:
+                op.bind(xx, p, s, routing, out=probe[:n].view(1, n), **hints)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("C++ binding accepted overlapping A/C")
+            del first, again, other, probe, xx, yy
         if args.gemv:
             routes = [[0] * e]
             for rows in (1, 2, 6, 15, 16):

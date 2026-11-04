@@ -9,12 +9,13 @@ import json
 import math
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 
 from deepseek_v4_1_kernels.builders.common import _hash, _write_json, run
 from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import native_policy
-from deepseek_v4_1_kernels.paths import CANN, ROOT
+from deepseek_v4_1_kernels.paths import CANN, ROOT, quant_family_path
 
 
 def geometry(k, n, *, block_m=16, block_n=None, panel_k=None, step_k=None, pack_n=None):
@@ -161,18 +162,25 @@ def configuration(k, n, *, block_m=16, block_n=None, panel_k=None, step_k=None):
     ), None
 
 
+def _sources():
+    paths = [
+        ROOT / "CMakeLists.txt",
+        ROOT / "native/quant_grouped_gemm/grouped_gemm.asc",
+    ]
+    return {str(p.relative_to(ROOT)): _hash(p) for p in paths}
+
+
 def _artifact(
     output=None, *, k=5120, n=4608, block_m=16, block_n=None, panel_k=None, step_k=None
 ):
     params, _ = configuration(
         k, n, block_m=block_m, block_n=block_n, panel_k=panel_k, step_k=step_k
     )
-    source = ROOT / "native/quant_grouped_gemm"
     output = Path(output or ROOT / "build/quant_grouped_gemm").resolve()
     identity = dict(
         params=params,
         cann=str(CANN),
-        sources={p.name: _hash(p) for p in sorted(source.iterdir()) if p.is_file()},
+        sources=_sources(),
     )
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     artifact = output / key
@@ -205,6 +213,11 @@ def build_family(output=None, *, k, n):
             raise RuntimeError("immutable native family was modified")
     else:
         _write_json(path, identity)
+    alias = quant_family_path(output, k=k, n=n)
+    temporary = alias.with_name(f".{alias.name}.{os.getpid()}.tmp")
+    temporary.unlink(missing_ok=True)
+    temporary.symlink_to(os.path.relpath(path, alias.parent))
+    temporary.replace(alias)
     return path
 
 
@@ -239,7 +252,6 @@ def build(
         panel_k=panel_k,
         step_k=step_k,
     )
-    source = ROOT / "native/quant_grouped_gemm"
     artifact.mkdir(parents=True, exist_ok=True)
     with (artifact / "build.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -260,23 +272,23 @@ def build(
             [
                 "cmake",
                 "-S",
-                str(source),
+                str(ROOT),
                 "-B",
                 str(workspace),
                 f"-DCANN_ROOT={CANN}",
+                f"-DPython3_EXECUTABLE={sys.executable}",
+                "-DDSV41_COMPONENTS=",
                 *[f"-DGMM_{aliases.get(k, k)}={v}" for k, v in params.items()],
             ],
             workspace / "configure.log",
             started + 120,
         )
         run(
-            ["cmake", "--build", str(workspace), "-j2"],
+            ["cmake", "--build", str(workspace), "--target", "dsv41_quant_gmm", "-j2"],
             workspace / "build.log",
             time.monotonic() + 300,
         )
-        if identity["sources"] != {
-            p.name: _hash(p) for p in source.iterdir() if p.is_file()
-        }:
+        if identity["sources"] != _sources():
             raise RuntimeError("sources changed while building; retry")
         binary = workspace / "libdsv41_quant_gmm.so"
         digest = _hash(binary)

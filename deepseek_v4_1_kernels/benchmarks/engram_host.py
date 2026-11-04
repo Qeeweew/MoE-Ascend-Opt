@@ -170,7 +170,7 @@ def main(args):
         hs = torch.full((vocab, 8), 127, dtype=torch.uint8, device="npu")
         hc[-1].fill_(57)
         hbm = EngramTable(hc, hs, library=args.library)
-        function = cpu_function(Path(args.library).resolve().parent)
+        function = cpu_function(ROOT / "build/tests/engram_cpu")
         # CPU decoder independently checked against a mixed-code/scales oracle
         # in test_engram; this baseline keeps full compressed table residency.
         for tokens in args.tokens:

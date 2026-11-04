@@ -1,6 +1,6 @@
 # Dense FP8 权重 → BF16 与流式加载
 
-`native/fp8_weight.asc` 在 910B3 上软件解码 dense FP8 权重；`ops.fp8_weight.py` 提供简单
+`native/fp8_weight/fp8_weight.asc` 在 910B3 上软件解码 dense FP8 权重；`ops.fp8_weight.py` 提供简单
 device 转换和有界 startup loader。当前独立算子、Graph、真实 shared expert 参数转换
 已验证，尚未替换 SGLang loader 或做全模型推理。
 

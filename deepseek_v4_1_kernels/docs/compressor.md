@@ -1,6 +1,6 @@
 # V4.1 projected C1/C2 compressor
 
-`ops.compressor.py` 和 `native/compressor.asc` 提供独立 projected epilogue，不依赖
+`ops.compressor.py` 和 `native/compressor/compressor.asc` 提供独立 projected epilogue，不依赖
 SGLang 注册，不执行 dense 投影、RoPE、Indexer 量化或 KV scatter。D 固定为本模型的 512，
 token 数、请求数、状态槽数量均为运行时参数；没有 batch 上限。
 
@@ -144,7 +144,7 @@ ASCEND_RT_VISIBLE_DEVICES=4 ASCEND_DEVICE_ID=0 \
 构建使用 `python -m deepseek_v4_1_kernels.build --components compressor`。
 Python 通过 `ProjectedCompressor` 传 Tensor 与整数参数，扩展注册的
 `torch.ops.dsv41.compressor_prepare` / `compressor_commit` 直接调用链接的 Ascend C。
-内部 launch ABI 声明在 `native/launch.h`；统一扩展 ABI 不匹配时须重建。
+内部 launch ABI 声明在 各算子目录内的 `launch.h`；统一扩展 ABI 不匹配时须重建。
 
 独立 CPU oracle 用显式二行 FP32 softmax/加权、BF16 handoff、FP32 RMS 公式验证；
 覆盖 C1/C2、M=0,1..8,33,257、prefix=0/1/127、跨页位置、跨 chunk、pre-fill→decode、
