@@ -125,10 +125,12 @@ deepseek_v4_1_kernels/.venv/bin/python -m \
 token、all-reduce/reduce-scatter、动态 DP Graph，以及 arena 增长/缩小后旧 Graph replay。
 两种格式另通过384专家的44项长空段、独立专家权重和动态 Graph 检查。
 
-本轮完整模型 HTTP 冒烟未通过：SGLang 在 EPLB 初始映射的 INT64 `PadV3` 上报
-物理 NPU7 AICPU `libcpu_kernels.so: open so failed`（507018），尚未进入原生 GEMM。
-独立 `F.pad(torch.arange(384, device="npu:0").view(1,384,1), (0,383), value=-1).cpu()`
-在同一物理卡复现该错误。因此八卡层测试的通过不能替代本轮完整服务验收。
+SGLang 的 EPLB 初始映射使用 INT64 `PadV3`。物理 NPU7 曾因设备侧
+`libcpu_kernels.so` 缺失而报507018，同时TSD按包校验值跳过加载；主机原始签名包完整。
+刷新包缓存并重新下发原包后，默认环境下八卡32项padding/计数检查通过。
+具体导致设备库缺失的操作尚未确认。原生两层投影接入的八卡服务已通过target/draft
+Graph捕获、内置预热、`/health`与单请求`/generate` HTTP冒烟（8个输出token）；
+此短请求不代表任务质量、跨batch一致性或完整性能验收。
 
 910B3、相同权重/路由和计时口径下，生产保守提示的60个完整 Graph 对照点均加速
 1.030–3.469倍；40个尾部热点点均加速1.326–6.731倍。固定窄投影 BM128 的热点测试，

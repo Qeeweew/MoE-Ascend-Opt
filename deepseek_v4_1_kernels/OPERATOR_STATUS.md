@@ -30,8 +30,10 @@ AscendFlow 缺失能力暂用 Ascend C；小型通用编译器特性单独验证
 | INT4 group32 × FP16 grouped GEMM | 独立INT4入口与MXFP4共用分组调度、路由计划和panel流水；支持metadata/GroupList、提前bind与Graph | INT4 90项、MXFP4 45项数值/Graph回归及51项CPU检查通过。360次BasicInfo task、18次Default读取量核对通过；B6/36活跃专家，两次GMM的权重读取吞吐TP1约594 GB/s、TP8本地尺寸约330 GB/s。含scale，重读与L2另计；未接入INT4模型；[权重带宽与PMU](docs/int4_grouped_gemm.md) |
 | Ascend C MXFP4 / INT4 group32 grouped GEMM | 全 batch 原生实现；固定小 batch GEMV、BM128 按有效行计算、BM128/256 prefill、直接 metadata/GroupList、空段跳转、稳定 workspace 与 Graph；resident MoE 两层投影已接入 | 53项CPU、六组尺寸672项数值/canary/Graph、窄投影224项新增有效M检查通过；六个真实checkpoint专家的EP8/TP1和EP1/TP8八卡测试通过，含6/2048/8192/16384 token与动态DP Graph。生产保守提示下60个Graph对照点均快1.030–3.469倍，40个尾部热点点均快1.326–6.731倍。宽投影主kernel唯一权重吞吐约573–587 GB/s，大M MFU约92.94%/93.20%（MXFP4/INT4）。单热点低并行度仍有约1 µs回退，**全范围不退化门槛未通过**；[合同与性能](docs/quant_grouped_gemm.md) |
 
-本轮原生 grouped GEMM 的完整模型 HTTP 冒烟在 EPLB 初始化时被 AICPU `PadV3`
-库加载失败阻断（物理NPU7、507018，独立Torch复现）；尚未进入新GEMM，不能宣称HTTP验收通过。
+EPLB 初始化曾因物理NPU7的设备侧 AICPU 库缺失而报 `PadV3` 507018；TSD仍按
+包校验值跳过加载。刷新包缓存并重新下发原始签名包后，默认环境下八卡32项INT64
+padding/计数检查通过；原生 grouped GEMM 的八卡服务完成target/draft Graph捕获、
+预热与单请求HTTP冒烟。任务质量、跨batch一致性与性能验收边界仍按各算子记录。
 
 TP8 grouped已移除权重与中间张量padding，严格使用gate/up K5120/N576、
 down K288/N5120、激活[M,576]→[M,288]。旧共同padding基线的性能结论撤回；
