@@ -93,14 +93,14 @@ Graph资格；INT4使用独立signed −8…7及FP16 group32参考。`--metadata
 省略则检查GroupList。性能入口`benchmarks.int4_grouped_gemm`分别记录唯一权重量与
 M tile重读量，并用Default PMU逐次核对AIV实际GM→UB字节；见[权重带宽](../docs/int4_grouped_gemm.md)。
 
-同一资格入口加 `--native-manifest <path>` 可验收新的 Ascend C grouped GEMM，
-`--k/--n` 必须与 manifest 一致；`--weight-format` 选择 MXFP4 或 INT4。
-manifest 可为固定计算块或包含 BM16/32/64/128/256 的完整 family。
+同一资格入口加 `--native` 可验收 Ascend C grouped GEMM，
+`--weight-format` 选择 MXFP4 或 INT4，`--block-m 32` 可固定计算块。
 默认覆盖 decode、medium、prefill；添加 `--gemv` 验收每专家 0–16 行的批量 GEMV：
 空组、稀疏/密集/共享/混合专家、完整输出与 canary，以及更新 A/P/scale/路由的 7 次 Graph replay。
-先显式运行 `builders.quant_grouped_gemm` 构建，设备测试不隐式构建库。
-`builders.quant_grouped_gemm --moe-tp <1|2|4|8>` 准备实际 DS V4.1 的两层投影；
-resident MoE 必须先准备完整 family。性能脚本 `benchmarks.quant_grouped_gemm`
+先显式运行 `build --components quant_grouped_gemm`；统一扩展包含所有 BM，
+K/N 是运行时参数，新增尺寸无需编译。`operators.test_quant_grouped_gemm_small_tiles`
+覆盖六组通用尺寸、全部 BM、两格式/路由及动态 Graph；测试不隐式编译。
+性能脚本 `benchmarks.quant_grouped_gemm --shapes KxN ...`
 分别支持 msprof 主 kernel 与 `--graph` 完整调用计时，详见[原生合同](../docs/quant_grouped_gemm.md)。
 默认路由为 6:1、36:6、36:36、96:6；`--cases` 指定其他行数/活跃专家数，
 `--mean global --row-bound capacity` 验证生产调用方的保守提示，

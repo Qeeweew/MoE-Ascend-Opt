@@ -77,25 +77,17 @@ def run(args):
     rng = np.random.default_rng(31)
     records = []
     with TorchRuntime() as runtime:
-        if args.native_manifest:
-            from deepseek_v4_1_kernels.ops.quant_grouped_gemm import (
-                NativeGroupedGemm,
-                NativeQuantGroupedGemm,
-            )
+        if args.native:
+            from deepseek_v4_1_kernels.ops.quant_grouped_gemm import NativeGroupedGemm
 
-            family = "members" in json.loads(args.native_manifest.read_text())
-            native_type = NativeGroupedGemm if family else NativeQuantGroupedGemm
-            op = native_type(
-                args.native_manifest,
+            op = NativeGroupedGemm(
+                args.k,
+                args.n,
+                experts=args.experts,
                 weight_format=args.weight_format,
                 metadata=args.metadata,
-                **({"experts": args.experts} if family else {}),
+                block_m=args.block_m,
             )
-            op.experts = args.experts
-            if (op.k, op.n) != (args.k, args.n):
-                raise ValueError(
-                    "native manifest dimensions differ from test arguments"
-                )
         else:
             op = op_type(
                 runtime,
@@ -145,12 +137,10 @@ def run(args):
 
         def compute(x, p, s, gl, out, metadata):
             routing = metadata if args.metadata else gl
-            if args.native_manifest:
+            if args.native:
                 key = tuple(t.data_ptr() for t in (x, p, s, routing, out))
                 if key not in native_bound:
-                    native_bound[key] = op.bind(
-                        x, p, s, routing, out=out, **(row_hints if family else {})
-                    )
+                    native_bound[key] = op.bind(x, p, s, routing, out=out, **row_hints)
                 native_bound[key]()
             else:
                 op(x, p, s, routing, out=out)
@@ -172,7 +162,7 @@ def run(args):
         bn = policy.get("PACK_N", min(policy["BN"], 128))
         p_host, s_host, weights = prepare()
         p, s = torch.from_numpy(p_host).npu(), torch.from_numpy(s_host).npu()
-        if args.native_manifest:
+        if args.native:
             # Exercise real C++ ownership and stream isolation, replacing the old
             # Python-FFI mock. No device work is submitted by bind itself.
             probe = p.new_zeros((max(k, n),), dtype=torch.float16)
@@ -181,7 +171,7 @@ def run(args):
             metadata = metadata_values([0] * e).npu()
             routing = metadata if args.metadata else gl
             yy = torch.empty_like(yy)
-            hints = dict(max_expert_rows=1, mean_expert_rows=0) if family else {}
+            hints = dict(max_expert_rows=1, mean_expert_rows=0)
             first = op.bind(xx, p, s, routing, out=yy, **hints)
             again = op.bind(xx, p, s, routing, out=yy, **hints)
             assert first.workspace.data_ptr() == again.workspace.data_ptr()
@@ -338,7 +328,7 @@ def run(args):
         "checkpoint": str(args.model) if args.model else None,
         "projection": args.projection,
         "graph_weights": "synthetic updates",
-        "native_manifest": str(args.native_manifest) if args.native_manifest else None,
+        "native": args.native,
     }
     (output / "device.json").write_text(json.dumps(record, indent=2) + "\n")
     print(
@@ -350,8 +340,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--physical", type=int, required=True)
     parser.add_argument("--verbose", action="store_true")
-    parser.add_argument("--artifact", type=Path, required=True)
-    parser.add_argument("--native-manifest", type=Path)
+    parser.add_argument("--artifact", type=Path)
+    parser.add_argument("--native", action="store_true")
+    parser.add_argument(
+        "--block-m", type=int, default=0, choices=(0, 16, 32, 64, 128, 256)
+    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--build", action="store_true")
     parser.add_argument("--metadata", action="store_true")

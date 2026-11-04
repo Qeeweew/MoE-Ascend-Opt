@@ -40,7 +40,6 @@ _EXPORTS = {
     "MXFP4WeightPacker": "mxfp4_weight",
     "Int4Gemm": "int4",
     "Int4GroupedGemm": "int4",
-    "NativeQuantGroupedGemm": "quant_grouped_gemm",
     "NativeGroupedGemm": "quant_grouped_gemm",
     "pack_int4_group32": "int4",
     "W8A8Group": "w8a8",

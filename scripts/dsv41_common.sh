@@ -29,7 +29,6 @@ DSV41_NATIVE_LIBRARY=$(readlink -e -- "${DSV41_NATIVE_DIR}/libdsv41_kernels.so")
     exit 1
 }
 export DSV41_NATIVE_DIR="$(dirname -- "${DSV41_NATIVE_LIBRARY}")"
-export DSV41_QUANT_GMM_DIR="${DSV41_QUANT_GMM_DIR:-${DSV41_REPO_ROOT}/deepseek_v4_1_kernels/build/quant_grouped_gemm}"
 
 DSV41_CHECK_ONLY=0
 DSV41_ARGS=()

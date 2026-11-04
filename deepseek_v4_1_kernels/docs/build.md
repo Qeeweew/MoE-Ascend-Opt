@@ -40,7 +40,7 @@ cmake --build deepseek_v4_1_kernels/build/cmake --parallel 2
 Router、CED、FP8 解码、DSpark schedule 与 MXFP4 prefill。
 MoE 的 gather/GEMM/activate/GEMM/scatter 整专家提交也在扩展内部，直接调用链接的 kernel。
 draft attention 直接读取分页 KV；已移除独立 GM draft-window gather。
-统一 native ABI 为 6，Engram history 使用紧凑 `[slots,3]` INT32；
+统一 native ABI 为 7，Engram history 使用紧凑 `[slots,3]` INT32；
 旧库须重新构建，不能与新 Python 接口混用。
 通用路由组件为 `moe_routes`，Python 接口为 `MoERoutes`；GroupList 转紧凑表的
 组件与 Torch 算子统一名为 `grouped_gemm_metadata`，两者都不限定权重量化格式。
@@ -51,9 +51,11 @@ C++ 从 Tensor 提取 shape、dtype、stride，执行校验和 launch 选择。
 Python 保留调用适配、checkpoint/CPU 元数据加载和显式输出容器；不传裸地址或 tiling 结构。
 
 量化 grouped GEMM 的 BM 选择、按 stream 的 workspace、L2 bypass 和预绑定执行
-均由 C++ `QuantGemm` / `BoundQuantGemm` 管理。编译期 K/N/BM 变体仍显式预构建，
-使用同一个根 CMake 项目的 `dsv41_quant_gmm` target，按不可覆盖 manifest 加载到 C++。
-`--cce-auto-sync=off` 只用于该 kernel；其他算子保持各自的同步合同。
+均由 C++ `QuantGemm` / `BoundQuantGemm` 管理。K/N、专家数与路由是运行时数据，
+仅有限的 tile 资源配置使用模板；一次离线构建支持所有合法 K/N，无 shape 列表或 JIT。
+同一个 `grouped_gemm.asc` 按五种 BM 并行编译，再静态链接进统一扩展。
+host/device 共用 C++ 资源计算；没有逐几何插件或 family。
+`--cce-auto-sync=off` 只用于该 kernel，流水同步在源文件显式维护。
 
 ## AscendFlow
 
@@ -151,3 +153,8 @@ MXFP4/INT4 × GroupList/metadata 共 116 项 grouped GEMM 数值/canary/Graph �
 32 点输出逐位一致；原裸 launcher / C++ binding 的耗时比为 0.9899–1.0047，中位 1.0003。
 这是本次 binding 迁移的对照；完整模型 HTTP 与原 AscendFlow 全性能矩阵本轮未重跑。
 原始结果保存在本地忽略的 `runs/native-reorg/`。
+
+量化 GEMM 后续已改为运行时 K/N、静态 tile 直接链接，统一 ABI 升至7，
+移除独立 family builder / manifest / dlopen。526项CPU/arena检查及1920项
+小尺寸数值、canary和Graph检查通过。短M的既有L0C冲突已按CANN的MMAD
+`PIPE_M` barrier合同修复；模型尺寸和性能结论见[量化 GEMM 合同](quant_grouped_gemm.md)。

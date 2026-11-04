@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import statistics
 from contextlib import nullcontext
 from pathlib import Path
@@ -65,10 +66,8 @@ def workload(args):
     from deepseek_v4_1_kernels.benchmarks.op_replay import kernel_replay_boundaries
     from deepseek_v4_1_kernels.ops.int4 import Int4GroupedGemm
     from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import MXFP4GroupedGemm
-    from deepseek_v4_1_kernels.ops.quant_grouped_gemm import (
-        NativeGroupedGemm,
-        NativeQuantGroupedGemm,
-    )
+    from deepseek_v4_1_kernels.ops.quant_grouped_gemm import NativeGroupedGemm
+    from deepseek_v4_1_kernels.paths import native_library_path
 
     torch.set_num_threads(4)
     torch.npu.set_device(0)
@@ -96,15 +95,15 @@ def workload(args):
         TorchRuntime() as runtime,
         nullcontext() if args.graph else kernel_replay_boundaries(runtime),
     ):
-        for manifest in args.manifests:
-            family = "members" in json.loads(manifest.read_text())
-            native_type = NativeGroupedGemm if family else NativeQuantGroupedGemm
+        for k, n in args.shapes:
             natives = {
-                fmt: native_type(
-                    manifest,
+                fmt: NativeGroupedGemm(
+                    k,
+                    n,
+                    experts=args.experts,
+                    block_m=args.block_m,
                     weight_format=fmt,
                     metadata=not args.grouplist,
-                    **({"experts": args.experts} if family else {}),
                 )
                 for fmt in ("mxfp4", "int4")
             }
@@ -189,8 +188,6 @@ def workload(args):
                                 else int(counts.max()),
                                 "mean_expert_rows": mean,
                             }
-                            if family
-                            else {}
                         ),
                     )
                     invocations["ascendflow", fmt] = af[fmt].bind(
@@ -218,6 +215,24 @@ def workload(args):
                                     invoke()
                             graphs[key] = graph
                     stream.synchronize()
+                # Hash immutable libraries once before sampling, outside both
+                # backends' launch loops. The native extension contains all tiles.
+                for (backend, fmt), invoke in invocations.items():
+                    bm = invoke.block_m
+                    key = f"{backend}:{fmt}:{k}:{n}:BM{bm}"
+                    if key not in identities:
+                        if backend == "native":
+                            path = native_library_path()
+                            identities[key] = dict(
+                                library=str(path),
+                                sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                                params=invoke.params,
+                            )
+                        else:
+                            identities[key] = library_identity(af[fmt].variants[bm])
+                (args.output / "workload.json").write_text(
+                    json.dumps(report, indent=2) + "\n"
+                )
                 for sample in range(args.samples):
                     sequence = list(invocations)
                     if sample % 2:
@@ -225,17 +240,11 @@ def workload(args):
                     for backend, fmt in sequence:
                         invoke = invocations[backend, fmt]
                         bm = invoke.block_m
-                        if backend == "native":
-                            ident = json.loads(invoke.manifest.read_text())
-                            actual_params = ident["params"]
-                        else:
-                            ident = library_identity(af[fmt].variants[bm])
-                            actual_params = ident["constants"]
                         key = f"{backend}:{fmt}:{k}:{n}:BM{bm}"
-                        identities[key] = ident
-                        (args.output / "workload.json").write_text(
-                            json.dumps(report, indent=2) + "\n"
-                        )
+                        ident = identities[key]
+                        actual_params = ident[
+                            "params" if backend == "native" else "constants"
+                        ]
                         eviction.zero_()
                         if args.graph:
                             # Queue the events and Graph behind the cold-cache
@@ -311,7 +320,14 @@ def summarize(args):
     def classify(sample):
         name = sample[2]["Op Name"]
         if "quant_grouped_gemm" in name:
-            return "native", "int4" if "Lb1" in name else "mxfp4"
+            # LongK and Int4 are separate template booleans; Int4 is the last.
+            flags = re.findall(r"Lb([01])E|\b(true|false)\b", name)
+            if not flags:
+                raise ValueError(
+                    f"missing native weight-format template argument: {name}"
+                )
+            bit, word = flags[-1]
+            return "native", "int4" if bit == "1" or word == "true" else "mxfp4"
         return "ascendflow", "int4" if "int4" in name else "mxfp4"
 
     groups = {
@@ -390,7 +406,12 @@ def compare_records(records):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--physical", type=int)
-    parser.add_argument("--manifests", type=Path, nargs="+")
+    parser.add_argument(
+        "--shapes", type=lambda s: tuple(map(int, s.lower().split("x"))), nargs="+"
+    )
+    parser.add_argument(
+        "--block-m", type=int, default=0, choices=(0, 16, 32, 64, 128, 256)
+    )
     parser.add_argument(
         "--cases",
         type=lambda s: tuple(map(int, s.split(":"))),

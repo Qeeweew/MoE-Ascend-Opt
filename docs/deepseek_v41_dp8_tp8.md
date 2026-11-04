@@ -4,9 +4,9 @@
 --dp-size 1 --ep-size 8`；路由专家按 EP8 分布，MoE TP1。入口为 `scripts/serve_dsv41_8npu.sh`。
 
 ```bash
-# 首次启动/更新 native 源码后显式构建两层投影的全部计算块。
+# 首次启动/更新 native 源码后显式构建 native 组件。
 deepseek_v4_1_kernels/.venv/bin/python -m \
-  deepseek_v4_1_kernels.builders.quant_grouped_gemm --moe-tp 1
+  deepseek_v4_1_kernels.build --components quant_grouped_gemm
 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash scripts/serve_dsv41_8npu.sh --check-only
 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash scripts/serve_dsv41_8npu.sh
 ```
@@ -27,8 +27,7 @@ ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash scripts/serve_dsv41_8npu.sh
 | `DSV41_PREFILL_CHUNK_SIZE` | `16384`，上游除以 attention DP4，得到本地 chunk4096 |
 | `DSV41_MEM_FRACTION_STATIC` | `0.94` |
 | `PYTORCH_NPU_ALLOC_CONF` | `expandable_segments:True,per_process_memory_fraction:0.94`，为 CANN 独立分配保留空间 |
-| `DSV41_NATIVE_DIR` | `deepseek_v4_1_kernels/build/native`，与单卡入口共用不可变库 |
-| `DSV41_QUANT_GMM_DIR` | `deepseek_v4_1_kernels/build/quant_grouped_gemm`，resident MoE 两层投影的完整原生 family |
+| `DSV41_NATIVE_DIR` | `deepseek_v4_1_kernels/build/native`，包含运行时维度 MoE GEMM 的统一扩展 |
 | `TASK_QUEUE_ENABLE` | `0`，Torch 与 ACL 直接提交 |
 | `MOE_DSV41_W8A8` | `1`，主模型 G256；draft/shared 保持 BF16 |
 | `MOE_DSV41_MOE_SP` | `1`，在符合条件的 MoE 边界启用本地 token 分片 |
@@ -63,8 +62,8 @@ Engram 在主机保留共享的 FP8 codes 和 E8M0 scales，通过注册 host me
 
 AscendFlow 算子使用工具链 JIT，在 Graph 捕获前预热。native 组件按需增量构建，
 启动脚本将 `DSV41_NATIVE_DIR` 解析为不可变版本目录，后续构建发布不覆盖已加载的库。
-`--check-only` 检查 native 入口、实际 MoE TP 的完整 family/hash 和 JIT 依赖，允许放在参数任意位置。
-改变 `DSV41_MOE_EP_SIZE` 时，应以 `--moe-tp $((8 / DSV41_MOE_EP_SIZE))` 预构建对应投影；
+`--check-only` 检查 native 入口和 JIT 依赖，允许放在参数任意位置。
+native GEMM 的 K/N 是运行时参数，改变 `DSV41_MOE_EP_SIZE` 无需重新构建；
 推理进程不编译 native GEMM。接口与性能口径见[原生 grouped GEMM](../deepseek_v4_1_kernels/docs/quant_grouped_gemm.md)。
 公共环境与 native 构建命令见[部署指南](deepseek_v41.md)。
 通过 `--max-running-requests` 覆盖并发时，默认 Graph 桶也会相应扩展。

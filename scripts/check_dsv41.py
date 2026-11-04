@@ -80,7 +80,7 @@ def main():
 
     try:
         library = load_library()
-        for name in ("router_plan", "fp8_weight"):
+        for name in ("router", "fp8_weight"):
             getattr(library, name)
     except (RuntimeError, AttributeError) as error:
         raise SystemExit(
@@ -99,22 +99,7 @@ def main():
             raise SystemExit("Unsupported attention DP or MoE EP")
         for name in ("route_gather", "route_combine", "route_partition", "mxfp4_pack"):
             getattr(library, name)
-        from deepseek_v4_1_kernels.builders.quant_grouped_gemm import verify_family
-
-        moe_tp = 8 // moe_ep
-        width = V41.intermediate // moe_tp
-        root = os.environ.get("DSV41_QUANT_GMM_DIR")
-        try:
-            for k, n in ((V41.hidden, 2 * width), (width, V41.hidden)):
-                print(
-                    f"Ascend C MoE family: {verify_family(root, k=k, n=n)}", flush=True
-                )
-        except (OSError, ValueError, KeyError) as error:
-            raise SystemExit(
-                f"{error}\nPrebuild the complete native MoE with: "
-                f"python -m deepseek_v4_1_kernels.builders.quant_grouped_gemm "
-                f"--moe-tp {moe_tp}" + (f" --output {root}" if root else "")
-            ) from error
+        getattr(library, "quant_gmm_geometry")
         print(
             f"Eight ranks: attention DP{attn_dp}/TP{8 // attn_dp}, MoE EP{moe_ep}/TP{8 // moe_ep}",
             flush=True,

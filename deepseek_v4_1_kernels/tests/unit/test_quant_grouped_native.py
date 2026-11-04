@@ -3,18 +3,50 @@
 import argparse
 import json
 import math
+import subprocess
+from pathlib import Path
 
 import pytest
 from deepseek_v4_1_kernels.benchmarks.quant_grouped_gemm import (
     panel_weight_traffic,
     summarize,
 )
-from deepseek_v4_1_kernels.builders import quant_grouped_gemm as builder
-from deepseek_v4_1_kernels.builders.quant_grouped_gemm import configuration, geometry
 from deepseek_v4_1_kernels.ops.quant_grouped_gemm import (
-    NativeGroupedGemm,
+    geometry,
     select_geometry,
 )
+
+
+def test_runtime_task_division_covers_32_bit_boundary_and_64_bit_fallback(tmp_path):
+    header = Path(__file__).resolve().parents[2] / "native/quant_grouped_gemm/tiling.h"
+    source = tmp_path / "division.cpp"
+    source.write_text(
+        f'#include "{header}"\n'
+        + r"""
+int main() {
+    uint64_t state = 17;
+    for (uint32_t d : {1u, 2u, 3u, 5u, 7u, 11u, 20u, 31u, 32u, 33u, 64u,
+                       257u, 65535u, 1048573u, 2147483647u, 4294967295u}) {
+        auto fast = dsv41::gmm::make_divisor(d);
+        for (uint64_t n : {0ull, 1ull, 4294967294ull, 4294967295ull, 4294967296ull,
+                           4294967297ull, 9223372036854775807ull})
+            if (fast.divide(n) != n / d) return 1;
+        for (int i = 0; i < 10000; ++i) {
+            state = state * 6364136223846793005ull + 1;
+            uint64_t n = i & 1 ? uint32_t(state) : state;
+            if (fast.divide(n) != n / d) return 2;
+        }
+    }
+}
+"""
+    )
+    # std::initializer_list is only used by this independent test driver.
+    source.write_text("#include <initializer_list>\n" + source.read_text())
+    binary = tmp_path / "division"
+    subprocess.run(
+        ["g++", "-std=c++17", "-O2", str(source), "-o", str(binary)], check=True
+    )
+    subprocess.run([str(binary)], check=True)
 
 
 @pytest.mark.parametrize(
@@ -46,20 +78,16 @@ def test_native_geometries_fit_real_arch22_budgets(k, n):
 
 
 def test_joined_compute_panel_preserves_storage_and_fits_l1():
-    p = geometry(5120, 4608, block_n=128, step_k=512)
-    assert (p["PANEL_K"], p["STEP_K"], p["BN"]) == (256, 512, 128)
-    assert 4 * 512 * (16 + 128) <= 512 * 1024
-    for sk in (0, -32, 48, 1024):
-        with pytest.raises(ValueError):
-            geometry(5120, 4608, block_n=128, step_k=sk)
-    small, alternate = configuration(5120, 576)
-    assert alternate is None
+    small = geometry(5120, 576)
     assert (small["BM"], small["BN"], small["PANEL_K"], small["STEP_K"]) == (
         16,
         64,
         512,
         1024,
     )
+    for k, n, bm in ((0, 64, 16), (48, 64, 16), (32, 96, 16), (32, 64, 17)):
+        with pytest.raises(ValueError):
+            geometry(k, n, block_m=bm)
 
 
 def test_odd_group32_k_split_counts_shared_scale_reads():
@@ -80,8 +108,7 @@ def test_odd_group32_k_split_counts_shared_scale_reads():
 )
 def test_generic_policy_preserves_storage_and_resource_limits(k, n):
     for bm in (16, 32, 64, 128, 256):
-        p, alternate = configuration(k, n, block_m=bm)
-        assert alternate is None
+        p = geometry(k, n, block_m=bm)
         assert n % p["BN"] == 0
         assert p["BN"] % p["PACK_N"] == 0
         assert 4 * p["BM"] * p["BN"] <= 128 * 1024
@@ -89,7 +116,6 @@ def test_generic_policy_preserves_storage_and_resource_limits(k, n):
 
 
 def test_row_bounds_select_fixed_gemv_or_compact_m_without_route_scan():
-    geometries = {bm: geometry(5120, 4608, block_m=bm) for bm in (16, 32, 64, 128, 256)}
     for mean, bound, expected in [
         (0, 0, 16),
         (1, 6, 16),
@@ -100,72 +126,28 @@ def test_row_bounds_select_fixed_gemv_or_compact_m_without_route_scan():
         (127, 256, 128),
     ]:
         result = select_geometry(
-            geometries, rows=4096, mean=mean, bound=bound, cores=20
+            5120, 4608, rows=4096, mean=mean, bound=bound, cores=20
         )
         assert result["BM"] == expected
-    narrow = {bm: geometry(5120, 576, block_m=bm) for bm in (16, 32, 64, 128, 256)}
     for mean, expected in [(1, 16), (32, 128), (64, 128)]:
         assert (
-            select_geometry(narrow, rows=4096, mean=mean, bound=256, cores=20)["BM"]
+            select_geometry(5120, 576, rows=4096, mean=mean, bound=256, cores=20)["BM"]
             == expected
         )
     for mean, bound in [(float("nan"), 16), (-1, 16), (1, 4097)]:
         with pytest.raises(ValueError):
-            select_geometry(geometries, rows=4096, mean=mean, bound=bound, cores=20)
-
-
-def test_prepared_family_requires_explicit_build(tmp_path, monkeypatch):
-    monkeypatch.setenv("DSV41_QUANT_GMM_DIR", str(tmp_path))
-    monkeypatch.setattr(
-        builder, "build", lambda *a, **kw: pytest.fail("implicit build")
-    )
-    with pytest.raises(RuntimeError, match="Prebuild"):
-        NativeGroupedGemm.prepared(5120, 4608, experts=48)
+            select_geometry(5120, 4608, rows=4096, mean=mean, bound=bound, cores=20)
 
 
 @pytest.mark.parametrize("k", [512, 2048])
 def test_low_expert_occupancy_reuses_panels_without_changing_storage(k):
-    geometries = {bm: geometry(k, 8192, block_m=bm) for bm in (16, 32, 64, 128, 256)}
-    short = select_geometry(geometries, rows=256, mean=256, bound=256, cores=20)
-    steady = select_geometry(
-        geometries, rows=393216, mean=512, bound=512, cores=20
-    )
+    short = select_geometry(k, 8192, rows=256, mean=256, bound=256, cores=20)
+    steady = select_geometry(k, 8192, rows=393216, mean=512, bound=512, cores=20)
     assert short["BM"] == 256 and steady["BM"] == 128
     assert (short["PACK_N"], short["PANEL_K"]) == (
         steady["PACK_N"],
         steady["PANEL_K"],
     )
-
-
-def test_family_identity_and_each_binary_are_checked_before_startup(tmp_path):
-    import hashlib
-    from pathlib import Path
-
-    path, identity = builder.family_path(tmp_path, k=512, n=256)
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps(identity))
-    for bm, member in identity["members"].items():
-        params, source, artifact = builder._artifact(
-            tmp_path, k=512, n=256, block_m=int(bm)
-        )
-        artifact.mkdir(parents=True)
-        library = artifact / "test.so"
-        library.write_bytes(b"binary fixture")
-        Path(member).write_text(
-            json.dumps(
-                dict(
-                    source,
-                    params=params,
-                    abi=1,
-                    library=str(library),
-                    sha256=hashlib.sha256(library.read_bytes()).hexdigest(),
-                )
-            )
-        )
-    assert builder.verify_family(tmp_path, k=512, n=256) == path
-    library.write_bytes(b"changed binary")
-    with pytest.raises(ValueError, match="immutable native library"):
-        builder.verify_family(tmp_path, k=512, n=256)
 
 
 def test_profiler_local_indices_cannot_mix_weight_formats(tmp_path):
@@ -175,9 +157,19 @@ def test_profiler_local_indices_cannot_mix_weight_formats(tmp_path):
     workload.mkdir()
     records = []
     for backend, fmt, us, name in [
-        ("native", "mxfp4", 10, "quant_grouped_gemmILb0E"),
+        (
+            "native",
+            "mxfp4",
+            10,
+            "quant_grouped_gemmILi128ELi256ELi128ELi256ELb1ELb0ELi1EE",
+        ),
         ("ascendflow", "int4", 40, "int4_grouped_gemm"),
-        ("native", "int4", 20, "quant_grouped_gemmILb1E"),
+        (
+            "native",
+            "int4",
+            20,
+            "quant_grouped_gemmILi128ELi128ELi128ELi128ELb0ELb1ELi0EE",
+        ),
         ("ascendflow", "mxfp4", 30, "mxfp4_grouped_gemm"),
     ]:
         path = profile / name / "0" / "OpBasicInfo.csv"

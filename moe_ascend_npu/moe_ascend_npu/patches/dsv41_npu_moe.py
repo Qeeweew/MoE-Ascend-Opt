@@ -34,7 +34,7 @@ def _projections(experts, hidden, width, device):
     result, packing = [], []
     for k, n in ((hidden, 2 * width), (width, hidden)):
         result.append(
-            NativeGroupedGemm.prepared(
+            NativeGroupedGemm(
                 k,
                 n,
                 experts=experts,

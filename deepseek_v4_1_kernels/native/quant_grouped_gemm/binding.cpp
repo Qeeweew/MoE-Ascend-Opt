@@ -1,33 +1,38 @@
 #include "torch.h"
-#include <dlfcn.h>
+#include "tiling.h"
 #include <map>
-#include <memory>
 #include <mutex>
 
 extern "C" int rtGetL2CacheOffset(uint32_t device, uint64_t *offset);
 
+#define DECLARE(B) extern "C" void dsv41_quant_gmm_bm##B(const dsv41::gmm::Arguments &, int, int)
+DECLARE(16);
+DECLARE(32);
+DECLARE(64);
+DECLARE(128);
+DECLARE(256);
+#undef DECLARE
+
 namespace dsv41 {
 namespace {
-// Serialized compile-time geometry: K,N,BM,BN,PACK_N,PANEL_K,STEP_K,CK,MICRO_K,MX_MICRO_K.
-enum Field : size_t { K, N, BM, BN, PACK_N, PANEL_K, STEP_K, CK, MICRO_K, MX_MICRO_K, Fields };
-using Geometry = std::array<int64_t, Fields>;
-std::vector<Geometry> geometries(at::IntArrayRef config) {
-    TORCH_CHECK(!config.empty() && config.size() % Fields == 0, "invalid GEMM geometry");
-    std::vector<Geometry> result(config.size() / Fields);
-    for (size_t i = 0; i < result.size(); ++i) {
-        std::copy_n(config.begin() + i * Fields, Fields, result[i].begin());
-        const auto &g = result[i];
-        TORCH_CHECK(
-            std::all_of(g.begin(), g.end(), [](int64_t v) { return v > 0; }) &&
-                (g[BM] == 16 || g[BM] == 32 || g[BM] == 64 || g[BM] == 128 || g[BM] == 256) &&
-                g[K] % 32 == 0 && g[N] % g[BN] == 0 && g[BN] % g[PACK_N] == 0 &&
-                4 * g[BM] * g[BN] <= 131072 && 4 * g[STEP_K] * (g[BM] + g[BN]) <= 524288,
-            "invalid GEMM geometry budgets");
-        TORCH_CHECK(g[K] == result[0][K] && g[N] == result[0][N] &&
-                        g[PACK_N] == result[0][PACK_N] && g[PANEL_K] == result[0][PANEL_K],
-                    "inconsistent GEMM weight layout");
+using namespace gmm;
+std::vector<Geometry> geometries(int64_t k, int64_t n, int64_t bm = 0) {
+    TORCH_CHECK_VALUE(k > 0 && k <= INT32_MAX && n > 0 && n <= INT32_MAX,
+                      "positive INT32 K/N required");
+    std::vector<Geometry> result;
+    for (int v : {16, 32, 64, 128, 256}) {
+        if (bm && bm != v)
+            continue;
+        const auto g = geometry(k, n, v);
+        TORCH_CHECK_VALUE(g[K], "K group32 / N block64 geometry required");
+        result.push_back(g);
     }
+    TORCH_CHECK_VALUE(!result.empty(), "BM must be 0 (automatic), 16, 32, 64, 128 or 256");
     return result;
+}
+std::vector<int64_t> values(const Geometry &g) { return {g.values, g.values + Fields}; }
+std::vector<int64_t> geometry_config(int64_t k, int64_t n, int64_t bm) {
+    return values(geometries(k, n, bm)[0]);
 }
 int64_t select(const std::vector<Geometry> &gs, int64_t rows, double mean, int64_t bound,
                int64_t cores) {
@@ -39,7 +44,7 @@ int64_t select(const std::vector<Geometry> &gs, int64_t rows, double mean, int64
         for (size_t i = 0; i < gs.size(); ++i)
             if (gs[i][BM] == bm)
                 return int64_t(i);
-        TORCH_CHECK(false, "complete native grouped GEMM family required");
+        TORCH_CHECK(false, "complete native grouped GEMM tiling required");
     };
     mean = std::min(mean, double(bound));
     int bm = 16;
@@ -63,74 +68,66 @@ int64_t select(const std::vector<Geometry> &gs, int64_t rows, double mean, int64
     };
     return work(gs[index(128)]) <= work(gs[index(256)]) ? index(128) : index(256);
 }
-int64_t select_config(at::IntArrayRef config, int64_t rows, double mean, int64_t bound,
+int64_t select_config(int64_t k, int64_t n, int64_t rows, double mean, int64_t bound,
                       int64_t cores) {
-    const auto gs = geometries(config);
+    const auto gs = geometries(k, n);
     return gs[select(gs, rows, mean, bound, cores)][BM];
 }
-struct Kernel {
-    using Launch = void (*)(void *, int, void *, void *, void *, void *, void *, void *, int, int,
-                            int64_t, int);
-    void *handle = nullptr;
-    Launch launch = nullptr;
-    Geometry geometry;
-    Kernel(const std::string &path, const Geometry &g) : geometry(g) {
-        handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-        TORCH_CHECK(handle, "load quantized GEMM: ", dlerror());
-        launch = reinterpret_cast<Launch>(dlsym(handle, "dsv41_quant_gmm"));
-        if (!launch) {
-            dlclose(handle);
-            handle = nullptr;
-            TORCH_CHECK(false, "missing quantized GEMM launcher");
-        }
-    }
-    ~Kernel() {
-        if (handle)
-            dlclose(handle);
-    }
-};
-// Device launches are asynchronous. Retain modules process-wide, including
-// eager calls whose Python operator owner is released before completion.
-std::shared_ptr<Kernel> load_kernel(const std::string &path, const Geometry &g) {
-    static std::mutex mutex;
-    static std::map<std::string, std::shared_ptr<Kernel>> modules;
-    std::lock_guard<std::mutex> lock(mutex);
-    auto found = modules.find(path);
-    if (found == modules.end())
-        found = modules.emplace(path, std::make_shared<Kernel>(path, g)).first;
-    TORCH_CHECK(found->second->geometry == g, "conflicting immutable GEMM geometry");
-    return found->second;
-}
 class BoundQuantGemm : public torch::CustomClassHolder {
-    std::shared_ptr<Kernel> kernel_;
+    Geometry geometry_;
+    FastDiv32 ndiv_;
     std::array<at::Tensor, 6> tensors_;
     int cores_, metadata_, int4_;
     uint64_t alias_;
 
   public:
-    BoundQuantGemm(std::shared_ptr<Kernel> kernel, std::array<at::Tensor, 6> tensors, int cores,
-                   bool metadata, bool int4, uint64_t alias)
-        : kernel_(std::move(kernel)), tensors_(std::move(tensors)), cores_(cores),
-          metadata_(metadata), int4_(int4), alias_(alias) {}
+    BoundQuantGemm(Geometry geometry, std::array<at::Tensor, 6> tensors, int cores, bool metadata,
+                   bool int4, uint64_t alias)
+        : geometry_(geometry), ndiv_(make_divisor(geometry[N] / geometry[BN])),
+          tensors_(std::move(tensors)), cores_(cores), metadata_(metadata), int4_(int4),
+          alias_(alias) {}
     at::Tensor workspace() const { return tensors_[5]; }
-    int64_t block_m() const { return kernel_->geometry[BM]; }
+    int64_t block_m() const { return geometry_[BM]; }
     void run() {
         c10_npu::NPUGuard guard(tensors_[0].device());
         auto stream = c10_npu::getCurrentNPUStream(tensors_[0].get_device());
         for (const auto &t : tensors_)
             record(t, stream);
-        // Keep the immutable plugin and all tensor owners alive with the bound
+        // Keep all tensor owners alive with the bound
         // call for the complete Graph lifetime; only output uses the L2 alias.
         auto output =
             reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(tensors_[4].data_ptr()) + alias_);
-        kernel_->launch(stream.stream(), cores_, ptr(tensors_[0]), ptr(tensors_[1]),
-                        ptr(tensors_[2]), ptr(tensors_[3]), output, ptr(tensors_[5]),
-                        tensors_[1].size(0), metadata_, tensors_[0].size(0), int4_);
+        Arguments args{stream.stream(),
+                       cores_,
+                       ptr(tensors_[0]),
+                       ptr(tensors_[1]),
+                       ptr(tensors_[2]),
+                       ptr(tensors_[3]),
+                       output,
+                       ptr(tensors_[5]),
+                       int(geometry_[K]),
+                       int(geometry_[N]),
+                       int(geometry_[PANEL_K]),
+                       int(geometry_[STEP_K]),
+                       int(tensors_[1].size(0)),
+                       bool(metadata_),
+                       bool(int4_),
+                       ndiv_};
+#define CASE(B)                                                                                    \
+    case B:                                                                                        \
+        return dsv41_quant_gmm_bm##B(args, geometry_[BN], geometry_[PACK_N])
+        switch (geometry_[BM]) {
+            CASE(16);
+            CASE(32);
+            CASE(64);
+            CASE(128);
+            CASE(256);
+        }
+#undef CASE
     }
 };
 class QuantGemm : public torch::CustomClassHolder {
     std::vector<Geometry> gs_;
-    std::vector<std::shared_ptr<Kernel>> kernels_;
     at::Device device_;
     bool metadata_, int4_;
     int64_t cores_;
@@ -139,23 +136,19 @@ class QuantGemm : public torch::CustomClassHolder {
     std::mutex mutex_;
 
   public:
-    QuantGemm(std::vector<std::string> paths, std::vector<int64_t> config, int64_t device,
-              bool metadata, bool int4)
-        : gs_(geometries(config)), device_(c10::DeviceType::PrivateUse1, device),
+    QuantGemm(int64_t k, int64_t n, int64_t bm, int64_t device, bool metadata, bool int4)
+        : gs_(geometries(k, n, bm)), device_(c10::DeviceType::PrivateUse1, device),
           metadata_(metadata), int4_(int4) {
-        TORCH_CHECK(paths.size() == gs_.size() && device >= 0, "invalid GEMM family/device");
+        TORCH_CHECK(device >= 0, "invalid GEMM device");
         c10_npu::NPUGuard guard(device_);
         cores_ = core_count(device, true);
         const char *soc = aclrtGetSocName();
         TORCH_CHECK(soc && std::string(soc).find("Ascend910B") == 0 &&
                         core_count(device) == 2 * cores_,
                     "native quantized GEMM requires Ascend 910B mixed cores");
-        for (size_t i = 0; i < paths.size(); ++i) {
-            kernels_.push_back(load_kernel(paths[i], gs_[i]));
-            if (gs_[i][BM] >= 128 && !alias_) {
-                const int status = rtGetL2CacheOffset(device, &alias_);
-                TORCH_CHECK(status == 0 && alias_, "910B L2 bypass alias unavailable: ", status);
-            }
+        if (!bm || bm >= 128) {
+            const int status = rtGetL2CacheOffset(device, &alias_);
+            TORCH_CHECK(status == 0 && alias_, "910B L2 bypass alias unavailable: ", status);
         }
     }
     int64_t cores() const { return cores_; }
@@ -205,20 +198,21 @@ class QuantGemm : public torch::CustomClassHolder {
         TORCH_CHECK(scratch.numel() >= count, "workspace needs ", count, " FP16 elements");
         disjoint({out, scratch}, {x, packed, scales, routing});
         return c10::make_intrusive<BoundQuantGemm>(
-            kernels_[idx], std::array<at::Tensor, 6>{x, packed, scales, routing, out, scratch},
-            cores_, metadata_, int4_, g[BM] >= 128 ? alias_ : 0);
+            g, std::array<at::Tensor, 6>{x, packed, scales, routing, out, scratch}, cores_,
+            metadata_, int4_, g[BM] >= 128 ? alias_ : 0);
     }
 };
 } // namespace
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
-    m.def("quant_gmm_select(int[] config, int rows, float mean, int bound, int cores) -> int",
+    m.def("quant_gmm_geometry(int k, int n, int bm) -> int[]", &geometry_config);
+    m.def("quant_gmm_select(int k, int n, int rows, float mean, int bound, int cores) -> int",
           &select_config);
     m.class_<BoundQuantGemm>("BoundQuantGemm")
         .def("run", &BoundQuantGemm::run)
         .def("workspace", &BoundQuantGemm::workspace)
         .def("block_m", &BoundQuantGemm::block_m);
     m.class_<QuantGemm>("QuantGemm")
-        .def(torch::init<std::vector<std::string>, std::vector<int64_t>, int64_t, bool, bool>())
+        .def(torch::init<int64_t, int64_t, int64_t, int64_t, bool, bool>())
         .def("cores", &QuantGemm::cores)
         .def("select_bm", &QuantGemm::select_bm)
         .def("bind", &QuantGemm::bind);

@@ -58,7 +58,19 @@ foreach(op IN LISTS DSV41_COMPONENTS)
     target_compile_options(dsv41_grouped_gemm_metadata_launch PRIVATE --npu-arch=dav-2201)
     target_link_libraries(dsv41_kernels PRIVATE dsv41_grouped_gemm_metadata_launch dsv41_grouped_gemm_metadata_cpu
       ascendc_runtime profapi ascend_dump unified_dlog mmpa c_sec)
-  elseif(NOT op STREQUAL "quant_grouped_gemm")
+  elseif(op STREQUAL "quant_grouped_gemm")
+    # Compile the one source in parallel for fixed M tiles. K/N remain runtime data.
+    foreach(bm 16 32 64 128 256)
+      set(target dsv41_quant_gmm_bm${bm})
+      ascendc_library(${target} STATIC native/quant_grouped_gemm/grouped_gemm.asc)
+      target_compile_definitions(${target} PRIVATE
+        DSV41_GMM_BM=${bm} DSV41_GMM_ENTRY=dsv41_quant_gmm_bm${bm})
+      target_compile_options(${target} PRIVATE -O2 --cce-auto-sync=off
+        -mllvm -cce-aicore-dcpreload-args=false)
+      target_include_directories(${target} PRIVATE "${CANN_ROOT}/include")
+      target_link_libraries(dsv41_kernels PRIVATE ${target})
+    endforeach()
+  else()
     ascendc_library(dsv41_${op}_device STATIC "native/${op}/${op}.asc")
     target_compile_options(dsv41_${op}_device PRIVATE -O2)
     target_include_directories(dsv41_${op}_device PRIVATE native/common "${CANN_ROOT}/include")
@@ -66,18 +78,4 @@ foreach(op IN LISTS DSV41_COMPONENTS)
   endif()
 endforeach()
 
-# Optional immutable quantized GEMM specialization; the same CMake project and
-# toolchain build all operators. These explicit-event kernels alone disable auto sync.
-if(DEFINED GMM_K)
-  ascendc_library(dsv41_quant_gmm SHARED native/quant_grouped_gemm/grouped_gemm.asc)
-  target_compile_options(dsv41_quant_gmm PRIVATE -O2 --cce-auto-sync=off
-    -mllvm -cce-aicore-dcpreload-args=false)
-  target_include_directories(dsv41_quant_gmm PRIVATE "${CANN_ROOT}/include")
-  foreach(param K N BM BN PN PK SK CK MK MX_MK)
-    if(NOT DEFINED GMM_${param})
-      message(FATAL_ERROR "GMM_${param} is required")
-    endif()
-    target_compile_definitions(dsv41_quant_gmm PRIVATE GMM_${param}=${GMM_${param}})
-  endforeach()
-endif()
 install(TARGETS dsv41_kernels LIBRARY DESTINATION lib)
