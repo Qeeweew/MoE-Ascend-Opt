@@ -89,7 +89,10 @@ Radix 128/256-token 前缀缓存的 10 请求回归已通过，5 组冷/热/共�
 重入的输出 token 与 selected logprob 完全一致，DSpark 与 Graph batch 1..8 保持开启。
 CED已接通真实上游层循环。单卡CPU卸载路径的请求私有BF16 SWA与合并encoder replay
 已通过局部数值/Graph、真实eager输入registry、Radix SWA驱逐及32K重复请求、32769-token
-跨chunk的有限HTTP回归。多卡encoder replay尚未接入；完整任务质量与最长上下文仍待验收。
+跨chunk的有限HTTP回归。八卡Attention DP4/TP2 + MoE EP8已接入CED/encoder replay，
+空chunk跳过、提前上传与尾窗RoPE复用后，32K固定prompt冷TTFT为6.244→3.401秒；
+本轮五组固定负载中位数均未回退。多卡验收合同与结果见[实施方案](../docs/design/deepseek_v41_dp4_bounded_replay.md)；
+完整任务质量与最长上下文仍待验收。
 不能从这些回归推断完整适配。部署入口与验收边界见
 [部署指南](../docs/deepseek_v41.md)。
 

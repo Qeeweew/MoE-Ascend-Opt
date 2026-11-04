@@ -124,8 +124,9 @@ Chat API 使用 V4.1 模板以及 `deepseekv41` 工具、`deepseek-v41` 推理�
 CPU 压缩权重、NUMA TP、NPU eager/Graph 桥接、流式 prefill 选择与 Graph 回退
 有独立数值验收入口。单卡私有 SWA / encoder replay 已通过局部数值、更新输入的 Graph、
 实际 eager batch / Radix 驱逐，以及32K重复请求和32769-token跨chunk的有限HTTP回归。
-这些检查不能代表完整任务质量、跨 batch 数值一致性或最长上下文验收；多卡 encoder
-replay 尚未接入。
+这些检查不能代表完整任务质量、跨 batch 数值一致性或最长上下文验收。八卡
+Attention DP4/TP2 + MoE EP8已接入CED与encoder replay，部署、独立开关和有限验收
+见[八卡指南](deepseek_v41_dp8_tp8.md)及[实施方案](design/deepseek_v41_dp4_bounded_replay.md)。
 
 - [CPU MoE 合同与测试](mxfp4_cpu_moe.md)
 - [流式 NPU prefill](../deepseek_v4_1_kernels/docs/mxfp4_prefill.md)

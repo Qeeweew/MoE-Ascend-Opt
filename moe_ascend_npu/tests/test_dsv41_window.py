@@ -444,6 +444,32 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(
             int(backend.sources[layer_id].state.committed_lengths[1].cpu()), 192
         )
+        # An odd merged query length is padded to attention TP2. The extra
+        # metadata request must not index past the real request's replay data.
+        from copy import copy
+
+        from sglang.srt.layers.dp_attention import DpPaddingMode
+
+        padded = copy(fb)
+        padded.extend_seq_lens_cpu = [191]
+        padded.seq_lens_cpu = torch.tensor([191])
+        padded.dp_padding_mode = DpPaddingMode.SUM_LEN
+        backend.clear_request_state(1)
+        backend.init_forward_metadata(padded)
+        full, tail = backend.forward_metadata, backend.tail_forward_metadata
+        self.assertEqual(full.batch, 2)
+        self.assertEqual(full.source_counts.tolist(), [63, 0])
+        self.assertEqual(full.source_rows.numel(), 63)
+        self.assertEqual(int(full.full_slots[-1].cpu()), -1)
+        self.assertEqual(int(full.swa_slots[-1].cpu()), -1)
+        self.assertEqual(int(tail.accepted[-1].cpu()), 0)
+        self.assertEqual(tail.late_layer_tail.extend_seq_lens_cpu, [139])
+        self.assertLess(int(tail.late_layer_tail.token_indices.max().cpu()), 191)
+        cold = copy(fb)
+        cold._dsv41_main_prefix = [0]
+        backend.clear_request_state(1)
+        backend.init_forward_metadata(cold)
+        self.assertIsNone(backend.forward_metadata.source_rows)
         from sglang.srt.hardware_backend.npu.dsv4.dsv4_allocator import (
             DSV4NPUTokenToKVPoolAllocator,
         )

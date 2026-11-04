@@ -32,12 +32,21 @@ ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash scripts/serve_dsv41_8npu.sh
 | `MOE_DSV41_W8A8` | `1`，主模型/draft dense、shared experts 均使用 G256 |
 | `MOE_DSV41_DRAFT_W8A8` / `MOE_DSV41_SHARED_W8A8` | `1` / `1`；分别设 `0` 恢复原 BF16 对照 |
 | `MOE_DSV41_MOE_SP` | `1`，在符合条件的 MoE 边界启用本地 token 分片 |
+| `DSV41_ENABLE_CED` | DP4/TP2 + EP8 默认 `1`，晚层 prefill 仅保留每请求 prompt 尾140行 |
+| `DSV41_ENABLE_ENCODER_REPLAY` | DP4/TP2 + EP8 默认 `1`，target 使用请求私有 BF16 SWA ring与合并replay |
 
 单流单独验收 local chunk8192 时设置 `DSV41_PREFILL_CHUNK_SIZE=32768`；
 DSpark + EP8 + 1M 配置的多请求 prefill 使用默认 local chunk4096。
 可用 `DSV41_ENABLE_DSPARK=0` 切换普通 decode。Radix 和 NPU Graph 保持开启；
 默认 target/draft 捕获本地 batch2、4、6、8、10、12、14、16，覆盖均衡的全局64并发。
 这些是服务部署预算，kernel 接口没有 batch 上限。
+
+CED 与 encoder replay 可分别设 `0` 关闭，便于四组合对照；其他可选拓扑默认使用
+原分页路径。两项采用近似 bounded replay 语义。主 KV / Indexer 缓存命中后，
+encoder 只重算前缀末尾128个token的SWA，并与未命中后缀合并执行；不会覆写命中主KV。
+target 不再为40层保留用于历史/前缀复用的分页SWA，但仍有固定请求ring、attention scratch，
+DSpark三层draft仍使用分页SWA。实施合同、参考实现与验收入口见
+[多卡bounded replay方案](design/deepseek_v41_dp4_bounded_replay.md)。
 
 ## 数据与通信合同
 
@@ -71,6 +80,29 @@ native GEMM 的 K/N 是运行时参数，改变 `DSV41_MOE_EP_SIZE` 无需重新
 默认开启 cache report；Radix 缓存按 attention DP rank 独立管理，前缀复用需要命中
 同一 DP rank。
 
+replay后的早层query计数和CED切点后的晚层计数均通过现有TP8 CPU group收集，
+检查TP2副本一致后折叠为DP4计数；不等长晚层采用紧凑SUM_LEN通信，等长且TP2对齐时
+保留MAX_LEN / MoE-SP。未修改scheduler的缓存
+所有权、输出计数或DSpark coordination计数，idle/verify peer参与相同通信边界。
+所有DP均无晚层工作时跳过后19层；有真实尾窗或verify/decode工作时所有EP rank继续参与。
+计数与标量提前上传，尾窗RoPE只选择一次；prefill保持eager。
+
+```bash
+# 在已启动的DP4/TP2 + EP8服务上验证冷/热、空闲DP、跨chunk和batch6。
+deepseek_v4_1_kernels/.venv/bin/python scripts/check_dsv41_bounded_replay.py \
+  --output runs/dsv41_bounded/http.json
+
+# 四组合对照示例：关闭两项；其余组合分别设置0/1。
+DSV41_ENABLE_CED=0 DSV41_ENABLE_ENCODER_REPLAY=0 \
+  bash scripts/serve_dsv41_8npu.sh
+```
+
 多卡独立验收入口见 [测试说明](../deepseek_v4_1_kernels/tests/README.md)。
+四组合各32项HTTP回归已通过，覆盖热前缀、32769-token跨chunk及320-token连续生成。
+最终补丁七轮固定冷缓存中位数：32K单请求6.244→3.401秒（1.836倍），
+4K四并发1.670→1.188秒；本轮4K/8K单请求及四并发、32K单请求五组均未回退。
+并发结果同时核对每次forward的DP行数；不代表任意负载下都能获得相同收益。
+encoder replay使target KV池每rank从4.402降至2.999 GiB，draft分页SWA仍保留。
+计时口径、完整对照与范围见[验收结论](design/deepseek_v41_dp4_bounded_replay.md#910b3有限验收结论)。
 完整 1M 请求、完整任务质量和跨 batch 数值一致性需要分别验收；
 分配 1M KV 容量和捕获 Graph 本身不等于完成这些验收。原始测试数据保存在忽略的 `runs/`。

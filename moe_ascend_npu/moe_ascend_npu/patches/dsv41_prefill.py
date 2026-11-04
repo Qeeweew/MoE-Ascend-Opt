@@ -11,6 +11,7 @@ import os
 from copy import copy
 from dataclasses import dataclass
 from functools import wraps
+from inspect import unwrap
 
 import torch
 
@@ -67,20 +68,23 @@ def validate_options(cfg):
 
     tp, ep = getattr(cfg, "tp_size", 1), getattr(cfg, "ep_size", 1)
     attn_dp = getattr(cfg, "attn_dp_size", 1)
-    if cfg.enable_encoder_swa_bounded_replay and (tp, ep, attn_dp) != (1, 1, 1):
-        raise ValueError(
-            "910B encoder SWA replay currently requires model TP/EP/attention DP=1"
-        )
     resident_dp = (
-        tp == attn_dp == 8
-        and ep in (1, 2, 4, 8)
+        tp == 8
+        and ((attn_dp == 8 and ep in (1, 2, 4, 8)) or (attn_dp == 4 and ep == 8))
         and os.environ.get("MOE_DSV41_NPU_EXPERTS") == "1"
         and getattr(cfg, "moe_a2a_backend", "none") == "none"
     )
+    if cfg.enable_encoder_swa_bounded_replay and not (
+        tp == ep == attn_dp == 1
+        or (resident_dp and attn_dp == 4 and ep == 8)
+    ):
+        raise ValueError(
+            "910B encoder replay requires single rank or attention DP4/TP2 + EP8"
+        )
     unsupported = (
         ("prefill graphs", cfg.cuda_graph_config.prefill.backend != Backend.DISABLED),
         (
-            "attention TP, non-resident MoE parallelism, DP/CP/PP",
+            "unqualified resident topology or DP/CP/PP",
             any(
                 getattr(cfg, k, 1) != 1
                 for k in (
@@ -315,8 +319,21 @@ def apply():
     original_forward = deepseek_v4.DeepseekV4ForCausalLM.forward
     original_scatter = deepseek_v4._scatter_tail_rows
     original_batch = ForwardBatch.init_new.__func__
-    original_enter_dp = deepseek_v4.enter_late_layer_dp
     original_exit_dp = deepseek_v4.exit_late_layer_dp
+    original_sync = ForwardBatch.prepare_mlp_sync_batch
+
+    from moe_ascend_npu.patches.dsv41_prefill_parallel import (
+        enter_staged_dp,
+        late_layer_dp_counts,
+        prepare_balanced_tail,
+        prepare_replay_dp,
+    )
+
+    @wraps(original_sync)
+    def prepare_sync(fb, runner):
+        if runner.model_config.hf_config.model_type == "deepseek_v41":
+            prepare_replay_dp(fb, runner)
+        return original_sync(fb, runner)
 
     @dataclass
     class ReplayForwardBatch(ForwardBatch):
@@ -327,8 +344,9 @@ def apply():
         _dsv41_prompt_lengths: list[int] | None = None
 
     def enter_dp(fb, counts):
-        saved = original_enter_dp(fb, counts)
+        saved = enter_staged_dp(fb, counts)
         fb._dsv41_ced_saved_dp = saved
+        prepare_balanced_tail(fb, counts)
         return saved
 
     def exit_dp(fb, saved):
@@ -443,6 +461,9 @@ def apply():
             args = (merged_prefill(args[0], worker.model_runner), *args[1:])
         if not getattr(backend, "ced_enabled", False):
             return original_prefill(worker, *args, **kwargs)
+        injector = worker._kv_injector
+        previous = getattr(injector, "_dsv41_in_prefill", False)
+        injector._dsv41_in_prefill = True
         try:
             result = original_prefill(worker, *args, **kwargs)
             backend.publish_ced_prefill()
@@ -450,16 +471,35 @@ def apply():
         except BaseException:
             backend.invalidate_ced_requests()
             raise
+        finally:
+            injector._dsv41_in_prefill = previous
 
     validate._dsv41_prefill = True
     hooks.validate_deepseek_v41_features = validate
     ForwardBatch.init_new = init_batch
+    ForwardBatch.prepare_mlp_sync_batch = prepare_sync
     deepseek_v4.DeepseekV4ForCausalLM.forward = forward
     deepseek_v4._scatter_tail_rows = scatter_tail
     deepseek_v4.enter_late_layer_dp = enter_dp
     deepseek_v4.exit_late_layer_dp = exit_dp
+    deepseek_v4.late_layer_dp_counts = late_layer_dp_counts
+    # AST fusions retain a private globals dictionary. Update the actual loop
+    # and head as well as the module, including failure-restoration hooks.
+    loop_globals = unwrap(
+        deepseek_v4.DeepseekV4Model._forward_layers_hc_pre_from_prev
+    ).__globals__
+    loop_globals.update(
+        late_layer_dp_counts=late_layer_dp_counts,
+        enter_late_layer_dp=enter_dp,
+        exit_late_layer_dp=exit_dp,
+    )
+    head_globals = unwrap(deepseek_v4.DeepseekV4Model.forward).__globals__
+    head_globals["_scatter_tail_rows"] = scatter_tail
     DSparkWorkerV2._forward_prefill = prefill
     _install_encoder_replay()
+    from moe_ascend_npu.patches.dsv41_ced_chunk import install as install_ced_chunk
+
+    install_ced_chunk()
 
 
 def _install_encoder_replay():

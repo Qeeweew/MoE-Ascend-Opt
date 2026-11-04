@@ -52,6 +52,14 @@ def prime_rope(attentions, forward_batch, positions):
     forward_batch._dsv41_rope_memo = memo
 
 
+def cached_rope(freqs_cis, positions, forward_batch):
+    """Reuse only this forward's memo with the same position tensor view."""
+    entry = getattr(forward_batch, "_dsv41_rope_memo", {}).get(id(freqs_cis))
+    if entry is not None and entry[0] is positions:
+        return entry[1]
+    return gather_rope(freqs_cis, positions)
+
+
 def compact_rope_storage(model):
     """Drop NPU adapter/legacy full-table copies after model construction."""
     from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE

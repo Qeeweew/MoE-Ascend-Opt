@@ -123,7 +123,7 @@ class ProjectionNPU(unittest.TestCase):
             )
 
     def test_shared_rope_graph_inputs(self):
-        from moe_ascend_npu.patches.dsv41_projection import prime_rope
+        from moe_ascend_npu.patches.dsv41_projection import cached_rope, prime_rope
         from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
         from sglang.srt.models.deepseek_v4 import MQALayer
 
@@ -140,6 +140,10 @@ class ProjectionNPU(unittest.TestCase):
 
             def run(fb=fb, positions=positions, x=x):
                 prime_rope((layer, layer), fb, positions)
+                self.assertIs(
+                    cached_rope(frequencies, positions, fb),
+                    fb._dsv41_rope_memo[id(frequencies)][1],
+                )
                 outputs = []
                 for inverse in (False, True):
                     cosine, sine = MQALayer._get_npu_rope_position_cache(

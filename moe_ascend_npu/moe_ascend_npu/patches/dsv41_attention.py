@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import torch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 
-from moe_ascend_npu.patches.dsv41_projection import gather_rope
+from moe_ascend_npu.patches.dsv41_projection import cached_rope, gather_rope
 
 logger = logging.getLogger(__name__)
 
@@ -223,6 +223,7 @@ class DSV41AttentionBackend(AttentionBackend):
         return meta
 
     def init_forward_metadata_out_graph(self, fb, in_capture=False):
+        self._dsv41_skip_prefill_injection = False
         if fb.forward_mode.is_idle():
             return
         self.tail_forward_metadata = None
@@ -340,11 +341,24 @@ class DSV41AttentionBackend(AttentionBackend):
         meta.window.zero_()
         meta.source_rows = None
         if self.request_window is not None:
+            # SGLang can append a private TP/DP padding request. It owns no
+            # main KV, replay history or source-compressor rows.
+            floors_cpu = list(
+                getattr(fb, "_dsv41_swa_floor", None) or [0] * fb.batch_size
+            )
+            main_prefix = list(
+                getattr(fb, "_dsv41_main_prefix", None)
+                or (
+                    lengths[: fb.batch_size].long()
+                    - torch.tensor(counts[: fb.batch_size])
+                ).tolist()
+            )
+            floors_cpu.extend([0] * (batch - len(floors_cpu)))
+            main_prefix.extend([0] * (batch - len(main_prefix)))
             floors = torch.tensor(
-                fb._dsv41_swa_floor, dtype=torch.int64, device=self.device
+                floors_cpu, dtype=torch.int64, device=self.device
             )
             self.request_window.prepare(meta, counts=counts, floors=floors)
-            main_prefix = fb._dsv41_main_prefix
             source_counts = [
                 int(length) - prefix for length, prefix in zip(lengths, main_prefix)
             ]
@@ -354,7 +368,11 @@ class DSV41AttentionBackend(AttentionBackend):
                     for i, count in enumerate(source_counts)
                 ]
             )
-            meta.source_rows = source_rows.to(self.device)
+            # A cold, unpadded chunk projects every row. Keep that ordinary
+            # view instead of copying the full activation at each KV owner.
+            meta.source_rows = (
+                None if source_counts == counts else source_rows.to(self.device)
+            )
             meta.source_cu = (
                 torch.tensor([0] + source_counts, dtype=torch.int32)
                 .cumsum(0)
@@ -367,7 +385,11 @@ class DSV41AttentionBackend(AttentionBackend):
             meta.source_counts = torch.tensor(
                 source_counts, dtype=torch.int32, device=self.device
             )
-            meta.source_slots = meta.full_slots.index_select(0, meta.source_rows)
+            meta.source_slots = (
+                meta.full_slots
+                if meta.source_rows is None
+                else meta.full_slots.index_select(0, meta.source_rows)
+            )
             meta.window[:, 0].copy_(
                 (
                     fb.positions
@@ -460,6 +482,10 @@ class DSV41AttentionBackend(AttentionBackend):
         from moe_ascend_npu.patches.dsv41_prefill import TailRows
 
         prompt_lengths = getattr(fb, "_dsv41_prompt_lengths", None)
+        if prompt_lengths is not None:
+            prompt_lengths = list(prompt_lengths) + [0] * (
+                full.batch - len(prompt_lengths)
+            )
         cutoffs = [
             max(0, p - self.ced_window)
             for p in (
@@ -467,9 +493,13 @@ class DSV41AttentionBackend(AttentionBackend):
             )
         ]
         tail_counts = [
-            max(1, min(n, int(length) - cutoff)) if n else 0
+            max(1, min(n, int(length) - cutoff)) if n and length > 0 else 0
             for n, length, cutoff in zip(counts, lengths, cutoffs)
         ]
+        fb._dsv41_ced_empty_chunk = prompt_lengths is not None and not any(
+            n > 0 and length > cutoff
+            for n, length, cutoff in zip(counts, lengths, cutoffs)
+        )
         row_map = torch.cat(
             [
                 torch.arange(int(cu[i + 1]) - n, int(cu[i + 1]), dtype=torch.int32)
@@ -513,17 +543,26 @@ class DSV41AttentionBackend(AttentionBackend):
             token_indices=row_map.long(),
             positions=self.ced.gather(fb.positions.long().contiguous(), row_map),
             extend_seq_lens=torch.tensor(
-                tail_counts, dtype=torch.int32, device=self.device
+                tail_counts[: fb.batch_size], dtype=torch.int32, device=self.device
             ),
-            extend_seq_lens_cpu=tail_counts,
+            extend_seq_lens_cpu=tail_counts[: fb.batch_size],
             swa_out_cache_loc=tail.swa_slots,
             row_map=row_map,
             movement=self.ced,
         )
+        tail.fb_scalars = {
+            name: value.new_tensor(rows)
+            for name in ("num_token_non_padded", "global_num_token_non_padded")
+            if (value := getattr(fb, name, None)) is not None
+        }
         self.tail_forward_metadata = tail
         if self.request_window is not None:
+            floors = list(
+                getattr(fb, "_dsv41_swa_floor", None) or [0] * fb.batch_size
+            )
+            floors.extend([0] * (full.batch - len(floors)))
             floor = torch.maximum(
-                torch.tensor(fb._dsv41_swa_floor, device=self.device),
+                torch.tensor(floors, device=self.device),
                 torch.tensor(cutoffs, device=self.device),
             )
             plan = self.request_window.prepare(tail, counts=tail_counts, floors=floor)
@@ -541,7 +580,9 @@ class DSV41AttentionBackend(AttentionBackend):
         # No device readback in the layer loop or the completion hooks.
         keep = torch.cat(
             [
-                torch.arange(int(cu[i + 1]) - min(n, 128), int(cu[i + 1]), device="cpu")
+                # All retained rows were computed. The extra rollback rows
+                # can complete the window at a preceding page boundary.
+                torch.arange(int(cu[i + 1]) - n, int(cu[i + 1]), device="cpu")
                 for i, n in enumerate(tail_counts)
             ]
         )
@@ -573,7 +614,22 @@ class DSV41AttentionBackend(AttentionBackend):
         for name in ("num_token_non_padded", "global_num_token_non_padded"):
             value = getattr(fb, name, None)
             if value is not None:
-                updates[name] = value.new_tensor(tail.rows)
+                updates[name] = tail.fb_scalars[name]
+        memo = getattr(fb, "_dsv41_rope_memo", None)
+        if memo:
+            from deepseek_v4_1_kernels.ops.position_quant import RopeTables
+            from moe_ascend_npu.patches.dsv41_projection import expanded_rope
+
+            narrowed = {}
+            for key, (_, trig, _) in memo.items():
+                selected = RopeTables(
+                    self.ced.gather(trig.cos, rows.row_map),
+                    self.ced.gather(trig.sin, rows.row_map),
+                    self.ced.gather(trig.valid, rows.row_map),
+                    None,
+                )
+                narrowed[key] = (rows.positions, selected, expanded_rope(selected))
+            updates["_dsv41_rope_memo"] = narrowed
         saved = (full, {name: getattr(fb, name) for name in updates})
         self._tail_saved = saved
         for name, value in updates.items():
@@ -692,7 +748,7 @@ class DSV41AttentionBackend(AttentionBackend):
             index = layer.indexer
             q, _ = index.wq_b(q_lora)
             q = q.view(-1, 32, 128).contiguous()
-            trig = gather_rope(layer.freqs_cis, positions.long())
+            trig = cached_rope(layer.freqs_cis, positions.long(), forward_batch)
             codes, qscale = self.position.quantize_query(q, cos=trig.cos, sin=trig.sin)
             weight, _ = index.weights_proj(x)
             weight = (weight.float() * index.head_weight_scale).half().contiguous()

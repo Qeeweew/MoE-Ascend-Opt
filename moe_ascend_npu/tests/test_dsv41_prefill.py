@@ -27,6 +27,30 @@ MODEL = Path(os.environ.get("MOE_DSV41_MODEL", "/mnt/models/DeepSeek-V4.1-Flash-
 
 
 class Contracts(unittest.TestCase):
+    def test_local_only_late_rows_on_nonzero_dp_rank(self):
+        from moe_ascend_npu.patches.dsv41_prefill_parallel import late_layer_dp_counts
+
+        parallel = SimpleNamespace(attn_dp_size=4, attn_tp_size=2, attn_dp_rank=3)
+        for real_rows in (0, 257):
+            with self.subTest(real_rows=real_rows):
+                fb = SimpleNamespace(
+                    global_num_tokens_padded_cpu=[257],
+                    global_num_tokens_cpu=[257],
+                    global_num_tokens_gpu=torch.tensor([257]),
+                    global_num_token_non_padded_cpu=real_rows,
+                    global_num_token_non_padded=torch.tensor(real_rows),
+                )
+                with (
+                    patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
+                    patch("torch.npu.is_current_stream_capturing", return_value=False),
+                ):
+                    self.assertEqual(late_layer_dp_counts(fb, 140), [140])
+                _, counts, real, scalar = fb._dsv41_ced_dp_inputs
+                self.assertEqual(counts.tolist(), [140])
+                self.assertEqual(real, min(real_rows, 140))
+                self.assertEqual(scalar.item(), real)
+                self.assertFalse(fb._dsv41_ced_skip_all)
+
     def test_explicit_feature_and_combination_gates(self):
         from moe_ascend_npu.patches.dsv41_prefill import validate_options
         from sglang.srt.model_executor.cuda_graph_config import Backend
@@ -58,7 +82,11 @@ class Contracts(unittest.TestCase):
             for ep in (1, 2, 4, 8):
                 parallel.ep_size = ep
                 validate_options(parallel)
-            for name, value in (("attn_dp_size", 4), ("ep_size", 3),
+            parallel.attn_dp_size, parallel.ep_size = 4, 8
+            validate_options(parallel)
+            parallel.enable_encoder_swa_bounded_replay = True
+            validate_options(parallel)
+            for name, value in (("attn_dp_size", 2), ("ep_size", 4),
                                 ("moe_a2a_backend", "deepep")):
                 invalid = copy.copy(parallel)
                 setattr(invalid, name, value)
@@ -97,6 +125,12 @@ class Contracts(unittest.TestCase):
         coverage.invalidate(full[:128])
         self.assertEqual(coverage.reusable_prefix(full[:384], swa[:384]), 0)
         self.assertEqual(coverage.swa.numel(), 2048)
+        # 513 queries retain 140 late rows: page boundary 512 needs row384,
+        # which is computed but lies just before the final 128 query rows.
+        full, swa = torch.arange(128, 641), torch.arange(768, 1281)
+        coverage = WindowCoverage(2048)
+        coverage.publish(full[-140:], swa[-140:])
+        self.assertEqual(coverage.reusable_prefix(full, swa), 512)
 
     def test_late_swa_dependency_halo_preserves_the_final_window(self):
         # A legal causal SWA can select the first position in its window.
@@ -244,11 +278,20 @@ class CEDNPU(unittest.TestCase):
         )
 
     def test_metadata_state_and_failure_restore(self):
+        from moe_ascend_npu.patches.dsv41_projection import cached_rope, prime_rope
         from sglang.srt.models.deepseek_v4_mhc import HcNormed, HcPending, HcState
 
         backend = self.backend
+        angles = torch.arange(16384, device="npu")[:, None] * torch.linspace(
+            0.001, 0.03, 32, device="npu"
+        )[None, :]
+        frequencies = torch.complex(angles.cos(), angles.sin())
         for counts in ([1], [6], [127], [128], [129], [257], [8192], [129, 6, 0, 257]):
             fb = self.batch(counts, [128] * len(counts))
+            prime_rope((SimpleNamespace(freqs_cis=frequencies),), fb, fb.positions)
+            full_rope = fb._dsv41_rope_memo
+            fb.num_token_non_padded = torch.tensor(sum(counts), device="npu")
+            fb.global_num_token_non_padded = fb.num_token_non_padded
             backend.init_forward_metadata(fb)
             full, tail = backend.forward_metadata, backend.tail_forward_metadata
             expected, floors, cu = [], [], [0]
@@ -263,6 +306,7 @@ class CEDNPU(unittest.TestCase):
             torch.testing.assert_close(tail.cu[:len(cu)].cpu(), torch.tensor(cu, dtype=torch.int32))
             torch.testing.assert_close(tail.window[:len(expected), 0].cpu(), torch.tensor(floors, dtype=torch.int32))
             self.assertLessEqual(tail.rows, backend.ced_window * len(counts))
+            self.assertEqual(backend._ced_pending[0].numel(), len(expected))
             torch.testing.assert_close(tail.lengths.cpu(), full.lengths.cpu())
             torch.testing.assert_close(tail.cmp_lengths[1].cpu(), full.cmp_lengths[1].cpu())
             original_fields = {name: getattr(fb, name) for name in ("input_ids", "positions", "out_cache_loc", "extend_seq_lens_cpu")}
@@ -283,10 +327,27 @@ class CEDNPU(unittest.TestCase):
             full.indices[1][:rows, 0, 0] = torch.arange(rows, device="npu")
             full.candidates.copy_(torch.arange(rows, device="npu", dtype=torch.int32)[:, None].expand(-1, 2048))
             saved = backend.enter_late_layer_tail(fb)
+            self.assertIs(fb.num_token_non_padded, tail.fb_scalars["num_token_non_padded"])
+            selected_rope = cached_rope(frequencies, fb.positions, fb)
+            self.assertIs(selected_rope, fb._dsv41_rope_memo[id(frequencies)][1])
+            for name in ("cos", "sin", "valid"):
+                torch.testing.assert_close(
+                    getattr(selected_rope, name).cpu(),
+                    getattr(full_rope[id(frequencies)][1], name).cpu()[expected],
+                    rtol=0, atol=0,
+                )
+            # A different position tensor must not reuse the narrowed memo.
+            changed_positions = fb.positions + 1
+            changed_rope = cached_rope(frequencies, changed_positions, fb)
+            torch.testing.assert_close(
+                changed_rope.cos.cpu(), frequencies.cpu()[changed_positions.cpu()].real,
+                rtol=0, atol=0,
+            )
             torch.testing.assert_close(tail.indices[1][:len(expected), 0, 0].cpu(), torch.tensor(expected, dtype=torch.int32))
             torch.testing.assert_close(tail.candidates[:, 0].cpu(), torch.tensor(expected, dtype=torch.int32))
             torch.testing.assert_close(fb.positions.cpu(), original_fields["positions"].cpu()[expected])
             backend.exit_late_layer_tail(saved, fb)
+            self.assertIs(fb._dsv41_rope_memo, full_rope)
             for name, value in original_fields.items():
                 self.assertIs(getattr(fb, name), value)
             self.assertIs(backend.forward_metadata, full)

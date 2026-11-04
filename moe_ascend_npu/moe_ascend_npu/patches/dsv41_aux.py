@@ -32,7 +32,7 @@ def capture_aux(model, residual, layer_id):
     return operator().mean_packed(residual, output, index)
 
 
-def fuse_aux_capture(original):
+def fuse_aux_capture(original, *, transform=None):
     """Pack independent captures and release prompt aliases at their last use."""
     import ast
     import inspect
@@ -93,6 +93,8 @@ def fuse_aux_capture(original):
         node.body = updated
     if sorted(released) != sorted([*release_after.values(), ("aux",)]):
         raise RuntimeError("V4.1 residual ownership changed; review the model loop")
+    if transform is not None:
+        transform(tree)
     ast.fix_missing_locations(tree)
     ast.increment_lineno(tree, first_line - 1)
     namespace = dict(original.__globals__, _dsv41_capture_aux=capture_aux)
