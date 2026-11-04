@@ -1,7 +1,7 @@
 # Ascend C MXFP4 / INT4 group32 grouped GEMM
 
-`native/quant_grouped_gemm/` 统一实现 MXFP4 与 signed INT4 group32，覆盖 decode、
-medium 和 prefill。`ops/quant_grouped_gemm.py` 提供固定几何及完整预构建 family 接口。
+`native/quant_grouped_gemm/grouped_gemm.asc` 单文件实现 MXFP4 与 signed INT4 group32，
+覆盖 decode、medium 和 prefill。`ops/quant_grouped_gemm.py` 提供固定几何及完整预构建 family 接口。
 原 `native/mxfp4_moe/` 的另一套权重格式、GEMV、构建器和实验入口已删除。
 
 ## 数值与权重合同
@@ -34,18 +34,21 @@ metadata 与 GroupList 分别编译，循环内不判断路由格式。游标已
 直接确定该核的任务范围，省略最后两个不再复用的流水 credit，无额外路由读取。
 没有 `compact_routes.h`、额外路由压缩任务或设备端全局 BM 成本扫描。
 
-调用方已知每专家上界不超过16行时固定 BM16，不选择 BM。较宽 N 的 BM128 可按
-实际有效行向16对齐计算；窄 N 在平均行数达到32后也使用此方式，避免热点被拆成
-大量 BM32/64 块，同时让冷专家只计算少量行。BM128 的非完整 L0C 几何在重配/
-导入操作数前显式等待 FIX 退休。BM32/64 固定几何仍可单独绑定和验收。
+调用方已知每专家上界不超过16行时固定 BM16，不选择 BM。全部 BM 的实际计算行数
+统一为有效行向16对齐；较宽 N 的 BM128，以及平均行数达到32的窄 N，也沿用此方式，
+避免热点被拆成大量 BM32/64 块，同时让冷专家只计算少量行。
+BM32/64 固定几何仍可单独绑定和验收。
 
 Prefill 比较 BM128/256 的核波数、Cube 与操作数装载工作量，低专家占用时优先
 增加单次权重解码的行复用。选择在 `bind` 时使用调用方已知的平均行数和上界，
 不下载专家直方图。Graph 几何保持固定，实际有效 M、专家及任务数随 replay 的路由变化。
-完整的大块使用 unit flag；变更到尾块时显式退休前一个 epoch。最小4 KiB L0C 也
-使用 FIX→MTE1 保护下一次操作数装载。主 Cube/AIV 函数强制内联，关闭额外自动同步；
+全部 BM、单 panel 与尾块统一使用 unit flag：中间 MAD 为2，最后 MAD 与 FIX 为3；
+不保留普通 MAD/FIX 事件路径、启用阈值或两种路径间的切换状态。实际 M 变化及
+最小4 KiB L0C 使用独立的 FIX→MTE1 保护下一次操作数装载。主 Cube/AIV 函数强制内联，关闭额外自动同步；
 单段 DMA 使用连续搬运接口。MXFP4 常量按 microtile 展开并错开 UB bank 相位，INT4
 不保留 MXFP4 的修正 scratch。L1 只在首次扩展需要初始化的尾行范围时清零。
+两种 Vector 流水共用压缩地址计算、DMA、UB 布局、MXFP4 修正和 scale 乘法；
+流水发射顺序及缓冲区就绪/复用信号在同一源文件中显式保留。
 
 ## 显式构建与调用
 
@@ -119,8 +122,8 @@ deepseek_v4_1_kernels/.venv/bin/python -m \
 - MFU 使用有效行 FLOPs / device task / 910B3 峰值294.912 TFLOPS。
   小问题的启动、尾块及并行度限制单独报告，不以低 MFU 推断带宽不合格。
 
-六组尺寸（四个实际投影及两个通用问题）×两种格式×两种路由的672项数值/canary/Graph
-通过；非完整 L0C 的 BM128 另完成224项固定几何检查。53项CPU检查通过。实际 resident
+统一 unit flag 后，六组尺寸（四个实际投影及两个通用问题）×两种格式×两种路由的672项
+数值/canary/Graph通过；BM32/64另完成224项固定几何检查。53项CPU检查通过。实际 resident
 入口的六个 checkpoint 专家通过 EP8/TP1 与 EP1/TP8 八卡测试，覆盖6/2048/8192/16384
 token、all-reduce/reduce-scatter、动态 DP Graph，以及 arena 增长/缩小后旧 Graph replay。
 两种格式另通过384专家的44项长空段、独立专家权重和动态 Graph 检查。
@@ -132,14 +135,15 @@ SGLang 的 EPLB 初始映射使用 INT64 `PadV3`。物理 NPU7 曾因设备侧
 Graph捕获、内置预热、`/health`与单请求`/generate` HTTP冒烟（8个输出token）；
 此短请求不代表任务质量、跨batch一致性或完整性能验收。
 
-910B3、相同权重/路由和计时口径下，生产保守提示的60个完整 Graph 对照点均加速
-1.030–3.469倍；40个尾部热点点均加速1.326–6.731倍。固定窄投影 BM128 的热点测试，
-16384行/384活跃专家、90%偏向单专家时，两种格式约快2.65倍。
+910B3、相同权重、路由与调用方提示下，统一 unit flag 的96个完整 Graph 对照点
+相对AscendFlow约0.998–2.003倍；最小差异约0.2%，其余持平或更快。36个尾部热点
+对照点约快1.516–2.753倍，覆盖GroupList、全局平均提示、容量上界及90%单专家热点。
+与上一版native在同一进程交替计时：多数点接近或更快，原先低并行度约1 µs差距显著
+缩小；部分INT4中等batch点仍约慢5%，未为此增加unit flag开关或按shape分支。
 
-主kernel中，宽投影唯一权重吞吐约573–587 GB/s；K5120/N4608、每专家512行、384专家
-时，MXFP4/INT4 MFU分别约92.94%/93.20%，相对AscendFlow约快1.010/1.013倍。
-这些是对应问题的实测值，不能外推到所有尺寸。单热点、低并行度仍存在约1 µs的回退，
-通用K1024/N960问题部分点约低9%–11%；因此**全范围性能不退化仍未验收通过**。
+主kernel中，宽投影唯一权重吞吐约583–590 GB/s；K5120/N4608、每专家512行、384专家
+时，MXFP4/INT4 MFU分别约92.50%/92.58%，相对AscendFlow约快1.008/1.009倍。
+这些是对应问题的实测值，不能外推到所有尺寸；**全范围性能不退化仍未验收通过**。
 
 资格状态见 `OPERATOR_STATUS.md`。原始 JSON/CSV/trace位于忽略的 `runs/quant-gmm/`。
 单算子或六个 checkpoint 专家的结果不代表完整模型任务质量验收。
