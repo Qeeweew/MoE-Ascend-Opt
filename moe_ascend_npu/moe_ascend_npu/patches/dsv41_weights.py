@@ -156,13 +156,9 @@ def apply() -> None:
     @wraps(original_get_method)
     def get_method(config, layer, prefix):
         if getattr(config, _MARKER, False) and isinstance(layer, LinearBase):
-            # Shared experts keep checkpoint-decoded BF16 weights in both the
-            # target and DSpark stages, independently of the dense INT8 policy.
-            if "shared_experts" in prefix.split("."):
-                return UnquantizedLinearMethod()
             from moe_ascend_npu.patches.dsv41_w8a8 import W8A8LinearMethod, enabled_for
 
-            return W8A8LinearMethod() if enabled_for(config) else UnquantizedLinearMethod()
+            return W8A8LinearMethod() if enabled_for(config, prefix) else UnquantizedLinearMethod()
         if getattr(config, _MARKER, False) and os.environ.get("MOE_DSV41_NPU_EXPERTS") == "1":
             from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
             if isinstance(layer, FusedMoE):
@@ -184,6 +180,8 @@ def apply() -> None:
 
     dsv41_w8a8.apply()
     logger.info(
-        "V4.1/910B: BF16 checkpoint decoding; target G256 W8A8=%s; draft/shared BF16",
+        "V4.1/910B: BF16 checkpoint decoding; G256 W8A8 target=%s draft=%s shared=%s",
         dsv41_w8a8.enabled(),
+        dsv41_w8a8.enabled() and os.environ.get("MOE_DSV41_DRAFT_W8A8", "1") == "1",
+        dsv41_w8a8.enabled() and os.environ.get("MOE_DSV41_SHARED_W8A8", "1") == "1",
     )

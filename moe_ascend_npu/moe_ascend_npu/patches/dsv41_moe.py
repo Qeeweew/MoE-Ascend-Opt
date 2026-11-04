@@ -1,4 +1,4 @@
-"""V4.1 single-NPU scheduling: CPU routed experts overlap BF16 shared MLP.
+"""V4.1 single-NPU scheduling: CPU routed experts overlap NPU shared MLP.
 
 The Graph captures D2H -> start callback -> shared MLP -> join callback -> H2D.
 The start callback only wakes an independent CPU coordinator. No NPU stream
@@ -36,16 +36,24 @@ def _forward(
             "V4.1 MXFP4 overlap requires model TP/EP=1; CPU NUMA TP is independent"
         )
     if self.num_fused_shared_experts or self._fuse_shared_experts_inside_sbo:
-        raise ValueError("V4.1 MXFP4 overlap requires separate NPU BF16 shared experts")
+        raise ValueError("V4.1 MXFP4 overlap requires separate NPU shared experts")
     if self.is_hash:
         raise ValueError("V4.1 MXFP4 overlap does not support hash routing")
     if hidden_states.dtype != torch.bfloat16:
         raise ValueError("V4.1 MXFP4 overlap expects BF16 activations")
-    if hasattr(self, "shared_experts") and any(
-        p.dtype != torch.bfloat16 or p.device != hidden_states.device
-        for p in self.shared_experts.parameters()
-    ):
-        raise ValueError("V4.1 shared experts must use independent NPU BF16 weights")
+    if hasattr(self, "shared_experts"):
+        from moe_ascend_npu.patches.dsv41_w8a8 import W8A8LinearMethod
+
+        for projection in (self.shared_experts.gate_up_proj, self.shared_experts.down_proj):
+            expected = (
+                torch.int8 if isinstance(projection.quant_method, W8A8LinearMethod)
+                else torch.bfloat16
+            )
+            if (
+                projection.weight.dtype != expected
+                or projection.weight.device != hidden_states.device
+            ):
+                raise ValueError("V4.1 shared experts require NPU BF16 or G256 W8A8 weights")
     if not hasattr(self, "_dsv41_router"):
         self._dsv41_router = Router(device=hidden_states.device)
 

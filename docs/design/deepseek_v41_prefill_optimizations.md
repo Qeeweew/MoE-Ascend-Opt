@@ -14,7 +14,7 @@ encoder SWA bounded replay尚未接入。部署、关闭方式、实测结果见
 
 CED本身不重放输入token；两者都与NPU Graph replay和workspace复用独立。
 当前固定单NPU910B、模型TP/EP=1、CPU NUMA TP4×20。主KV/SWA/C1/C2为BF16，
-Indexer K为INT8，Engram host表保留FP8/E8M0，shared experts使用NPU BF16。
+Indexer K为INT8，Engram host表保留FP8/E8M0，shared experts使用NPU W8A8 G256、BF16输入/输出。
 不修改官方SGLang/sgl-kernel-npu源码，decode/verify Graph保持开启。
 NPU MoE 的数值、缓冲复用和CPU/NPU临界点见
 [流式prefill合同](../../deepseek_v4_1_kernels/docs/mxfp4_prefill.md)。

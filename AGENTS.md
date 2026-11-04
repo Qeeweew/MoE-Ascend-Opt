@@ -11,7 +11,8 @@ SGLang，而不维护 SGLang 或 `sgl-kernel-npu` 的源码分叉。
   NPU 算子适配、CPU MoE 卸载，以及 prefill / decode / NPU Graph 的完整推理链路。
 - 本轮固定政策：主 attention / SWA / C1/C2 KV 为 BF16，Indexer K cache 保留
   INT8；Engram 表在主机保留 FP8 + E8M0 压缩存储，命中行解码为 BF16；shared
-  experts 独立放 NPU、使用 BF16；其他 FP8 计算改用 BF16，必要的 FP32 统计和状态保留。
+  experts 独立放 NPU；主模型/draft dense 与 shared experts 使用 W8A8 G256、
+  BF16 输入/输出；其他 FP8 计算改用 BF16，必要的 FP32 统计和状态保留。
   需要支持 CED，按最后 KV source 确定切点，后半段 prefill 只计算请求窗口尾部。
   详细实施方案与当前缺口见 `deepseek_v4_1_kernels/IMPLEMENTATION_PLAN.md`。
 - 当前先交付独立算子并测试，再考虑全链路替换：INT8 QLI 直接移植固定版本

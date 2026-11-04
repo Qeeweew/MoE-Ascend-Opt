@@ -351,7 +351,7 @@ class MXFP4OffloadMethod(FusedMoEMethodBase):
                     break
 
     def start(self, x, topk_output, *, npu_prefill=False, routing_plan=None):
-        """Submit routed MoE before the independent BF16 shared expert.
+        """Submit routed MoE before the independent NPU shared expert.
 
         Pair with finish on the same stream. Large eager prefill can stream
         experts to NPU; CPU contexts retain stable buffers for Graph replay.

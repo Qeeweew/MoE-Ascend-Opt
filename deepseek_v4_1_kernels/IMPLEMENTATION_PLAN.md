@@ -24,7 +24,7 @@ pinned ring已绑定物理NPU对应NUMA并验证页归属；CPU worker将压缩p
 | 主 attention / SWA / C1 / C2 KV | BF16 |
 | Indexer Q/K | INT8；QLI head weight / Q scale / K scale ABI 为 FP16 |
 | Engram | 主机 E4M3FN + E8M0 压缩存储，命中行解码 BF16 |
-| shared experts | 独立 NPU BF16 |
+| target/draft dense、shared experts | W8A8 G256，BF16 输入/输出；shared 独立放 NPU |
 | routed experts | 主机packed MXFP4；CPU激活group32 INT8/FP32 scale；大prefill走NPU BF16 |
 | 其余 FP8 计算 | BF16 替代；必要 FP32 统计、累加和状态保留 |
 

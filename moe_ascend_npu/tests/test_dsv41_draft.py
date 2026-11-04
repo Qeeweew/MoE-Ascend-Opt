@@ -297,6 +297,7 @@ class DSparkDraftTest(unittest.TestCase):
         from sglang.srt.layers.quantization.fp8 import Fp8Config
         quant = Fp8Config(True, "dynamic", weight_block_size=[32, 32], scale_fmt="ue8m0", is_fp4_experts=True)
         quant._moe_dsv41_bf16_dense = True
+        quant._moe_dsv41_is_draft = True
         with get_parallel().override(tp_size=1, tp_rank=0, attn_tp_size=1, attn_tp_rank=0,
                 moe_tp_size=1, moe_tp_rank=0, moe_ep_size=1, moe_ep_rank=0,
                 tp_group=None, attn_tp_group=None):
@@ -319,10 +320,15 @@ class DSparkDraftTest(unittest.TestCase):
             from moe_ascend_npu.patches.mxfp4_offload import stream_experts_enabled
             model.load_weights(ExpertCheckpoint(model_path, draft=True) if stream_experts_enabled() else weights())
             DefaultModelLoader.postprocess_weights(model, torch.device("npu:0"))
+            from moe_ascend_npu.patches.dsv41_w8a8 import enabled_for
+
             for stage in model.stages:
                 self.assertEqual(stage.mlp.experts.quant_method.e, 128)
-                self.assertEqual(stage.self_attn.wq_a.weight.dtype, torch.bfloat16)
-                self.assertTrue(all(p.dtype == torch.bfloat16 for p in stage.mlp.shared_experts.parameters()))
+                dense_dtype = torch.int8 if enabled_for(quant) else torch.bfloat16
+                shared_dtype = torch.int8 if enabled_for(quant, "mlp.shared_experts") else torch.bfloat16
+                self.assertEqual(stage.self_attn.wq_a.weight.dtype, dense_dtype)
+                self.assertEqual(stage.self_attn.wo_a.weight.dtype, dense_dtype)
+                self.assertTrue(all(p.dtype == shared_dtype for p in stage.mlp.shared_experts.parameters()))
             runner = self.runner()
             backend = DSV41DraftBackend(runner)
             main = torch.randn(3, 3 * 5120, dtype=torch.bfloat16, device="npu")

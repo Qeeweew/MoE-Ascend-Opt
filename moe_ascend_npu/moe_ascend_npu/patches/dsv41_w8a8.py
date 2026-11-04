@@ -1,4 +1,4 @@
-"""Target FP8 projections -> G256 W8A8; BF16 draft and shared experts.
+"""Target/draft dense projections and shared experts -> G256 W8A8.
 
 Weights quantize as each local checkpoint matrix finishes loading. Only one
 BF16 local matrix is staged; persistent parameters are INT8 from construction.
@@ -7,6 +7,7 @@ BF16 local matrix is staged; persistent parameters are INT8 from construction.
 from __future__ import annotations
 
 import logging
+import os
 import weakref
 from collections import Counter
 from functools import wraps
@@ -21,15 +22,18 @@ _SCRATCH = {}
 
 
 def enabled():
-    import os
-
     return os.environ.get("MOE_DSV41_W8A8") == "1"
 
 
-def enabled_for(quant_config):
-    # DSpark consumes target intermediate states. Applying the target's INT8
-    # policy to its projections regresses draft acceptance; keep them BF16.
-    return enabled() and not getattr(quant_config, "_moe_dsv41_is_draft", False)
+def enabled_for(quant_config, prefix=""):
+    if not enabled():
+        return False
+    # Keep target weights fixed when comparing the former BF16 exceptions.
+    if "shared_experts" in prefix.split("."):
+        return os.environ.get("MOE_DSV41_SHARED_W8A8", "1") == "1"
+    if getattr(quant_config, "_moe_dsv41_is_draft", False):
+        return os.environ.get("MOE_DSV41_DRAFT_W8A8", "1") == "1"
+    return True
 
 
 class QuantScratch:

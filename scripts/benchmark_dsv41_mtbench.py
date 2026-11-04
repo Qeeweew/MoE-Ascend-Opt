@@ -34,6 +34,10 @@ def main():
     from sglang.srt.entrypoints.openai.encoding_dsv41 import encode_messages
 
     questions = [json.loads(line) for line in args.questions.read_text().splitlines()]
+    for question in questions:
+        # LMSYS uses turns; HuggingFaceH4's raw MT-Bench mirror uses prompt.
+        if "turns" not in question:
+            question["turns"] = question["prompt"]
     if args.question_ids:
         questions = [q for q in questions if q["question_id"] in args.question_ids]
     if not questions:
@@ -52,7 +56,7 @@ def main():
             encoded = encode_messages(messages, thinking_mode="chat")
             start = time.monotonic()
             result = request(args.url, "/generate", {
-                "text": encoded,
+                "input_ids" if isinstance(encoded, list) else "text": encoded,
                 "routed_dp_rank": rank,
                 "sampling_params": {"temperature": 0, "max_new_tokens": args.max_tokens},
             })
@@ -95,7 +99,7 @@ def main():
             "proposed_drafts": proposed, "verify_calls": verifies,
             "accept_rate": accepted / proposed if proposed else None,
             "tokens_per_verify": tokens / verifies if verifies else None,
-            "retractions": sum(r["num_retractions"] for r in rows),
+            "retractions": sum(r.get("num_retractions", 0) for r in rows),
         }
         if category == "overall":
             summary["overall"] = record

@@ -15,10 +15,10 @@ AscendFlow 缺失能力暂用 Ascend C；小型通用编译器特性单独验证
 | Engram host gather | Ascend C；主机E4M3/E8M0→命中行BF16 | 全编码、32项、实际2.06GiB/跨2GiB和Graph通过；[接口](docs/engram.md) |
 | Engram hash/history/gate | Ascend C；真实tokenizer/prime/multipliers、整数hash、accepted commit；history紧凑INT32 `[slots,3]`，native ABI4 | 本轮36项及真实SGLang checkpoint/hash/history/gate Graph通过；未重新验收全量host表加载 |
 | BF16 dense / grouped wo_a | AscendFlow；显式BF16/F32输出、wo_a直接读取checkpoint布局 | wo_a新增54项通过，含8K/32K Graph及零额外layout allocation；真实SGLang投影2项、32K server和跨块通过；同进程wo_a A/B吞吐提升9.6%；历史projection/shared576项和checkpoint投影/Norm120项；[接口](docs/projection.md) |
-| shared MLP | BF16 gate/up→clipped SwiGLU→down，独立shared系数 | 三seed/M0..8/33/257、FP64误差预算和Graph通过；见上一项 |
+| shared MLP | 独立shared系数；部署默认G256 W8A8，保留BF16参考 | BF16三seed/M0..8/33/257、FP64误差预算和Graph通过；W8A8资格见下方对应项 |
 | dense FP8 loader | Ascend C；32×32 E8M0 scale、有限分块staging | 主代理27项/真实shared w1全量逐位通过；[接口](docs/fp8_weight.md) |
 | AscendFlow JIT/launch | DSL直接声明@jit、提前bind；ops无离线兼容分支；删除项目AF C++桥接与runtime转发层；Graph捕获前准备 | 真实冷编译、禁止编译的跨进程缓存、预绑定/非默认stream/更新Graph验收；[接口与构建](docs/build.md) |
-| W8A8 group128/256 | AscendFlow统一blocked流水与macro复用块；无K1024限制；INT8 Cube、FIX→FP16、混合FMA累计FP32；ND/NZ | 独立尾组/尾行、G128/G256、ND/NZ、B1/3/8/21、M32769及更新输入/权重/scale Graph资格通过；普通/merged Linear与真实wo_a的M0/1/6/8/128/129/2048接入回归通过；完整任务质量仍未验收；[合同](docs/w8a8.md) |
+| W8A8 group128/256 | AscendFlow统一blocked流水与macro复用块；无K1024限制；INT8 Cube、FIX→FP16、混合FMA累计FP32；ND/NZ；target/draft dense及shared默认G256 | 独立尾组/尾行、G128/G256、ND/NZ、B1/3/8/21、M32769及更新输入/权重/scale Graph资格通过；普通/merged Linear与真实wo_a接入回归通过；新增真实draft/shared checkpoint80组数值与Graph、三阶段CPU桥接Graph通过；80题双轮接受率G256 40.09% / BF16例外40.58%；完整任务质量仍未验收；[合同与复验](docs/w8a8.md) |
 | Router | Ascend C；4行Block/WholeReduce top6、sqrtsoftplus、普通/视觉bias仅选集、128/top3；实际行bias准备；同时输出counts及紧凑稳定分桶，无Torch sort | 完整plan130项、普通接口60项及Graph通过；真实MoE/SGLang adapter M1/6/33/129/1025通过；draft M1设备task3.932→3.468 µs，32K完整路由38.78→2.20 ms；重构前32K server已复测，见prefill记录；有限输入，tie顺序未指定；[接口](docs/router.md) |
 | CED tail primitives | Ascend C；per-request tail map、BF16/F32/I32/I64 row movement | 主代理142项、canary和Graph通过；[接口](docs/ced.md) |
 | draft noncausal attention | AscendFlow；动态 B/T，分页KV直接读入L1；128context+完整draft block、sink一次；无独立GM window/gather | 本轮22项含single-request257/S512与更新Graph通过；另19项独立FP64参考、future可见性、元数据边界与canary通过；SGLang B1..8/replay接线3项通过（全checkpoint加载项未运行） |

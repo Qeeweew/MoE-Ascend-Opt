@@ -12,8 +12,9 @@ SGLang，不修改 SGLang 或 sgl-kernel-npu 源码。
 
 ## 精度与计算路径
 
-- 主模型原 FP8 dense 投影默认使用 INT8 W8A8 G256，加载时量化并预折叠权重 scale。
-  普通投影使用 NZ，batched `wo_a` 保留 ND；draft 和 shared experts 保留 BF16。
+- 主模型和 draft 的原 FP8 dense 投影、shared experts 默认使用 INT8 W8A8 G256，
+  加载时量化并预折叠权重 scale。普通投影使用 NZ，batched `wo_a` 保留 ND；
+  算子输入/输出为 BF16。
 - 主 attention、SWA、C1/C2 KV 为 BF16；Indexer K cache 为 INT8。
 - Engram 主机表保持 FP8/E8M0 压缩，命中行解码为 BF16。
 - routed experts 在主机保持压缩 MXFP4。decode/verify 与小行数 prefill 使用
@@ -31,6 +32,8 @@ SGLang，不修改 SGLang 或 sgl-kernel-npu 源码。
 - Bounded replay 采用官方的近似恢复语义，不要求与全长 prefill 逐位一致。前缀命中为
   decoder/draft 留出140个 token，再按128-token页对齐。图像和预计算 embedding 请求
   使用普通冷 prefill，不复用其前缀。
+
+Draft/shared 的数值与接受率复验见 [W8A8 验收](../deepseek_v4_1_kernels/docs/w8a8.md#draft-与-shared-的-g256-复验)。
 
 ## 安装与构建
 
@@ -96,6 +99,8 @@ MOE_DSV41_NPU_PREFILL=0 ASCEND_RT_VISIBLE_DEVICES=0 \
 | `DSV41_MODEL_PATH` | `/mnt/models/DeepSeek-V4.1-Flash-1017` |
 | `DSV41_PORT` | `31086` |
 | `TASK_QUEUE_ENABLE` | `0` |
+| `MOE_DSV41_W8A8` | `1`；主模型、draft dense 与 shared experts 使用 G256；设 `0` 全部使用 BF16 |
+| `MOE_DSV41_DRAFT_W8A8` / `MOE_DSV41_SHARED_W8A8` | `1` / `1`；分别设 `0` 可恢复 draft dense / shared 的 BF16 对照，主模型 dense 保持原设置 |
 | `DSV41_WATCHDOG_TIMEOUT` / `SGLANG_WARMUP_TIMEOUT` | `1800` / `1800` 秒，为首次 JIT 编译预留时间 |
 | `PYTORCH_NPU_ALLOC_CONF` | `expandable_segments:True,per_process_memory_fraction:0.94` |
 

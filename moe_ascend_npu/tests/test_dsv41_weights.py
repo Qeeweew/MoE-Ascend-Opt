@@ -90,14 +90,17 @@ class StreamingWeightsTest(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("acl"), "requires the CANN Python runtime for SGLang imports")
 class LinearPolicyTest(unittest.TestCase):
-    def test_w8a8_preserves_shared_and_draft_bf16(self):
+    def test_w8a8_includes_shared_and_draft_with_independent_bf16_controls(self):
         from moe_ascend_npu.patches.dsv41_weights import apply
         from moe_ascend_npu.patches.dsv41_w8a8 import W8A8LinearMethod, enabled_for
         from sglang.srt.layers.linear import LinearBase
         from sglang.srt.layers.quantization.fp8 import Fp8Config
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
-        with patch.dict(os.environ, MOE_DSV41_910B="1", MOE_DSV41_W8A8="1"):
+        with patch.dict(os.environ, MOE_DSV41_910B="1", MOE_DSV41_W8A8="1",
+                        MOE_DSV41_DRAFT_W8A8="1", MOE_DSV41_SHARED_W8A8="1"):
+            os.environ.pop("MOE_DSV41_DRAFT_W8A8")
+            os.environ.pop("MOE_DSV41_SHARED_W8A8")
             apply()
             config = Fp8Config(True, "dynamic", weight_block_size=[32, 32], scale_fmt="ue8m0")
             config._moe_dsv41_bf16_dense = True
@@ -105,19 +108,37 @@ class LinearPolicyTest(unittest.TestCase):
             for root in ("model.layers.0", "stages.0"):
                 for projection in ("gate_up_proj", "down_proj"):
                     method = config.get_quant_method(layer, f"{root}.mlp.shared_experts.{projection}")
-                    self.assertIs(type(method), UnquantizedLinearMethod)
+                    self.assertIsInstance(method, W8A8LinearMethod)
                 self.assertIsInstance(
                     config.get_quant_method(layer, f"{root}.self_attn.wq_a"),
                     W8A8LinearMethod,
                 )
             config._moe_dsv41_is_draft = True
-            self.assertFalse(enabled_for(config))
+            self.assertTrue(enabled_for(config))
             for projection in ("main_proj", "self_attn.wq_a", "self_attn.wo_a",
                                "mlp.shared_experts.gate_up_proj"):
-                self.assertIs(
-                    type(config.get_quant_method(layer, f"stages.0.{projection}")),
-                    UnquantizedLinearMethod,
+                self.assertIsInstance(
+                    config.get_quant_method(layer, f"stages.0.{projection}"),
+                    W8A8LinearMethod,
                 )
+            with patch.dict(os.environ, MOE_DSV41_DRAFT_W8A8="0"):
+                self.assertFalse(enabled_for(config))
+                self.assertIs(type(config.get_quant_method(layer, "stages.0.self_attn.wq_a")),
+                              UnquantizedLinearMethod)
+                self.assertIsInstance(config.get_quant_method(layer, "stages.0.mlp.shared_experts.down_proj"),
+                                      W8A8LinearMethod)
+            with patch.dict(os.environ, MOE_DSV41_SHARED_W8A8="0"):
+                self.assertIs(type(config.get_quant_method(layer, "stages.0.mlp.shared_experts.down_proj")),
+                              UnquantizedLinearMethod)
+                self.assertTrue(enabled_for(config))
+            with patch.dict(os.environ, MOE_DSV41_DRAFT_W8A8="0", MOE_DSV41_SHARED_W8A8="0"):
+                config._moe_dsv41_is_draft = False
+                self.assertTrue(enabled_for(config))
+                self.assertIsInstance(config.get_quant_method(layer, "model.layers.0.self_attn.wq_a"),
+                                      W8A8LinearMethod)
+            with patch.dict(os.environ, MOE_DSV41_W8A8="0"):
+                for prefix in ("stages.0.self_attn.wq_a", "stages.0.mlp.shared_experts.down_proj"):
+                    self.assertIs(type(config.get_quant_method(layer, prefix)), UnquantizedLinearMethod)
 
 
 @unittest.skipUnless(os.environ.get("MOE_DSV41_TEST_NPU") == "1", "set MOE_DSV41_TEST_NPU=1 for real checkpoint/NPU validation")

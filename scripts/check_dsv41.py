@@ -104,8 +104,11 @@ def main():
             f"Eight ranks: attention DP{attn_dp}/TP{8 // attn_dp}, MoE EP{moe_ep}/TP{8 // moe_ep}",
             flush=True,
         )
+    w8a8 = os.environ["MOE_DSV41_W8A8"] == "1"
     print(
-        f"Physical NPUs: {','.join(physical)}; target W8A8 G256: {os.environ['MOE_DSV41_W8A8']}",
+        f"Physical NPUs: {','.join(physical)}; W8A8 G256: target={int(w8a8)} "
+        f"draft={int(w8a8 and os.environ.get('MOE_DSV41_DRAFT_W8A8', '1') == '1')} "
+        f"shared={int(w8a8 and os.environ.get('MOE_DSV41_SHARED_W8A8', '1') == '1')}",
         flush=True,
     )
     print(f"Native kernels: {native_library_path()}", flush=True)
