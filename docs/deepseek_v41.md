@@ -30,8 +30,10 @@ SGLang，不修改 SGLang 或 sgl-kernel-npu 源码。
   后缀合并 prefill；replay 部分只恢复 SWA，不投影或覆盖已缓存的主 KV / Indexer。
   Decoder SWA 不参与前缀缓存准入；DSpark 只有接受的输入 token 才提交到 ring。
 - Bounded replay 采用官方的近似恢复语义，不要求与全长 prefill 逐位一致。前缀命中为
-  decoder/draft 留出140个 token，再按128-token页对齐。图像和预计算 embedding 请求
-  使用普通冷 prefill，不复用其前缀。
+  decoder/draft 留出140个 token，再按128-token页对齐。图像请求支持主 KV 前缀复用，
+  replay 窗口可以穿过部分或多个图像区间；图像内容变化仍按上游媒体 hash 隔离缓存。
+  自定义 dense embedding / 位置替换沿绝对请求坐标重建，保留上游缓存隔离规则：
+  dense embedding 要求关闭 Radix，位置替换不匹配或插入前缀缓存。
 
 Draft/shared 的数值与接受率复验见 [W8A8 验收](../deepseek_v4_1_kernels/docs/w8a8.md#draft-与-shared-的-g256-复验)。
 

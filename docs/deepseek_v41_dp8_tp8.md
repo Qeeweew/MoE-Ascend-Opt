@@ -92,6 +92,10 @@ replay后的早层query计数和CED切点后的晚层计数均通过现有TP8 CP
 deepseek_v4_1_kernels/.venv/bin/python scripts/check_dsv41_bounded_replay.py \
   --output runs/dsv41_bounded/http.json
 
+# 图像窗口重放、双图、跨chunk、更换图片缓存隔离及OpenAI图像入口。
+deepseek_v4_1_kernels/.venv/bin/python scripts/check_dsv41_multimodal_replay.py \
+  --output runs/dsv41_bounded/http_images.json
+
 # 四组合对照示例：关闭两项；其余组合分别设置0/1。
 DSV41_ENABLE_CED=0 DSV41_ENABLE_ENCODER_REPLAY=0 \
   bash scripts/serve_dsv41_8npu.sh

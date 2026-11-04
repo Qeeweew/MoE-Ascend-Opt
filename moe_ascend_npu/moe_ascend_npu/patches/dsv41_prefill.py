@@ -75,8 +75,7 @@ def validate_options(cfg):
         and getattr(cfg, "moe_a2a_backend", "none") == "none"
     )
     if cfg.enable_encoder_swa_bounded_replay and not (
-        tp == ep == attn_dp == 1
-        or (resident_dp and attn_dp == 4 and ep == 8)
+        tp == ep == attn_dp == 1 or (resident_dp and attn_dp == 4 and ep == 8)
     ):
         raise ValueError(
             "910B encoder replay requires single rank or attention DP4/TP2 + EP8"
@@ -149,12 +148,6 @@ def merged_prefill(batch, runner):
         start = max(0, prefix - 128) if reset else prefix
         if reset and prefix % 128:
             raise ValueError("SWA replay requires a page-aligned cached prefix")
-        if start < prefix and (
-            req.multimodal_inputs is not None
-            or req.input_embeds is not None
-            or req.positional_embed_overrides is not None
-        ):
-            raise ValueError("cached encoder SWA replay requires token-only text")
         request = int(requests[i])
         if reset:
             window.valid_starts[request] = start
@@ -203,6 +196,10 @@ def merged_prefill(batch, runner):
     )
     view._dsv41_main_prefix = list(batch.prefix_lens)
     view._dsv41_swa_floor = floors
+    if replayed:
+        from moe_ascend_npu.patches.dsv41_replay_inputs import restore_replay_embeddings
+
+        restore_replay_embeddings(view, runner)
     return view
 
 
@@ -509,9 +506,11 @@ def _install_encoder_replay():
     from sglang.srt.model_executor.runner.base_runner import BaseRunner
     from sglang.srt.runtime_context import get_exec
 
+    from moe_ascend_npu.patches.dsv41_replay_inputs import install_tokenizer_validation
     from moe_ascend_npu.patches.dsv41_window import install
 
     install()
+    install_tokenizer_validation()
     original_prepare = ScheduleBatch.prepare_for_extend
     original_worker = TpModelWorker.forward_batch_generation
     original_replay = encoder_swa_replay.run_encoder_swa_replay
@@ -530,8 +529,8 @@ def _install_encoder_replay():
                 raise ValueError(
                     "encoder SWA replay cannot return cached prompt logprobs"
                 )
-        # The upstream guard also rejects cold multimodal requests. Only
-        # cached replay needs that restriction; merged_prefill checks it.
+        # Keep the scheduler's preparation, including media and embedding
+        # metadata; replay is merged later into the worker-only view.
         with get_exec().features.override(enable_encoder_swa_bounded_replay=False):
             result = original_prepare(batch)
         batch.encoder_swa_reset = resets
@@ -540,17 +539,6 @@ def _install_encoder_replay():
     def cap(req, length):
         limit = original_cap(req, length)
         if get_exec().features.enable_encoder_swa_bounded_replay:
-            if any(
-                getattr(req, name, None) is not None
-                for name in (
-                    "multimodal_inputs",
-                    "input_embeds",
-                    "positional_embed_overrides",
-                )
-            ):
-                # Media/embedding replay needs its own prepared-input contract.
-                # Keep these requests functional through ordinary cold prefill.
-                return 0
             # Leave a complete decoder/draft window in the newly allocated suffix.
             limit = min(limit, max(0, length - CED_KEEP_TOKENS))
         return limit

@@ -117,6 +117,18 @@ Torch-NPU producer和AF raw consumer之间的提交顺序由AscendFlow runtime�
 5. 真实37/38/39 aux必须沿相同窗口映射注入三层draft KV，失败时恢复或使请求失效。
 6. 调度预算显式计入replay token，主cache所有权、前缀分裂和请求释放与ring保持一致。
 
+图像replay沿用SGLang共享多模态embedder：保留原媒体对象和绝对offset，使用扩展后的
+prefix/extend范围选择visual embedding行，支持窗口从图像中间开始或穿过多个图像。
+不改写scheduler媒体hash token；模型侧仍使用image token做Engram屏蔽和视觉路由。
+仅V4.1/NPU入口放开上游token-only校验，其余长度、schema、sampling、hidden-state
+和cached prompt logprob限制保留。视频/音频是否可用仍由模型与processor决定；当前
+V4.1图像processor的能力没有扩展为视频/音频模型。
+
+`patches/dsv41_replay_inputs.py`还按请求绝对坐标重建dense input embedding及稀疏位置
+替换，并用扩展后的请求长度重算batch内位置；冷请求和连续chunk保留原已准备输入。
+保留上游dense embedding关闭Radix、稀疏替换隔离前缀缓存的规则，不支持将dense
+embedding与图像输入混合为同一个forward。
+
 独立算子先对独立数值参考验证eager/Graph，再测真实模型子模块，最后做server验收。
 全量、仅CED、仅encoder replay、组合模式四组固定相同模型、chunk、CPU预算和prompt，
 分别记录冷/热TTFT、TPOT、接受率、内存、有效Radix命中及重算量。质量差异和接受阈值
