@@ -1,9 +1,9 @@
 #include "torch.h"
-#include "mxfp4_metadata.h"
+#include "grouped_gemm_metadata.h"
 
 namespace dsv41 {
 namespace {
-void mxfp4_metadata(const at::Tensor &ends, const at::Tensor &metadata, int64_t capacity) {
+void grouped_gemm_metadata(const at::Tensor &ends, const at::Tensor &metadata, int64_t capacity) {
     TORCH_CHECK(ends.device().type() == c10::DeviceType::PrivateUse1 &&
                     ends.scalar_type() == at::kLong && ends.dim() == 1 && ends.is_contiguous() &&
                     ends.numel() > 0,
@@ -20,11 +20,12 @@ void mxfp4_metadata(const at::Tensor &ends, const at::Tensor &metadata, int64_t 
     auto stream = c10_npu::getCurrentNPUStream(ends.get_device());
     record(ends, stream);
     record(metadata, stream);
-    dsv41_mxfp4_metadata_launch(stream.stream(true), ends.data_ptr<int64_t>(),
-                                metadata.data_ptr<int64_t>(), ends.numel(), capacity);
+    dsv41_grouped_gemm_metadata_launch(stream.stream(true), ends.data_ptr<int64_t>(),
+                                       metadata.data_ptr<int64_t>(), ends.numel(), capacity);
 }
 } // namespace
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
-    m.def("mxfp4_metadata(Tensor ends, Tensor(a!) metadata, int capacity) -> ()", &mxfp4_metadata);
+    m.def("grouped_gemm_metadata(Tensor ends, Tensor(a!) metadata, int capacity) -> ()",
+          &grouped_gemm_metadata);
 }
 } // namespace dsv41

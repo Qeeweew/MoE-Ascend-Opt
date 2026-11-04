@@ -69,8 +69,8 @@ PYTHONPATH=Int8-gemm/build/lib:moe_ascend_npu:.:"${PYTHONPATH:-}" \
 后者对大矩阵的旋转区间抽样129个token，单卡临时使用约4GiB输入/输出，不加载模型。
 两项都使用已构建的 `position_quant` 组件，性能对照单独运行 `benchmarks.rope`。
 
-`operators:mxfp4_metadata` 检查真实 AICPU 的 GroupList 读取、AICore 消费、64位行数、
-非法边界、非默认 stream 和更新路由的 Graph replay，需要 native `mxfp4_metadata` 组件。
+`operators:grouped_gemm_metadata` 检查真实 AICPU 的 GroupList 读取、AICore 消费、64位行数、
+非法边界、非默认 stream 和更新路由的 Graph replay，需要 native `grouped_gemm_metadata` 组件。
 `operators:mxfp4_grouped_gemm` 使用工具链 JIT 准备 FP16 GMM，检查独立 E2M1
 参考、空组/尾部、输出canary、非默认stream和更新输入/权重/分组的Graph。
 `integration:mxfp4_grouped_parallel` 检查本地EP/TP1/2/4/8组合及实际SGLang runner输入；
@@ -135,11 +135,11 @@ Graph正确性由独立operator与integration测试验证。
 原始数据保存在本地忽略的 `runs/mxfp4_grouped/`。
 
 八卡启动链路另有独立入口（先绑定对应物理设备，设置 `DSV41_NATIVE_DIR`，
-完整构建需要 `mxfp4_routes` 和 `mxfp4_weight` 组件）：
+完整构建需要 `moe_routes` 和 `mxfp4_weight` 组件）：
 
 - `operators.test_mxfp4_weight`：向量 NPU 压缩权重 repack，覆盖全部 nibble、
   有效 E8M0、非模型 shape 及真实专家 0/383、TP rank 0/7 的逐字节对照。
-- `integration.test_mxfp4_routes`：BF16→FP16 路由 gather、FP32 UB combine，
+- `integration.test_moe_routes`：BF16→FP16 路由 gather、FP32 UB combine，
   包含 DP 空洞、NaN 无效行、Graph 更新计数与非零逻辑设备。
 - `integration.test_engram_shared_host`：两进程共享实际模型 host-table 加载入口，
   各卡读取远端 shard，更新主机行后同一 Graph replay。

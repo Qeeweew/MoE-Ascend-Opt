@@ -20,16 +20,15 @@ def main(args):
         os.environ["ASCEND_RT_VISIBLE_DEVICES"] = visible
     import torch
     import torch_npu  # noqa: F401
-
     from deepseek_v4_1_kernels.ops.fp8_weight import FP8Weight
-    from deepseek_v4_1_kernels.ops.mxfp4_routes import MXFP4Routes
+    from deepseek_v4_1_kernels.ops.moe_routes import MoERoutes
     from deepseek_v4_1_kernels.ops.router import Router
     from deepseek_v4_1_kernels.tests.references.fp8_weight import reference
 
     torch.set_num_threads(1)
     torch.npu.set_device(args.logical)
     device = torch.device("npu", args.logical)
-    router, routes = Router(device=device), MXFP4Routes(device=device)
+    router, routes = Router(device=device), MoERoutes(device=device)
     cases = []
     for rows, width in ((1, 32), (6, 288), (128, 5120), (2048, 5120)):
         x = torch.randn((rows, width), dtype=torch.bfloat16, device=device) * 0.1

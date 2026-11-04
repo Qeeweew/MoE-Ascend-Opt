@@ -10,7 +10,7 @@ from deepseek_v4_1_kernels.runtime.native import (
 )
 
 
-class MXFP4Routes(NativeOperator):
+class MoERoutes(NativeOperator):
     def __init__(self, *, device="npu:0"):
         super().__init__(device)
         self.library = load_library()

@@ -80,7 +80,7 @@ def load_library(path=None):
         path = native_library_path(path)
         if _loaded_path is None:
             torch.ops.load_library(str(path))
-            if torch.ops.dsv41.abi() != 5:
+            if torch.ops.dsv41.abi() != 6:
                 raise RuntimeError(f"incompatible Torch-NPU extension: {path}; rebuild")
             _loaded_path = path
         elif path != _loaded_path:

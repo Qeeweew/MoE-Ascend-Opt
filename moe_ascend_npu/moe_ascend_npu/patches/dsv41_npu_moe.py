@@ -308,10 +308,10 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
     def routed(self, x, routing):
         if x.shape[0] == 0:
             return torch.empty_like(x)
-        from deepseek_v4_1_kernels.ops.mxfp4_routes import MXFP4Routes
+        from deepseek_v4_1_kernels.ops.moe_routes import MoERoutes
 
         if not hasattr(self, "routes"):
-            self.routes = MXFP4Routes(device=x.device)
+            self.routes = MoERoutes(device=x.device)
         if self.ep > 1:
             routing = self.routes.partition(routing, self.first_expert, self.e)
         rows = routing.ids.numel()

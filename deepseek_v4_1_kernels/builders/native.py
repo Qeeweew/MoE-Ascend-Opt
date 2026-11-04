@@ -31,9 +31,9 @@ COMPONENTS = (
     "fp8_weight",
     "dspark_schedule",
     "mxfp4_prefill",
-    "mxfp4_routes",
+    "moe_routes",
     "mxfp4_weight",
-    "mxfp4_metadata",
+    "grouped_gemm_metadata",
     "quant_grouped_gemm",
 )
 
@@ -60,9 +60,12 @@ def build_native(output=ROOT / "build/native", *, components=None, jobs=2, force
     with (output / "build.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         previous = json.loads(manifest.read_text()) if manifest.exists() else {}
-        names = sorted(
-            set(names) | (set(previous.get("components", ())) & set(COMPONENTS))
-        )
+        renamed = {
+            "mxfp4_routes": "moe_routes",
+            "mxfp4_metadata": "grouped_gemm_metadata",
+        }
+        retained = {renamed.get(name, name) for name in previous.get("components", ())}
+        names = sorted(set(names) | (retained & set(COMPONENTS)))
         sources = _sources()
         workspace = output / "cmake"
         started = time.monotonic()

@@ -150,7 +150,7 @@ Graph捕获、内置预热、`/health`与单请求`/generate` HTTP冒烟（8个�
 资格状态见 `OPERATOR_STATUS.md`。原始 JSON/CSV/trace位于忽略的 `runs/quant-gmm/`。
 单算子或六个 checkpoint 专家的结果不代表完整模型任务质量验收。
 
-原生 Torch 扩展 ABI 为 5。Python 只读取并校验不可覆盖 manifest；C++ binding
+原生 Torch 扩展 ABI 为 6。Python 只读取并校验不可覆盖 manifest；C++ binding
 负责 BM 策略、ND/别名校验、workspace、L2 bypass 和 launch，预绑定对象持有 Tensor。
 Graph 必须在将要捕获的 stream 上预热 workspace，并保留绑定对象至 Graph 释放。
 预编译变体通过根目录 CMake 的 `dsv41_quant_gmm` target 构建；device 算法保持不变。

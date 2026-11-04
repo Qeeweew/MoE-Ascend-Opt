@@ -49,7 +49,7 @@ metadata header 为 `[active,total_rows,status,1]`，随后 `active` 条记录�
 LocalExperts 的 SwiGLU 直接读取设备上的 total_rows，只访问有效前缀。
 M动态、无固定 batch 上限，不做 host 路由读回，也不为未使用尾部提交 Cube 清零。
 
-`MXFP4Routes.gather(x, routing, out=..., inverse=...)` 可绑定调用方的完整容量
+`MoERoutes.gather(x, routing, out=..., inverse=...)` 可绑定调用方的完整容量
 FP16 `[M*topk,H]` 与 INT64 `[M*topk]` 缓冲；输出与输入/metadata必须不重叠。
 Resident SGLang 入口按设备、执行流和本地 H/J 复用 gather、两次GEMM与激活
 的内部暂存，各层在同一流上串行使用。combine的模型输出仍单独分配。
@@ -131,7 +131,7 @@ Graph 中不编译新变体。离线构建只用于独立验收。先准备 nati
 
 ```bash
 deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.builders.native \
-  --components router mxfp4_routes mxfp4_weight --output deepseek_v4_1_kernels/build/native
+  --components router moe_routes mxfp4_weight --output deepseek_v4_1_kernels/build/native
 deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.builders.mxfp4_grouped \
   --experts 384 --k 5120 --n 576 --policy small \
   --output deepseek_v4_1_kernels/build/mxfp4-gmm/tp8-up
@@ -145,7 +145,7 @@ deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.builders.mxfp4_g
 
 激活只传 `--activation-dim D`，标准目录为 `build/af/mxfp4_swiglu/D/`。
 独立GroupList→AICPU生成器另构建native组件
-`mxfp4_metadata`。新扩展在新进程生效，旧Graph继续持有原库与runtime。
+`grouped_gemm_metadata`。新扩展在新进程生效，旧Graph继续持有原库与runtime。
 
 启动时用 `pack_experts(experts,count=E,k=K,n=N,panel_k=PK,block_n=block_n)`
 逐专家repack并上传P/S2，随后构造 `MXFP4LocalExperts`。SGLang只需显式选择runner：

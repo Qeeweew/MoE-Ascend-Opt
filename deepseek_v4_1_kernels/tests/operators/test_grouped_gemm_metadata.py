@@ -52,7 +52,7 @@ def run(args):
             def invoke():
                 # An AICore producer and consumer surround the AICPU task.
                 ends.copy_(incoming)
-                ops.mxfp4_metadata(ends, metadata, capacity)
+                ops.grouped_gemm_metadata(ends, metadata, capacity)
                 consumed.copy_(metadata)
 
             invoke()

@@ -16,12 +16,12 @@ def run(args):
     health = health_snapshot(args.physical, args.output)
     import torch
     import torch_npu  # noqa: F401
-    from deepseek_v4_1_kernels.ops.mxfp4_routes import MXFP4Routes
+    from deepseek_v4_1_kernels.ops.moe_routes import MoERoutes
     from deepseek_v4_1_kernels.ops.router import Router
 
     torch.npu.set_device(0)
     torch.manual_seed(731)
-    router, routes = Router(), MXFP4Routes()
+    router, routes = Router(), MoERoutes()
     records = []
     for rows in (1, 6, 64, 1024):
         logits = torch.randn((rows, 384), device="npu:0")

@@ -52,7 +52,7 @@ def run(args):
 
             def separate():
                 buckets()
-                torch.ops.dsv41.mxfp4_metadata(
+                torch.ops.dsv41.grouped_gemm_metadata(
                     outputs["offsets_out"][1:], metadata, rows * k
                 )
 

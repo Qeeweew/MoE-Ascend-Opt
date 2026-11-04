@@ -78,7 +78,7 @@ def run(args):
 
         load_library()
         routing = gl.new_empty(4 * 3)
-        torch.ops.dsv41.mxfp4_metadata(gl, routing, len(x))
+        torch.ops.dsv41.grouped_gemm_metadata(gl, routing, len(x))
 
     with TorchRuntime() as runtime:
         for tp in (1, 2, 4, 8):
@@ -139,7 +139,7 @@ def run(args):
                     calls = Counter(
                         event.get("name") for event in events if event.get("ph") == "X"
                     )
-                    assert calls["dsv41::mxfp4_metadata"] == 0, calls
+                    assert calls["dsv41::grouped_gemm_metadata"] == 0, calls
                     import csv
 
                     details = next(trace_dir.rglob("kernel_details.csv"))

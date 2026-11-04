@@ -51,7 +51,7 @@ def apply():
     from sglang.srt.models import deepseek_v4
     from sglang.srt.runtime_context import get_parallel
 
-    from deepseek_v4_1_kernels.ops.mxfp4_routes import MXFP4Routes
+    from deepseek_v4_1_kernels.ops.moe_routes import MoERoutes
     from moe_ascend_npu.patches import dsv41_moe_sp
 
     original = deepseek_v4.DeepseekV4DecoderLayer._run_moe_ffn_dp_sync
@@ -59,7 +59,7 @@ def apply():
         return
     original_global = deepseek_v4.get_global_dp_buffer
     original_local = deepseek_v4.get_local_dp_buffer
-    original_combine = MXFP4Routes.combine
+    original_combine = MoERoutes.combine
     original_variable_scatter = deepseek_v4.should_use_dp_reduce_scatterv
 
     def variable_scatter():
@@ -131,4 +131,4 @@ def apply():
     deepseek_v4.get_global_dp_buffer = global_buffer
     deepseek_v4.get_local_dp_buffer = local_buffer
     deepseek_v4.should_use_dp_reduce_scatterv = variable_scatter
-    MXFP4Routes.combine = combine
+    MoERoutes.combine = combine

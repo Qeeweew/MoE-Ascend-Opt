@@ -36,7 +36,7 @@ _EXPORTS = {
     "MXFP4GroupedGemm": "mxfp4_grouped_gemm",
     "MXFP4LocalExperts": "mxfp4_grouped_gemm",
     "MXFP4SwiGLU": "mxfp4_grouped_gemm",
-    "MXFP4Routes": "mxfp4_routes",
+    "MoERoutes": "moe_routes",
     "MXFP4WeightPacker": "mxfp4_weight",
     "Int4Gemm": "int4",
     "Int4GroupedGemm": "int4",

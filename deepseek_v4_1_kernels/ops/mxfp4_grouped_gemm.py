@@ -206,7 +206,7 @@ class MXFP4GroupedGemm:
         """
         import torch
 
-        from deepseek_v4_1_kernels.ops.mxfp4_routes import MXFP4Routes
+        from deepseek_v4_1_kernels.ops.moe_routes import MoERoutes
 
         bound = x.shape[0] if max_expert_rows is None else max_expert_rows
         if not 0 <= bound <= x.shape[0]:
@@ -235,7 +235,7 @@ class MXFP4GroupedGemm:
         prepare = None
         plan = routing
         if bm < 128 or self.k <= params["STEP_K"]:
-            tasks, prepare = MXFP4Routes(device=x.device).bind_tile_plans(
+            tasks, prepare = MoERoutes(device=x.device).bind_tile_plans(
                 routing,
                 x.shape[0],
                 self.n,

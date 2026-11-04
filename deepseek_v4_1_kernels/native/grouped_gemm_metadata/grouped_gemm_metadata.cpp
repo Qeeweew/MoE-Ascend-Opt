@@ -1,9 +1,9 @@
 // Ascend C AICPU fast launch. No host readback, AIV work or global OPP install.
 #include "aicpu_api.h"
-#include "mxfp4_metadata.h"
+#include "grouped_gemm_metadata.h"
 
-extern "C" __global__ __aicpu__ uint32_t dsv41_mxfp4_metadata_kernel(void *raw) {
-    const auto &args = *static_cast<Dsv41Mxfp4MetadataArgs *>(raw);
+extern "C" __global__ __aicpu__ uint32_t dsv41_grouped_gemm_metadata_kernel(void *raw) {
+    const auto &args = *static_cast<Dsv41GroupedGemmMetadataArgs *>(raw);
     auto *out = args.metadata;
     int64_t begin = 0, active = 0, status = 0;
     for (int64_t expert = 0; expert < args.experts; ++expert) {

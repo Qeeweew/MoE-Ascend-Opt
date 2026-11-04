@@ -169,7 +169,7 @@ def run(args):
                             for event in trace
                             if event.get("ph") == "X"
                         )
-                        assert calls["dsv41::mxfp4_metadata"] == 0, calls
+                        assert calls["dsv41::grouped_gemm_metadata"] == 0, calls
                         import csv
 
                         details = next(trace_dir.rglob("kernel_details.csv"))

@@ -40,8 +40,10 @@ cmake --build deepseek_v4_1_kernels/build/cmake --parallel 2
 Router、CED、FP8 解码、DSpark schedule 与 MXFP4 prefill。
 MoE 的 gather/GEMM/activate/GEMM/scatter 整专家提交也在扩展内部，直接调用链接的 kernel。
 draft attention 直接读取分页 KV；已移除独立 GM draft-window gather。
-统一 native ABI 为 5，Engram history 使用紧凑 `[slots,3]` INT32；
+统一 native ABI 为 6，Engram history 使用紧凑 `[slots,3]` INT32；
 旧库须重新构建，不能与新 Python 接口混用。
+通用路由组件为 `moe_routes`，Python 接口为 `MoERoutes`；GroupList 转紧凑表的
+组件与 Torch 算子统一名为 `grouped_gemm_metadata`，两者都不限定权重量化格式。
 
 每个算子目录包含 `binding.cpp` 和一个 `<op>.asc`（量化 GEMM 保留
 `grouped_gemm.asc` 单文件）；只有实际共享的辅助代码放 `native/common/`。
