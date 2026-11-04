@@ -312,7 +312,9 @@ class MXFP4LocalExperts:
         self.limit = float(limit)
         if activation_op is None:
             activation_op = MXFP4SwiGLU(
-                gate_up.kernel.runtime,
+                gate_up.runtime
+                if hasattr(gate_up, "runtime")
+                else gate_up.kernel.runtime,
                 logical_d=down.k,
                 limit=self.limit,
                 prefix=True,
@@ -362,6 +364,7 @@ class MXFP4LocalExperts:
             down()
             return out
 
+        invoke.projections = (gate, down)
         return invoke
 
     def __call__(

@@ -51,7 +51,7 @@ def check_cpu_offload(library):
             "NPU prefill requires enable=0/1, threshold>0, tile%8=0 and slots>=2"
         )
     if enabled == "1":
-        getattr(library, "mxfp4_prefill_expert")
+        _ = library.mxfp4_prefill_expert
         node = prefill_numa_node("npu:0")
         owner = NumaPinnedBuffer(65536, node)
         owner.close()
@@ -64,7 +64,9 @@ def check_cpu_offload(library):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("cpu-offload", "8npu"), default="cpu-offload")
+    parser.add_argument(
+        "--mode", choices=("cpu-offload", "8npu"), default="cpu-offload"
+    )
     args = parser.parse_args()
     physical = os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")
     count = 1 if args.mode == "cpu-offload" else 8
@@ -95,10 +97,24 @@ def main():
         moe_ep = int(os.environ["DSV41_MOE_EP_SIZE"])
         if attn_dp not in (2, 4, 8) or moe_ep not in (1, 2, 4, 8):
             raise SystemExit("Unsupported attention DP or MoE EP")
-        for name in (
-            "route_gather", "route_combine", "route_partition", "route_tile_plans", "mxfp4_pack"
-        ):
+        for name in ("route_gather", "route_combine", "route_partition", "mxfp4_pack"):
             getattr(library, name)
+        from deepseek_v4_1_kernels.builders.quant_grouped_gemm import verify_family
+
+        moe_tp = 8 // moe_ep
+        width = V41.intermediate // moe_tp
+        root = os.environ.get("DSV41_QUANT_GMM_DIR")
+        try:
+            for k, n in ((V41.hidden, 2 * width), (width, V41.hidden)):
+                print(
+                    f"Ascend C MoE family: {verify_family(root, k=k, n=n)}", flush=True
+                )
+        except (OSError, ValueError, KeyError) as error:
+            raise SystemExit(
+                f"{error}\nPrebuild the complete native MoE with: "
+                f"python -m deepseek_v4_1_kernels.builders.quant_grouped_gemm "
+                f"--moe-tp {moe_tp}" + (f" --output {root}" if root else "")
+            ) from error
         print(
             f"Eight ranks: attention DP{attn_dp}/TP{8 // attn_dp}, MoE EP{moe_ep}/TP{8 // moe_ep}",
             flush=True,

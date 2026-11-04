@@ -19,7 +19,7 @@ def worker(rank, output, checkpoint, ep):
     import torch
     import torch.distributed as dist
     import torch_npu  # noqa: F401
-    from deepseek_v4_1_kernels.ops import MXFP4LocalExperts, Router
+    from deepseek_v4_1_kernels.ops import MXFP4LocalExperts, NativeGroupedGemm, Router
     from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import (
         checkpoint as read,
     )
@@ -101,6 +101,7 @@ def worker(rank, output, checkpoint, ep):
             )
         )
     (up, down), _ = projections(experts, 5120, width, "small")
+    assert isinstance(up, NativeGroupedGemm) and isinstance(down, NativeGroupedGemm)
     method.local_experts = MXFP4LocalExperts(
         up,
         down,
@@ -202,6 +203,28 @@ def worker(rank, output, checkpoint, ep):
             atol=0.02,
         )
         assert captured_routing.metadata.cpu()[1].item() == sum(host_counts) * 6
+    # Repeated real input has the same independent checkpoint oracle on every
+    # row. Exercise both projections through the actual resident entry at decode,
+    # medium and prefill sizes, without materializing a large FP64 reference.
+    counts.fill_(6)
+    prefill_geometries = []
+    oracle = expected[:1]
+    for tokens in (6, 2048, 8192, 16384):
+        repeated = gathered[:1].expand(tokens, -1).contiguous()
+        scores = torch.zeros((tokens, 384), device=device)
+        plan = router.grouped(scores, bias)
+        value = method.routed(repeated, plan)
+        dist.all_reduce(value)
+        torch.testing.assert_close(
+            value, oracle.expand_as(value), rtol=0.025, atol=0.02
+        )
+        current = expert_scratch(
+            device, torch.npu.current_stream(device).npu_stream, 5120, width
+        )
+        _, invoke = current.bindings[method.local_experts]
+        prefill_geometries.append(
+            dict(tokens=tokens, block_m=[op.block_m for op in invoke.projections])
+        )
     (output / f"rank-{rank}.json").write_text(
         json.dumps(
             dict(
@@ -217,6 +240,8 @@ def worker(rank, output, checkpoint, ep):
                 reduce_scatter=True,
                 scratch_growth_preserves_graph=True,
                 scratch_shrink_preserves_graph=True,
+                backend="ascendc",
+                decode_prefill=prefill_geometries,
             )
         )
         + "\n"

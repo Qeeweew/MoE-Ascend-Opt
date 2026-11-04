@@ -22,6 +22,7 @@ def test_eager_growth_releases_previous_generation_before_allocation():
     arena = ExpertScratch(torch.device("cpu"), 8, 4)
     with patch.object(torch.npu, "is_current_stream_capturing", return_value=False):
         arena.get(16)
+        arena.bindings["layer"] = arena.buffers
         old = [weakref.ref(t) for t in arena.buffers]
         allocate = torch.empty
 
@@ -42,6 +43,7 @@ def test_growth_preserves_graph_addresses_but_not_later_eager_generations():
         arena.get(8)
     with patch.object(torch.npu, "is_current_stream_capturing", return_value=True):
         graph = arena.get(8)
+        arena.graph_bindings["layer"] = graph
         pointers = [t.data_ptr() for t in graph]
         graph[0].fill_(3)
         with pytest.raises(RuntimeError, match="before Graph capture"):
@@ -52,6 +54,8 @@ def test_growth_preserves_graph_addresses_but_not_later_eager_generations():
         arena.get(33)
     assert all(ref() is None for ref in eager)
     assert len(arena.retired) == 1
+    assert arena.retired_bindings[0]["layer"] is graph
+    assert not arena.bindings and not arena.graph_bindings
     assert [t.data_ptr() for t in graph] == pointers
     assert [t.data_ptr() for t in arena.retired[0]] == pointers
     assert torch.all(graph[0] == 3)
@@ -134,6 +138,7 @@ def test_prefill_fusion_scope_restores_state_without_output_pool():
         prefill_fusions,
         prefill_fusions_enabled,
     )
+
     assert not prefill_fusions_enabled()
     with pytest.raises(ValueError, match="restore"), prefill_fusions(True):
         first = prefill_fusion_state()
@@ -150,8 +155,10 @@ def test_w8a8_projection_outputs_are_independently_owned():
     from types import SimpleNamespace
 
     from moe_ascend_npu.patches.dsv41_w8a8 import W8A8LinearMethod
-    method = SimpleNamespace(k=256, n=25600,
-        apply_into=lambda layer, x, out, bias: out.fill_(7))
+
+    method = SimpleNamespace(
+        k=256, n=25600, apply_into=lambda layer, x, out, bias: out.fill_(7)
+    )
     x = torch.zeros(6, 256, dtype=torch.bfloat16)
     output = W8A8LinearMethod.apply(method, object(), x)
     again = W8A8LinearMethod.apply(method, object(), x)

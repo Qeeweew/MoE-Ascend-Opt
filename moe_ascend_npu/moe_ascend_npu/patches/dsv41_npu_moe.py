@@ -25,28 +25,35 @@ def live_dp_counts(device, ranks):
 
 
 @cache
-def projections(experts, hidden, width, policy):
+def _projections(experts, hidden, width, device):
     from ascendflow.runtime.torch import default_runtime
 
-    from deepseek_v4_1_kernels.ops import MXFP4GroupedGemm
-    from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import native_policy
+    from deepseek_v4_1_kernels.ops import NativeGroupedGemm
 
-    runtime = default_runtime()
+    runtime = default_runtime(device)
     result, packing = [], []
     for k, n in ((hidden, 2 * width), (width, hidden)):
-        params = native_policy(k, n, policy=policy)
         result.append(
-            MXFP4GroupedGemm(
-                runtime,
-                logical_k=k,
-                logical_n=n,
+            NativeGroupedGemm.prepared(
+                k,
+                n,
                 experts=experts,
-                policy=policy,
                 metadata=True,
+                device=torch.device("npu", device),
+                runtime=runtime,
             )
         )
-        packing.append((params["PANEL_K"], min(params["BN"], 128)))
+        params = result[-1].params
+        packing.append((params["PANEL_K"], params["PACK_N"]))
     return tuple(result), tuple(packing)
+
+
+def projections(experts, hidden, width, policy="small"):
+    # Packing is common to decode and prefill; keep the old call contract for
+    # checkpoint adapters while preparing all native geometries on this device.
+    if policy not in ("small", "large"):
+        raise ValueError("unknown expert projection policy")
+    return _projections(experts, hidden, width, torch.npu.current_device())
 
 
 @cache
@@ -70,13 +77,12 @@ class ExpertScratch:
     def __init__(self, device, hidden, width):
         self.device, self.hidden, self.width = device, hidden, width
         self.capacity, self.buffers, self.retired = 0, None, []
+        self.bindings, self.graph_bindings, self.retired_bindings = {}, {}, []
         self.captured = False
 
     def get(self, rows):
         capturing = torch.npu.is_current_stream_capturing()
-        shrink = (
-            not capturing and not self.captured and 0 < rows * 4 <= self.capacity
-        )
+        shrink = not capturing and not self.captured and 0 < rows * 4 <= self.capacity
         if rows > self.capacity or shrink:
             if capturing:
                 raise RuntimeError("warm resident expert scratch before Graph capture")
@@ -85,6 +91,8 @@ class ExpertScratch:
             # keeping both generations (and doubling) exceeds the 910B budget.
             if self.buffers is not None and self.captured:
                 self.retired.append(self.buffers)
+                self.retired_bindings.append(self.graph_bindings)
+            self.bindings, self.graph_bindings = {}, {}
             self.buffers, self.capacity, self.captured = None, 0, False
             capacity = rows
             buffers = tuple(
@@ -280,7 +288,7 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
             activation_op=activation(self.i),
         )
         logger.info(
-            "Resident MXFP4 layer %s: rank %d/%d, %d experts, H%d/J%d, %.3f GiB compressed NPU weights",
+            "Resident Ascend C MXFP4 layer %s: rank %d/%d, %d experts, H%d/J%d, %.3f GiB compressed NPU weights",
             layer.layer_id,
             self.rank,
             self.tp,
@@ -312,15 +320,26 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
         )
         sorted_x, inverse, gate_up, activated, values = arena.get(rows)
         self.routes.gather(x, routing, out=sorted_x, inverse=inverse)
-        self.local_experts(
-            sorted_x,
-            routing.metadata,
-            gate_up=gate_up,
-            activation=activated,
-            out=values,
-            max_expert_rows=x.shape[0],
-            mean_expert_rows=rows / (self.e * self.ep),
-        )
+        bound, mean = x.shape[0], rows / (self.e * self.ep)
+        key = (routing.metadata.data_ptr(), rows, bound, mean)
+        previous_key, invoke = arena.bindings.get(self.local_experts, (None, None))
+        if previous_key != key:
+            invoke = self.local_experts.bind(
+                sorted_x,
+                routing.metadata,
+                gate_up=gate_up,
+                activation=activated,
+                out=values,
+                max_expert_rows=bound,
+                mean_expert_rows=mean,
+            )
+            # Router metadata can be newly allocated in eager execution. Keep
+            # only this layer's latest binding; captured bindings live with the
+            # arena generation and cannot retain later eager prefills.
+            arena.bindings[self.local_experts] = (key, invoke)
+        if torch.npu.is_current_stream_capturing():
+            arena.graph_bindings[self.local_experts, key] = invoke
+        invoke()
         return self.routes.combine(values, inverse, routing)
 
 

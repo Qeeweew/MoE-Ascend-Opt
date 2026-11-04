@@ -77,15 +77,35 @@ def run(args):
     rng = np.random.default_rng(31)
     records = []
     with TorchRuntime() as runtime:
-        op = op_type(
-            runtime,
-            logical_k=args.k,
-            logical_n=args.n,
-            metadata=args.metadata,
-            experts=args.experts,
-            policy=args.policy,
-            panel_k=args.panel_k,
-        )
+        if args.native_manifest:
+            from deepseek_v4_1_kernels.ops.quant_grouped_gemm import (
+                NativeGroupedGemm,
+                NativeQuantGroupedGemm,
+            )
+
+            family = "members" in json.loads(args.native_manifest.read_text())
+            native_type = NativeGroupedGemm if family else NativeQuantGroupedGemm
+            op = native_type(
+                args.native_manifest,
+                weight_format=args.weight_format,
+                metadata=args.metadata,
+                **({"experts": args.experts} if family else {}),
+            )
+            op.experts = args.experts
+            if (op.k, op.n) != (args.k, args.n):
+                raise ValueError(
+                    "native manifest dimensions differ from test arguments"
+                )
+        else:
+            op = op_type(
+                runtime,
+                logical_k=args.k,
+                logical_n=args.n,
+                metadata=args.metadata,
+                experts=args.experts,
+                policy=args.policy,
+                panel_k=args.panel_k,
+            )
         e, n, k = op.experts, op.n, op.k
 
         def prepare(seed=17):
@@ -120,8 +140,20 @@ def run(args):
             )
             return pp, ss, [weight(c, s, k) for c, s in zip(codes, exponents)]
 
+        native_bound = {}
+        row_hints = {}
+
         def compute(x, p, s, gl, out, metadata):
-            op(x, p, s, metadata if args.metadata else gl, out=out)
+            routing = metadata if args.metadata else gl
+            if args.native_manifest:
+                key = tuple(t.data_ptr() for t in (x, p, s, routing, out))
+                if key not in native_bound:
+                    native_bound[key] = op.bind(
+                        x, p, s, routing, out=out, **(row_hints if family else {})
+                    )
+                native_bound[key]()
+            else:
+                op(x, p, s, routing, out=out)
 
         def metadata_values(ends):
             records, begin = [], 0
@@ -137,18 +169,53 @@ def run(args):
         # Infer PK from the actual artifact, including TP K tails.
         policy = op.params
         pk = policy["PANEL_K"]
-        bn = min(policy["BN"], 128)
+        bn = policy.get("PACK_N", min(policy["BN"], 128))
         p_host, s_host, weights = prepare()
         p, s = torch.from_numpy(p_host).npu(), torch.from_numpy(s_host).npu()
-        cases = [([0] * e, 0), ([0] * e, 19)]
-        for rows in (1, 6, 17, 33, 65, 129, 513, 1537):
-            counts = [rows if j % 3 != 1 else 0 for j in range(e)]
-            cases.append((np.cumsum(counts).tolist(), sum(counts) + 7))
-        # A single hot expert, with empty experts both before and after it.
-        counts = [0] * e
-        counts[e // 2] = 65
-        cases.append((np.cumsum(counts).tolist(), 65))
+        if args.gemv:
+            routes = [[0] * e]
+            for rows in (1, 2, 6, 15, 16):
+                routes += [[rows if j % 3 != 1 else 0 for j in range(e)], [rows] * e]
+            routes.append([(j * 7) % 17 for j in range(e)])
+            hot = [0] * e
+            hot[e // 2] = 16
+            routes.append(hot)
+            if e >= 6:
+                routes.append([6] * 6 + [0] * (e - 6))
+            cases = [([0] * e, 0)] + [
+                (np.cumsum(counts).tolist(), sum(counts) + 7) for counts in routes
+            ]
+        else:
+            cases = [([0] * e, 0), ([0] * e, 19)]
+            for rows in (1, 6, 16, 17, 32, 33, 64, 65, 128, 129, 256, 513, 1537):
+                counts = [rows if j % 3 != 1 else 0 for j in range(e)]
+                cases.append((np.cumsum(counts).tolist(), sum(counts) + 7))
+            # A single hot expert, with empty experts both before and after it.
+            counts = [0] * e
+            counts[e // 2] = 65
+            cases.append((np.cumsum(counts).tolist(), 65))
+            if e >= 3:
+                counts = [1, 17, 257] + [0] * (e - 3)
+                cases.append((np.cumsum(counts).tolist(), sum(counts) + 7))
+            # Dense routes exercise several consecutive outputs on each core. Sparse
+            # every-third-empty fixtures can hide reuse/retirement failures.
+            for rows in (1, 6, 17, 129):
+                counts = [rows] * e
+                cases.append((np.cumsum(counts).tolist(), sum(counts) + 7))
+            if e >= 6:
+                counts = [6] * 6 + [0] * (e - 6)
+                cases.append((np.cumsum(counts).tolist(), 43))
         for ends, capacity in cases:
+            counts = np.diff([0, *ends])
+            row_hints = dict(
+                max_expert_rows=int(counts.max()),
+                mean_expert_rows=ends[-1] / max(1, int(np.count_nonzero(counts))),
+            )
+            if args.verbose:
+                print(
+                    json.dumps({"phase": "eager", "ends": ends, "capacity": capacity}),
+                    flush=True,
+                )
             source = (rng.standard_normal((capacity, k)) / 8).astype(np.float16)
             x = torch.from_numpy(source).npu()
             gl = torch.tensor(ends, dtype=torch.int64, device="npu:0")
@@ -168,7 +235,8 @@ def run(args):
 
         # Capture on a non-default stream; preserve every tensor/storage address.
         stream = torch.npu.Stream()
-        capacity = max(193, 128 * e + 1)
+        capacity = 16 * e + 7 if args.gemv else max(193, 128 * e + 1)
+        row_hints = dict(max_expert_rows=capacity, mean_expert_rows=capacity / e)
         with torch.npu.stream(stream):
             x = torch.empty((capacity, k), dtype=torch.float16, device="npu:0")
             gl = torch.zeros(e, dtype=torch.int64, device="npu:0")
@@ -185,16 +253,40 @@ def run(args):
             with torch.npu.graph(graph, stream=stream):
                 compute(x, p, s, gl, out, metadata)
             addresses = [t.data_ptr() for t in (x, p, s, gl, out)]
-            for number in range(4):
+            for number in range(7):
                 # Packed codes/scales, A and routing boundaries all change.
                 ph, sh, weights = prepare(53 + number)
                 p.copy_(torch.from_numpy(ph))
                 s.copy_(torch.from_numpy(sh))
                 source = (rng.standard_normal((capacity, k)) / 8).astype(np.float16)
                 x.copy_(torch.from_numpy(source))
-                counts = [0] * e
-                counts[number % e] = 0 if number == 3 else (6, 129, capacity)[number]
+                if args.gemv:
+                    counts = [0] * e
+                    if number == 1:
+                        counts[e // 2] = 6
+                    elif number in (2, 3):
+                        counts = [1 if number == 2 else 16] * e
+                    elif number == 4:
+                        counts = [(j * 7) % 17 for j in range(e)]
+                    elif number == 5:
+                        counts[-1] = 16
+                    elif number == 6:
+                        counts[: min(6, e)] = [6] * min(6, e)
+                else:
+                    counts = [0] * e
+                    if number < 6:
+                        counts[number % e] = (6, 65, 129, capacity, 0, 16)[number]
+                    else:
+                        counts[0] = 1
+                        counts[-1] = 17
                 ends = np.cumsum(counts).tolist()
+                if args.verbose:
+                    print(
+                        json.dumps(
+                            {"phase": "graph", "ends": ends, "capacity": capacity}
+                        ),
+                        flush=True,
+                    )
                 gl.copy_(torch.tensor(ends, dtype=torch.int64))
                 metadata.copy_(metadata_values(ends))
                 out.fill_(123)
@@ -217,10 +309,12 @@ def run(args):
         "weight_format": args.weight_format,
         "health": health,
         "policy": policy,
+        "scope": "per-expert M<=16" if args.gemv else "grouped GEMM",
         "cases": records,
         "checkpoint": str(args.model) if args.model else None,
         "projection": args.projection,
         "graph_weights": "synthetic updates",
+        "native_manifest": str(args.native_manifest) if args.native_manifest else None,
     }
     (output / "device.json").write_text(json.dumps(record, indent=2) + "\n")
     print(
@@ -231,10 +325,15 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--physical", type=int, required=True)
+    parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--artifact", type=Path, required=True)
+    parser.add_argument("--native-manifest", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--build", action="store_true")
     parser.add_argument("--metadata", action="store_true")
+    parser.add_argument(
+        "--gemv", action="store_true", help="qualify per-expert M=0..16"
+    )
     parser.add_argument("--experts", type=int, default=3)
     parser.add_argument("--k", type=int, default=256)
     parser.add_argument("--n", type=int, default=256)
