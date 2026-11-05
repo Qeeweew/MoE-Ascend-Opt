@@ -7,6 +7,7 @@ import json
 import threading
 import time
 import urllib.request
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -36,6 +37,11 @@ def main():
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--warmup-rounds", type=int, choices=(0, 1), default=1)
     parser.add_argument("--max-total-input-tokens", type=int)
+    parser.add_argument(
+        "--batch-submit",
+        action="store_true",
+        help="Submit one batched HTTP request with round-robin DP routing",
+    )
     parser.add_argument("--resume", action="store_true", help="Keep completed rounds")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -52,6 +58,9 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if args.resume and args.output.exists():
         report = json.loads(args.output.read_text())
+        assert report.get("batch_submit", False) == args.batch_submit, (
+            "cannot resume a different submission mode"
+        )
         for key in (
             "tp_size",
             "ep_size",
@@ -67,6 +76,7 @@ def main():
         requested_concurrency=args.concurrency,
         max_total_input_tokens=args.max_total_input_tokens,
         warmup_rounds=args.warmup_rounds,
+        batch_submit=args.batch_submit,
     )
     report.pop("status", None)
     completed = {
@@ -91,7 +101,18 @@ def main():
                 flush_cache(args.url)
                 barrier = threading.Barrier(concurrency)
 
-                def generate(index, barrier=barrier, prompts=prompts, length=length):
+                def validate(response, expected_rank=None, length=length):
+                    meta = response["meta_info"]
+                    assert (
+                        meta["prompt_tokens"] == length and meta["cached_tokens"] == 0
+                    ), response
+                    assert meta["completion_tokens"] == 1 and (
+                        expected_rank is None or meta["dp_rank"] == expected_rank
+                    ), response
+                    assert response["text"].strip() == "42", response
+                    return response
+
+                def generate(index, barrier=barrier, prompts=prompts):
                     barrier.wait()
                     response = request(
                         args.url,
@@ -106,28 +127,44 @@ def main():
                             },
                         },
                     )
-                    meta = response["meta_info"]
-                    assert (
-                        meta["prompt_tokens"] == length and meta["cached_tokens"] == 0
-                    ), response
-                    assert (
-                        meta["completion_tokens"] == 1
-                        and meta["dp_rank"] == index % ranks
-                    ), response
-                    assert response["text"].strip() == "42", response
-                    return response
+                    return validate(response, index % ranks)
 
+                started_unix_ns = time.time_ns()
                 start = time.monotonic()
-                with ThreadPoolExecutor(concurrency) as pool:
-                    responses = list(pool.map(generate, range(concurrency)))
+                if args.batch_submit:
+                    payload = {
+                        "input_ids": prompts[:concurrency],
+                        "sampling_params": {
+                            "temperature": 0,
+                            "max_new_tokens": 1,
+                            "ignore_eos": True,
+                        },
+                    }
+                    if concurrency == 1:
+                        payload["routed_dp_rank"] = 0
+                    responses = request(args.url, "/generate", payload)
+                    assert isinstance(responses, list) and len(responses) == concurrency
+                else:
+                    with ThreadPoolExecutor(concurrency) as pool:
+                        responses = list(pool.map(generate, range(concurrency)))
                 seconds = time.monotonic() - start
+                finished_unix_ns = time.time_ns()
+                for response in responses:
+                    validate(response)
+                counts = Counter(r["meta_info"]["dp_rank"] for r in responses)
+                assert sorted(counts.values()) == sorted(
+                    Counter(i % ranks for i in range(concurrency)).values()
+                ), counts
                 case = {
                     "input_tokens": length,
                     "concurrency": concurrency,
                     "iteration": iteration,
                     "warmup": iteration == 0,
+                    "started_unix_ns": started_unix_ns,
+                    "finished_unix_ns": finished_unix_ns,
                     "seconds": seconds,
                     "input_tokens_per_second": length * concurrency / seconds,
+                    "dp_request_counts": dict(counts),
                     "responses": responses,
                 }
                 report["cases"].append(case)

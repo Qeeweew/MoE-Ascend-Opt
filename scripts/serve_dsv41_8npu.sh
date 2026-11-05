@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Eight physical NPUs: attention DP4/TP2 + MoE EP8 + DSpark, 1M KV capacity.
+# Eight physical NPUs: attention DP8/TP1 + MoE EP8 + DSpark, automatic KV sizing.
 set -eo pipefail
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
@@ -12,12 +12,12 @@ export SGLANG_DP_USE_REDUCE_SCATTER="${SGLANG_DP_USE_REDUCE_SCATTER:-1}"
 # This SGLang build's variable-length collectives require PyNCCL.
 export SGLANG_DP_USE_GATHERV=0
 export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-1800}"
-DSV41_ATTN_DP_SIZE=$(dsv41_option --attn-dp-size "${DSV41_ATTN_DP_SIZE:-4}")
+DSV41_ATTN_DP_SIZE=$(dsv41_option --attn-dp-size "${DSV41_ATTN_DP_SIZE:-8}")
 DSV41_MOE_EP_SIZE=$(dsv41_option --ep-size "${DSV41_MOE_EP_SIZE:-8}")
 export DSV41_ATTN_DP_SIZE DSV41_MOE_EP_SIZE
 # Keep other optional topologies available through their existing paged path.
 DSV41_BOUNDED_DEFAULT=0
-if [[ "${DSV41_ATTN_DP_SIZE}" == 4 && "${DSV41_MOE_EP_SIZE}" == 8 ]]; then
+if [[ ( "${DSV41_ATTN_DP_SIZE}" == 4 || "${DSV41_ATTN_DP_SIZE}" == 8 ) && "${DSV41_MOE_EP_SIZE}" == 8 ]]; then
     DSV41_BOUNDED_DEFAULT=1
 fi
 DSV41_ENABLE_CED="${DSV41_ENABLE_CED:-${DSV41_BOUNDED_DEFAULT}}"
@@ -53,10 +53,14 @@ if [[ "${DSV41_ENABLE_DSPARK}" == 1 ]]; then
         exit 2
     fi
     DSV41_SPECULATIVE_ARGS+=(--enable-dp-lm-head)
-    if [[ "${DSV41_ATTN_DP_SIZE}" == 4 && "${DSV41_MOE_EP_SIZE}" == 8 ]]; then
-        # Leave room for simultaneous DP prefill alongside draft and the 1M pool.
-        DSV41_LOCAL_PREFILL=4096
+    if [[ "${DSV41_MOE_EP_SIZE}" == 8 ]]; then
+        DSV41_LOCAL_PREFILL=2048
     fi
+fi
+DSV41_KV_CAP_ARGS=()
+if [[ -n "${DSV41_MAX_TOTAL_TOKENS:-}" ]]; then
+    dsv41_positive_integer max-total-tokens "${DSV41_MAX_TOTAL_TOKENS}"
+    DSV41_KV_CAP_ARGS+=(--max-total-tokens "${DSV41_MAX_TOTAL_TOKENS}")
 fi
 DSV41_REQUESTS=$(dsv41_option --max-running-requests "${DSV41_MAX_RUNNING_REQUESTS:-64}")
 dsv41_positive_integer max-running-requests "${DSV41_REQUESTS}"
@@ -76,7 +80,7 @@ exec "${DSV41_PYTHON}" -m sglang.launch_server \
     --cuda-graph-bs-decode "${DSV41_GRAPH_BATCHES[@]}" \
     --max-running-requests "${DSV41_REQUESTS}" \
     --chunked-prefill-size "${DSV41_PREFILL_CHUNK_SIZE:-$((DSV41_LOCAL_PREFILL * DSV41_ATTN_DP_SIZE))}" \
-    --max-total-tokens "${DSV41_MAX_TOTAL_TOKENS:-1048832}" \
+    "${DSV41_KV_CAP_ARGS[@]}" \
     --context-length "${DSV41_CONTEXT_LENGTH:-1048576}" \
-    --mem-fraction-static "${DSV41_MEM_FRACTION_STATIC:-0.94}" \
+    --mem-fraction-static "${DSV41_MEM_FRACTION_STATIC:-0.88}" \
     --host 127.0.0.1 --port "${DSV41_PORT:-31088}" "${DSV41_ARGS[@]}"

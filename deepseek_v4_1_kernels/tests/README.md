@@ -94,12 +94,17 @@ Graph资格；INT4使用独立signed −8…7及FP16 group32参考。`--metadata
 M tile重读量，并用Default PMU逐次核对AIV实际GM→UB字节；见[权重带宽](../docs/int4_grouped_gemm.md)。
 
 同一资格入口加 `--native` 可验收 Ascend C grouped GEMM，
-`--weight-format` 选择 MXFP4 或 INT4，`--block-m 32` 可固定计算块。
+`--weight-format` 选择 MXFP4 或 INT4，`--block-m 16/128/256` 可固定计算块。
+native MXFP4 使用统一的 UINT8 高字节布局，符号标记与精确缩放覆盖全部次正规 scale。
+`--fp16-scales` 仅用于显式启用 `--enable-mxfp4-fp16-scales` 的参考库，
+默认库在绑定时拒绝该组合。INT4 始终用 FP16 scale。
 默认覆盖 decode、medium、prefill；添加 `--gemv` 验收每专家 0–16 行的批量 GEMV：
 空组、稀疏/密集/共享/混合专家、完整输出与 canary，以及更新 A/P/scale/路由的 7 次 Graph replay。
-先显式运行 `build --components quant_grouped_gemm`；统一扩展包含所有 BM，
+先显式运行 `build --components quant_grouped_gemm`；统一扩展包含 BM16/128/256，
 K/N 是运行时参数，新增尺寸无需编译。`operators.test_quant_grouped_gemm_small_tiles`
 覆盖六组通用尺寸、全部 BM、两格式/路由及动态 Graph；测试不隐式编译。
+`operators.test_quant_grouped_gemm_scales` 独立检查全部40个合法scale指数、
+混合正规/次正规数、三种BM/两种路由、输入符号与scale原地更新、eager/Graph及canary。
 性能脚本 `benchmarks.quant_grouped_gemm --shapes KxN ...`
 分别支持 msprof 主 kernel 与 `--graph` 完整调用计时，详见[原生合同](../docs/quant_grouped_gemm.md)。
 默认路由为 6:1、36:6、36:36、96:6；`--cases` 指定其他行数/活跃专家数，
@@ -204,3 +209,19 @@ ASCEND_RT_VISIBLE_DEVICES=5 ASCEND_DEVICE_ID=0 python -m \
 覆盖构造/绑定时JIT、真实磁盘缓存复用、预绑定调用、非默认stream、更新输入Graph、
 捕获时拒绝新特化，以及prepared MoE的两次GEMM和一次FP32计算SwiGLU。
 Profiler从设备kernel详情检查launch数，不依赖已删除的`dsv41::af_run`封装。
+
+8-bit MXFP4 scale 和 DP8 bounded replay 验收：
+
+```bash
+# 主模型与 draft 共用预处理 FP16 高字节布局，次正规数用符号标记。
+# FP16/byte 对照须先显式构建参考库，并设置 DSV41_NATIVE_DIR。
+ASCEND_RT_VISIBLE_DEVICES=5 ASCEND_DEVICE_ID=0 TASK_QUEUE_ENABLE=0 OPENBLAS_NUM_THREADS=1 \
+  deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.benchmarks.mxfp4_scales \
+  --physical 5 --output runs/mxfp4_scales/check
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 TASK_QUEUE_ENABLE=0 OPENBLAS_NUM_THREADS=1 \
+  deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests.integration.test_dsv41_moe_sp \
+  --dp 8 --output runs/dp8_bounded/collectives
+# 对已启动的默认八卡服务，检查全部DP、冷热缓存、batch6、跨chunk和ring回绕。
+deepseek_v4_1_kernels/.venv/bin/python scripts/check_dsv41_bounded_replay.py \
+  --dp 8 --output runs/dp8_bounded/http.json
+```

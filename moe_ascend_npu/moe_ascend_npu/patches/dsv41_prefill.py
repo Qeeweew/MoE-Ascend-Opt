@@ -75,10 +75,10 @@ def validate_options(cfg):
         and getattr(cfg, "moe_a2a_backend", "none") == "none"
     )
     if cfg.enable_encoder_swa_bounded_replay and not (
-        tp == ep == attn_dp == 1 or (resident_dp and attn_dp == 4 and ep == 8)
+        tp == ep == attn_dp == 1 or (resident_dp and attn_dp in (4, 8) and ep == 8)
     ):
         raise ValueError(
-            "910B encoder replay requires single rank or attention DP4/TP2 + EP8"
+            "910B encoder replay requires single rank or attention DP4/TP2 or DP8/TP1 + EP8"
         )
     unsupported = (
         ("prefill graphs", cfg.cuda_graph_config.prefill.backend != Backend.DISABLED),

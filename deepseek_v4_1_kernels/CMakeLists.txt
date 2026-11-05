@@ -30,9 +30,12 @@ find_library(NUMA_LIBRARY numa REQUIRED)
 set(DSV41_ALL_COMPONENTS engram qli engram_ops position_quant compressor router ced fp8_weight
   dspark_schedule mxfp4_prefill moe_routes mxfp4_weight grouped_gemm_metadata quant_grouped_gemm)
 set(DSV41_COMPONENTS "${DSV41_ALL_COMPONENTS}" CACHE STRING "Native operators to link")
+option(DSV41_MXFP4_FP16_SCALES "Build MXFP4 with FP16 scales for reference comparisons" OFF)
 add_library(dsv41_kernels SHARED native/common/library.cpp native/host_memory/binding.cpp)
 target_compile_options(dsv41_kernels PRIVATE -O2 -Wall -Wextra)
 target_compile_definitions(dsv41_kernels PRIVATE _GLIBCXX_USE_CXX11_ABI=${torch_abi})
+target_compile_definitions(dsv41_kernels PRIVATE
+  DSV41_MXFP4_FP16_SCALES=$<BOOL:${DSV41_MXFP4_FP16_SCALES}>)
 # Prefer the selected CANN headers over the older ACL snapshot in Torch-NPU wheels.
 target_include_directories(dsv41_kernels PRIVATE native/common "${CANN_ROOT}/include")
 target_include_directories(dsv41_kernels SYSTEM PRIVATE "${torch_npu_root}/include" ${TORCH_INCLUDE_DIRS})
@@ -60,11 +63,12 @@ foreach(op IN LISTS DSV41_COMPONENTS)
       ascendc_runtime profapi ascend_dump unified_dlog mmpa c_sec)
   elseif(op STREQUAL "quant_grouped_gemm")
     # Compile the one source in parallel for fixed M tiles. K/N remain runtime data.
-    foreach(bm 16 32 64 128 256)
+    foreach(bm 16 128 256)
       set(target dsv41_quant_gmm_bm${bm})
       ascendc_library(${target} STATIC native/quant_grouped_gemm/grouped_gemm.asc)
       target_compile_definitions(${target} PRIVATE
-        DSV41_GMM_BM=${bm} DSV41_GMM_ENTRY=dsv41_quant_gmm_bm${bm})
+        DSV41_GMM_BM=${bm} DSV41_GMM_ENTRY=dsv41_quant_gmm_bm${bm}
+        DSV41_MXFP4_FP16_SCALES=$<BOOL:${DSV41_MXFP4_FP16_SCALES}>)
       target_compile_options(${target} PRIVATE -O2 --cce-auto-sync=off
         -mllvm -cce-aicore-dcpreload-args=false)
       target_include_directories(${target} PRIVATE "${CANN_ROOT}/include")

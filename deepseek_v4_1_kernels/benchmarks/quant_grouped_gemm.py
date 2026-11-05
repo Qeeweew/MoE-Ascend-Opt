@@ -68,10 +68,18 @@ def workload(args):
     from deepseek_v4_1_kernels.benchmarks.op_replay import kernel_replay_boundaries
     from deepseek_v4_1_kernels.ops.int4 import Int4GroupedGemm
     from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import MXFP4GroupedGemm
-    from deepseek_v4_1_kernels.ops.quant_grouped_gemm import NativeGroupedGemm
+    from deepseek_v4_1_kernels.ops.quant_grouped_gemm import (
+        NativeGroupedGemm,
+        mxfp4_fp16_scales_enabled,
+    )
     from deepseek_v4_1_kernels.paths import native_library_path
 
     torch.set_num_threads(4)
+    if not mxfp4_fp16_scales_enabled():
+        raise RuntimeError(
+            "Matched FP16-scale comparison requires a reference library built with "
+            "--enable-mxfp4-fp16-scales; select it with DSV41_NATIVE_DIR"
+        )
     torch.npu.set_device(0)
     identities, records = {}, []
     report = dict(
@@ -322,7 +330,14 @@ def summarize(args):
     def classify(sample):
         name = sample[2]["Op Name"]
         if "quant_grouped_gemm" in name:
+            encoding = re.search(
+                r"WeightEncodingE([0-3])E|WeightEncoding::(Int4Fp16|Mxfp4\w+)", name
+            )
+            if encoding:
+                value, word = encoding.groups()
+                return "native", "int4" if value == "0" or word == "Int4Fp16" else "mxfp4"
             # LongK and Int4 are separate template booleans; Int4 is the last.
+            # Keep parsing older profiler captures that precede WeightEncoding.
             flags = re.findall(r"Lb([01])E|\b(true|false)\b", name)
             if not flags:
                 raise ValueError(
@@ -418,7 +433,7 @@ def main():
         "--shapes", type=lambda s: tuple(map(int, s.lower().split("x"))), nargs="+"
     )
     parser.add_argument(
-        "--block-m", type=int, default=0, choices=(0, 16, 32, 64, 128, 256)
+        "--block-m", type=int, default=0, choices=(0, 16, 128, 256)
     )
     parser.add_argument(
         "--cases",

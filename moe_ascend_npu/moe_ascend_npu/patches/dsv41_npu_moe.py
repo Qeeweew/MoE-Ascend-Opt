@@ -119,7 +119,13 @@ def expert_scratch(device, stream, hidden, width):
 def weight_packer(k, n, panel_k, block_n, device):
     from deepseek_v4_1_kernels.ops import MXFP4WeightPacker
 
-    return MXFP4WeightPacker(k, n, panel_k=panel_k, block_n=block_n, device=device)
+    return MXFP4WeightPacker(
+        k,
+        n,
+        panel_k=panel_k,
+        block_n=block_n,
+        device=device,
+    )
 
 
 class ResidentMXFP4Method(FusedMoEMethodBase):
@@ -160,9 +166,9 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
         # expert at a time and never retains an unpacked weight tensor.
         for name, shape, dtype in (
             ("af_p13", (self.e, self.h * 2 * self.i // 8), torch.int32),
-            ("af_s13", (self.e, self.h * 2 * self.i // 32), torch.float16),
+            ("af_s13", (self.e, self.h * 2 * self.i // 32), torch.uint8),
             ("af_p2", (self.e, self.h * self.i // 8), torch.int32),
-            ("af_s2", (self.e, self.h * self.i // 32), torch.float16),
+            ("af_s2", (self.e, self.h * self.i // 32), torch.uint8),
         ):
             layer.register_buffer(
                 name,
@@ -257,7 +263,12 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
                     self.packing[1],
                 ),
             ):
-                converter = weight_packer(k, n, *packing, self.device)
+                converter = weight_packer(
+                    k,
+                    n,
+                    *packing,
+                    self.device,
+                )
                 converter.load_cpu(
                     *pair, packed=target[0][expert_id], s2=target[1][expert_id]
                 )
@@ -288,7 +299,7 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
             activation_op=activation(self.i),
         )
         logger.info(
-            "Resident Ascend C MXFP4 layer %s: rank %d/%d, %d experts, H%d/J%d, %.3f GiB compressed NPU weights",
+            "Resident Ascend C MXFP4 layer %s: rank %d/%d, %d experts, H%d/J%d, %.3f GiB compressed NPU weights (%s scales)",
             layer.layer_id,
             self.rank,
             self.tp,
@@ -300,6 +311,7 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
                 for n in ("af_p13", "af_s13", "af_p2", "af_s2")
             )
             / 2**30,
+            "uint8 preprocessed FP16",
         )
 
     def apply(self, layer, dispatch_output):

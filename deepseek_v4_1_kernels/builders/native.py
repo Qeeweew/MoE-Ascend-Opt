@@ -44,7 +44,10 @@ def _sources():
     return {str(p.relative_to(ROOT)): _hash(p) for p in sorted(paths)}
 
 
-def build_native(output=ROOT / "build/native", *, components=None, jobs=2, force=False):
+def build_native(
+    output=ROOT / "build/native", *, components=None, jobs=2, force=False,
+    mxfp4_fp16_scales=False,
+):
     """CMake owns dependency tracking, incremental compilation and linking.
 
     A subset updates the previously selected components. Publication happens
@@ -80,6 +83,7 @@ def build_native(output=ROOT / "build/native", *, components=None, jobs=2, force
                 f"-DCANN_ROOT={CANN}",
                 "-DCMAKE_BUILD_TYPE=Release",
                 "-DDSV41_COMPONENTS=" + ";".join(names),
+                f"-DDSV41_MXFP4_FP16_SCALES={'ON' if mxfp4_fp16_scales else 'OFF'}",
             ],
             output / "configure.log",
             started + MAX_BUILD_SECONDS,
@@ -87,7 +91,10 @@ def build_native(output=ROOT / "build/native", *, components=None, jobs=2, force
         command = ["cmake", "--build", str(workspace), "--parallel", str(jobs)]
         if force:
             command.append("--clean-first")
-        run(command, output / "build.log", time.monotonic() + MAX_BUILD_SECONDS)
+        # Each BM is a separate compiler target with three default weight/scale
+        # combinations. Budget a bounded compiler interval per parallel wave.
+        waves = (3 + jobs - 1) // jobs if "quant_grouped_gemm" in names else 1
+        run(command, output / "build.log", time.monotonic() + MAX_BUILD_SECONDS * waves)
         if _sources() != sources:
             raise RuntimeError("sources changed during build; rerun before publishing")
         target = workspace / LIBRARY
@@ -113,6 +120,7 @@ def build_native(output=ROOT / "build/native", *, components=None, jobs=2, force
                 "library": str(immutable),
                 "library_sha256": digest,
                 "components": names,
+                "features": {"mxfp4_fp16_scales": bool(mxfp4_fp16_scales)},
                 "sources": sources,
                 "seconds": time.monotonic() - started,
             },
@@ -127,9 +135,14 @@ def main(argv=None):
     parser.add_argument("--components", nargs="+", choices=COMPONENTS)
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--force", action="store_true")
+    parser.add_argument(
+        "--enable-mxfp4-fp16-scales", action="store_true",
+        help="compile optional MXFP4 FP16-scale reference kernels",
+    )
     args = parser.parse_args(argv)
     build_native(
-        args.output, components=args.components, jobs=args.jobs, force=args.force
+        args.output, components=args.components, jobs=args.jobs, force=args.force,
+        mxfp4_fp16_scales=args.enable_mxfp4_fp16_scales,
     )
 
 

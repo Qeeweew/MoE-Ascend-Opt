@@ -1,6 +1,6 @@
 #include "torch.h"
 extern "C" void dsv41_mxfp4_pack(void *, uint32_t, void *, void *, void *, void *, void *, int64_t,
-                                 int64_t, int64_t, int64_t);
+                                 int64_t, int64_t, int64_t, bool);
 namespace dsv41 {
 namespace {
 void pack(const at::Tensor &codes, const at::Tensor &scales, const at::Tensor &tables,
@@ -13,7 +13,9 @@ void pack(const at::Tensor &codes, const at::Tensor &scales, const at::Tensor &t
                       "packing requires group32 panels and complete N blocks");
     check(scales, at::kByte, device, {codes.size(0), codes.size(1) / 16});
     check(packed, at::kInt, device, {codes.numel() / 4});
-    check(s2, at::kHalf, device, {codes.numel() / 16});
+    TORCH_CHECK_VALUE(s2.scalar_type() == at::kHalf || s2.scalar_type() == at::kByte,
+                      "packed scale output must be FP16 or preprocessed uint8");
+    check(s2, s2.scalar_type(), device, {codes.numel() / 16});
     check(tables, at::kByte, device);
     TORCH_CHECK_VALUE(tables.dim() == 1 &&
                           tables.numel() == 1024 + pk / 2 * 8 * 4 + pk * 16 * 4 + pk / 32 * 32 * 4,
@@ -28,7 +30,7 @@ void pack(const at::Tensor &codes, const at::Tensor &scales, const at::Tensor &t
         record(t, stream);
     dsv41_mxfp4_pack(stream.stream(), blocks, codes.data_ptr(), scales.data_ptr(),
                      tables.data_ptr(), packed.data_ptr(), s2.data_ptr(), codes.size(1) * 2,
-                     codes.size(0), pk, bn);
+                     codes.size(0), pk, bn, s2.scalar_type() == at::kByte);
 }
 } // namespace
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {

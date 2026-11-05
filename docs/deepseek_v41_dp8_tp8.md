@@ -1,7 +1,11 @@
-# DeepSeek V4.1：Attention DP4/TP2 + MoE EP8 + DSpark
+# DeepSeek V4.1：Attention DP8/TP1 + MoE EP8 + DSpark
 
-八张 Ascend 910B3，共八个 rank。启动参数为 `--tp-size 8 --attn-dp-size 4
+八张 Ascend 910B3，共八个 rank。启动参数为 `--tp-size 8 --attn-dp-size 8
 --dp-size 1 --ep-size 8`；路由专家按 EP8 分布，MoE TP1。入口为 `scripts/serve_dsv41_8npu.sh`。
+
+同一版本kernel的DP4/DP8对照见[性能报告](deepseek_v41_dp4_dp8_performance.md)：
+64并发decode提升13.8%，4K×64与32K×8的prefill吞吐分别提升22.7%与26.7%；
+部分低并发prefill回退，长文本输出跨拓扑数值一致性尚未验收。
 
 ```bash
 # 首次启动/更新 native 源码后显式构建 native 组件。
@@ -18,28 +22,51 @@ ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash scripts/serve_dsv41_8npu.sh
 
 | 环境变量 | 默认值与语义 |
 |---|---|
-| `DSV41_ATTN_DP_SIZE` | `4`，对应 attention TP2 |
+| `DSV41_ATTN_DP_SIZE` | `8`，对应 attention TP1；设 `4` 保留旧 TP2 配置 |
 | `DSV41_MOE_EP_SIZE` | `8`，对应 MoE TP1 |
 | `DSV41_ENABLE_DSPARK` | `1`，每次五个 draft token，加一个 target anchor |
 | `DSV41_CONTEXT_LENGTH` | `1048576` |
-| `DSV41_MAX_TOTAL_TOKENS` | `1048832` |
+| `DSV41_MAX_TOTAL_TOKENS` | 默认不设置，由 `mem_fraction_static` 自动规划 KV；可显式设置容量上限 |
 | `DSV41_MAX_RUNNING_REQUESTS` | `64` |
-| `DSV41_PREFILL_CHUNK_SIZE` | `16384`，上游除以 attention DP4，得到本地 chunk4096 |
-| `DSV41_MEM_FRACTION_STATIC` | `0.94` |
+| `DSV41_PREFILL_CHUNK_SIZE` | `16384`，上游除以 attention DP8，得到本地 chunk2048 |
+| `DSV41_MEM_FRACTION_STATIC` | `0.88`，按 DP8、每卡2048 chunk、64并发与自动KV规划实测 |
 | `PYTORCH_NPU_ALLOC_CONF` | `expandable_segments:True,per_process_memory_fraction:0.94`，为 CANN 独立分配保留空间 |
 | `DSV41_NATIVE_DIR` | `deepseek_v4_1_kernels/build/native`，包含运行时维度 MoE GEMM 的统一扩展 |
 | `TASK_QUEUE_ENABLE` | `0`，Torch 与 ACL 直接提交 |
 | `MOE_DSV41_W8A8` | `1`，主模型/draft dense、shared experts 均使用 G256 |
 | `MOE_DSV41_DRAFT_W8A8` / `MOE_DSV41_SHARED_W8A8` | `1` / `1`；分别设 `0` 恢复原 BF16 对照 |
 | `MOE_DSV41_MOE_SP` | `1`，在符合条件的 MoE 边界启用本地 token 分片 |
-| `DSV41_ENABLE_CED` | DP4/TP2 + EP8 默认 `1`，晚层 prefill 仅保留每请求 prompt 尾140行 |
-| `DSV41_ENABLE_ENCODER_REPLAY` | DP4/TP2 + EP8 默认 `1`，target 使用请求私有 BF16 SWA ring与合并replay |
+| `DSV41_ENABLE_CED` | DP8/TP1 与 DP4/TP2 + EP8 默认 `1`，晚层 prefill 仅保留每请求 prompt 尾140行 |
+| `DSV41_ENABLE_ENCODER_REPLAY` | DP8/TP1 与 DP4/TP2 + EP8 默认 `1`，target 使用请求私有 BF16 SWA ring与合并replay |
 
-单流单独验收 local chunk8192 时设置 `DSV41_PREFILL_CHUNK_SIZE=32768`；
-DSpark + EP8 + 1M 配置的多请求 prefill 使用默认 local chunk4096。
+DSpark + EP8 默认每个 attention DP 的 chunk 为2048行：DP8 全局16384，DP4 全局8192。
+可显式设置 `DSV41_PREFILL_CHUNK_SIZE` 覆盖部署预算。
 可用 `DSV41_ENABLE_DSPARK=0` 切换普通 decode。Radix 和 NPU Graph 保持开启；
-默认 target/draft 捕获本地 batch2、4、6、8、10、12、14、16，覆盖均衡的全局64并发。
+默认 target/draft 捕获本地 batch1..8（DP4 为2、4、6、8、10、12、14、16），覆盖均衡的全局64并发。
 这些是服务部署预算，kernel 接口没有 batch 上限。
+
+### 自动 KV 与显存预算
+
+2026-11-05，DP8/TP1 + EP8、DSpark、64并发预算、全局chunk16384（每卡2048）、
+CED、双向bounded replay、Radix与target/draft Graph均开启，不设置`--max-total-tokens`。
+使用现有8-bit scale库，保留原MoE激活缓冲分配，未采用本地路由缩容或MoE分块。
+
+| `mem_fraction_static` | 每DP自动KV容量/token | 每rank KV/GiB | 验收结果 |
+|---:|---:|---:|---|
+| 0.90 | 2760832 | 7.516 | 首组4K×8 prefill申请434 MiB MoE激活缓冲时OOM |
+| **0.88** | **2326784** | **6.350** | 299请求回归与接近1M×8 prefill冒烟通过 |
+
+每DP的2326784 token由该DP上的所有请求共享；单请求context上限仍为1048576。
+容量来自本机自动规划，会随运行环境和预留空间略有变化。`mem_fraction_static=0.88`
+控制KV规划；`PYTORCH_NPU_ALLOC_CONF`中的0.94仍是独立的进程分配上限。
+
+299请求覆盖4K/8K/32K/128K冷prefill、128K热命中、8K×64、64并发320-token decode、
+decode与32K prefill重叠、26项图像replay、图像后再次prefill、57项bounded replay与前缀缓存。
+另有8个并发请求，每请求1048449输入token、冷缓存、输出1 token，全部返回42；
+该组耗时550.36秒。它验证长输入的显存与HTTP冒烟，不代表完整任务质量或长上下文decode验收。
+全部307请求无OOM。约2秒一次的HBM采样中，长输入阶段单卡最高占用62.372 GiB，
+最少物理余量1.628 GiB；这是采样峰值，不能等同于精确瞬时峰值或PyTorch可分配余量。
+原始记录在本地忽略的`runs/dp8-auto-kv-chunk2048/`。以上显存参数在DP8验收，DP4需另测。
 
 CED 与 encoder replay 可分别设 `0` 关闭，便于四组合对照；其他可选拓扑默认使用
 原分页路径。两项采用近似 bounded replay 语义。主 KV / Indexer 缓存命中后，
@@ -55,9 +82,14 @@ DSpark三层draft仍使用分页SWA。实施合同、参考实现与验收入口
 保持原值，权重 scale 在加载时一次性预折叠 `G/2`。普通 INT8 权重使用 NZ，
 batched `wo_a` 保留 ND。shared experts 独立复制到每张 NPU。
 
-路由专家保留 MXFP4 压缩权重与分组 scale，decode/medium/prefill 均使用 Ascend C grouped GEMM；
+路由专家保留 MXFP4 压缩权重与 8-bit 分组 scale（主模型/draft 统一为交错 FP16 高字节，符号标记与精确缩放覆盖次正规数），decode/medium/prefill 均使用 Ascend C grouped GEMM；
 模型边界为 BF16，专家中间张量为 FP16，统计与累加按算子合同使用 FP32。
+EP8每卡常驻 scale 从4.054 GiB降至2.027 GiB，节省约2.027 GiB；
+主模型117..127和draft111..127的指数范围已全量扫描，draft subnormal精确保留。
 无效 Graph padding 不进入专家 counts 或有效 GEMM 行，所有有效路由均参与计算。
+
+DP8/TP1 无 attention 副本，直接沿现有 HCCL gather / expert sum / scatter 路径执行；
+MAX_LEN decode/verify 完成一次 reduce-scatter，SUM_LEN prefill 规约后按本地真实长度切片。
 
 MoE-local SP 适用于 Attention DP4/TP2、MoE EP8、CP1、无 A2A 后端的
 `MAX_LEN` 批次：本地切分复制的 attention 行，EP8 all-gather，专家计算，
@@ -80,17 +112,33 @@ native GEMM 的 K/N 是运行时参数，改变 `DSV41_MOE_EP_SIZE` 无需重新
 默认开启 cache report；Radix 缓存按 attention DP rank 独立管理，前缀复用需要命中
 同一 DP rank。
 
+默认 `load_balance_method=round_robin`，同一长prompt连续发送时，DP8前八次分别落到
+八个冷缓存；回到已处理该前缀的rank才会命中。需要立即复用时，可在原生请求或
+OpenAI请求中提供 `routed_dp_rank`，并让同一会话保持在同一rank；这不会跨rank共享KV。
+CED/encoder replay还会为请求保留140-token未缓存尾窗，128-token页向下对齐，
+因此很短的prompt即使固定rank重复也可能始终显示 `cached_tokens=0`。
+回归脚本同时检查固定rank冷热请求和默认round-robin经过一轮后的命中，
+不以开关为开启状态推断实际命中。
+
+2026-11-05实测4097-token相同请求：默认路由前八次在DP0..7各自冷启动，
+第九次回到DP0时命中3840 token；固定DP0的第二次、共享前缀分支均命中3840 token。
+不同`cache_salt`先冷后热，隔离正常。原始记录保存在本地
+`runs/prefix-cache-audit/`。这是缓存与路由行为验收，未修改默认round-robin策略。
+同次新增的默认路由检查与原有bounded replay共57项通过；OpenAI入口另7项通过，
+1706-token请求重复和1725-token第二轮对话在同一DP均命中1536 token，
+切换DP先冷后热、cache salt隔离也通过。
+
 replay后的早层query计数和CED切点后的晚层计数均通过现有TP8 CPU group收集，
-检查TP2副本一致后折叠为DP4计数；不等长晚层采用紧凑SUM_LEN通信，等长且TP2对齐时
+DP8每卡直接对应一个计数；DP4检查TP2副本一致后折叠为DP4计数；不等长晚层采用紧凑SUM_LEN通信，等长且TP2对齐时
 保留MAX_LEN / MoE-SP。未修改scheduler的缓存
 所有权、输出计数或DSpark coordination计数，idle/verify peer参与相同通信边界。
 所有DP均无晚层工作时跳过后19层；有真实尾窗或verify/decode工作时所有EP rank继续参与。
 计数与标量提前上传，尾窗RoPE只选择一次；prefill保持eager。
 
 ```bash
-# 在已启动的DP4/TP2 + EP8服务上验证冷/热、空闲DP、跨chunk和batch6。
+# 在已启动的DP8/TP1 + EP8服务上验证冷/热、空闲DP、跨chunk和batch6。
 deepseek_v4_1_kernels/.venv/bin/python scripts/check_dsv41_bounded_replay.py \
-  --output runs/dsv41_bounded/http.json
+  --dp 8 --output runs/dsv41_bounded/http.json
 
 # 图像窗口重放、双图、跨chunk、更换图片缓存隔离及OpenAI图像入口。
 deepseek_v4_1_kernels/.venv/bin/python scripts/check_dsv41_multimodal_replay.py \
@@ -102,6 +150,18 @@ DSV41_ENABLE_CED=0 DSV41_ENABLE_ENCODER_REPLAY=0 \
 ```
 
 多卡独立验收入口见 [测试说明](../deepseek_v4_1_kernels/tests/README.md)。
+本轮默认 **DP8/TP1 + EP8** 已在物理NPU0..7通过完整模型加载、内置预热、
+CED与encoder replay组合、Radix、DSpark、target/draft batch1..8 NPU Graph。
+48项文本与26项图像HTTP回归通过；另64并发（每DP8请求、513-token输入）全部返回42，共138个HTTP请求：覆盖全部8个DP rank、单DP六并发、冷热前缀、
+513/769/4097/8193/32769-token输入、不等长/空闲peer，以及320-token连续生成与
+另一DP长prefill重叠。32769-token热请求命中32512个主KV token并重放128个encoder token。
+图像replay包括单图/双图、跨2048-token chunk、更换图片缓存隔离和八DP混合并发。
+独立DP8通信检查包含晚层计数、空chunk全局跳过、verify/真实tail peer阻止跳过、
+SUM_LEN/MAX_LEN、shared expert单次累加、动态有效行与稳定地址Graph；DP4回归保留。
+原始记录在本地忽略的 `runs/mxfp4-scale-dp8/`。这些为有限功能验收，尚未完成完整任务
+质量、跨batch数值一致性或真实1M输入请求验收。
+
+以下为此前 **DP4/TP2** 的有限结论：
 四组合各32项HTTP回归已通过，覆盖热前缀、32769-token跨chunk及320-token连续生成。
 最终补丁七轮固定冷缓存中位数：32K单请求6.244→3.401秒（1.836倍），
 4K四并发1.670→1.188秒；本轮4K/8K单请求及四并发、32K单请求五组均未回退。

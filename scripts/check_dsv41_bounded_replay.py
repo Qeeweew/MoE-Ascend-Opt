@@ -1,4 +1,4 @@
-"""Existing-server DP4/TP2 + EP8 bounded replay HTTP regression.
+"""Existing-server DP4/TP2 or DP8/TP1 + EP8 bounded replay HTTP regression.
 
 Run against each of the four CED/encoder-replay combinations. Raw responses
 and timings go to --output; this is a finite regression, not a quality eval.
@@ -20,6 +20,7 @@ def main():
     parser.add_argument("--url", default="http://127.0.0.1:31088")
     parser.add_argument("--model-path", default="/mnt/models/DeepSeek-V4.1-Flash-1017")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--dp", type=int, choices=(4, 8), default=8)
     args = parser.parse_args()
 
     def request(path, body=None):
@@ -32,7 +33,7 @@ def main():
             return json.load(response)
 
     info = request("/server_info")
-    assert (info["tp_size"], info["attn_dp_size"], info["ep_size"]) == (8, 4, 8)
+    assert (info["tp_size"], info["attn_dp_size"], info["ep_size"]) == (8, args.dp, 8)
     assert not info.get("disable_cuda_graph", False)
     report = {"server_info": info, "cases": []}
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -60,11 +61,15 @@ def main():
             "response": response,
         }
         meta = response["meta_info"]
-        assert meta["dp_rank"] == dp and meta["prompt_tokens"] == len(ids), record
+        record["dp"] = meta["dp_rank"]
+        record["routed_dp_rank"] = dp
+        record["cached_tokens"] = meta["cached_tokens"]
+        assert (dp is None or meta["dp_rank"] == dp) and (
+            meta["prompt_tokens"] == len(ids)
+        ), record
         assert response["text"].strip() == "42", record
-        assert (meta["cached_tokens"] > 0) if hot else (meta["cached_tokens"] == 0), (
-            record
-        )
+        if hot is not None:
+            assert (meta["cached_tokens"] > 0) == hot, record
         return record
 
     def run(cases):
@@ -79,9 +84,10 @@ def main():
 
     save()
     prompts = [
-        fixed_length_prompts(args.model_path, n, 1)[0] for n in (513, 769, 4097, 8193)
+        fixed_length_prompts(args.model_path, n, 1)[0]
+        for n in ((513, 769, 4097, 8193) * (args.dp // 4))
     ]
-    # Each single-DP request also exercises three idle peers at the CED switch.
+    # Each single-DP request also exercises other idle peers at the CED switch.
     for dp, ids in enumerate(prompts):
         flush_cache(args.url)
         run([(ids, dp, "cold-single", False)])
@@ -97,6 +103,18 @@ def main():
     long_prompt = fixed_length_prompts(args.model_path, 32769, 1)[0]
     run([(long_prompt, 3, "cold-long-chunked", False)])
     run([(long_prompt, 3, "hot-long-chunked", True)])
+    if info["load_balance_method"] == "round_robin":
+        # Default routing rotates across independent DP caches. The first
+        # request on each rank is cold; the first revisit must hit that rank.
+        flush_cache(args.url)
+        seen = set()
+        for _ in range(args.dp + 1):
+            run([(prompts[2], None, "default-round-robin-repeat", None)])
+            meta = report["cases"][-1]["response"]["meta_info"]
+            rank = meta["dp_rank"]
+            assert (meta["cached_tokens"] > 0) == (rank in seen), meta
+            seen.add(rank)
+        assert seen == set(range(args.dp)), seen
     # Keep verify peers active through many Graph replays and an SWA ring wrap
     # while another DP rank enters a chunked CED prefill.
     from sglang.srt.entrypoints.openai.encoding_dsv41 import encode_messages

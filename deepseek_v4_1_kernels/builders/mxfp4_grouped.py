@@ -19,7 +19,15 @@ _RANK = np.array([0, 1, 2, 3, 4, 5, 6, 7, 0, 15, 14, 13, 12, 11, 10, 9], dtype=n
 _BYTE_RANK = _RANK[np.arange(256) & 15] | (_RANK[np.arange(256) >> 4] << 4)
 
 
-def _repack_expert(codes, exponents, *, k, panel_k, block_n=128):
+def _repack_expert(
+    codes,
+    exponents,
+    *,
+    k,
+    panel_k,
+    block_n=128,
+    compact_scales=False,
+):
     """Pack complete 64/128-column N-inner blocks, independent of compute BM/M.
 
     Every scale must admit exact finite nonzero FP16 S/2 (E=104..143).
@@ -42,7 +50,10 @@ def _repack_expert(codes, exponents, *, k, panel_k, block_n=128):
         raise ValueError("N must be divisible by block_n")
     panels = k // panel_k
     words = np.empty((n * k // 8,), dtype="<i4")
-    scales = np.empty((n * k // 32,), dtype=np.float16)
+    scales = np.empty(
+        (n * k // 32,),
+        dtype=np.uint8 if compact_scales else np.float16,
+    )
     for base in range(0, n, block_n):
         stop, width = base + block_n, block_n
         for panel in range(panels):
@@ -61,6 +72,12 @@ def _repack_expert(codes, exponents, *, k, panel_k, block_n=128):
             converted = s2.astype(np.float16)
             if not np.array_equal(converted.astype(np.float64), s2):
                 raise ValueError("scale conversion must be exact")
+            if compact_scales:
+                # Sign tags subnormals after an exact 2^10 boost into normal
+                # FP16. Normal scales keep their original high byte.
+                converted = (
+                    4 * (eg.astype(np.int16) - 113) + np.where(eg < 114, 168, 0)
+                ).astype(np.uint8)
             packed_n = np.empty((panel_k, width // 8), dtype="<u4")
             # Transpose pairs of packed bytes directly: every temporary still
             # holds two 4-bit ranks, with no dense nibble/weight expansion.
@@ -70,16 +87,30 @@ def _repack_expert(codes, exponents, *, k, panel_k, block_n=128):
             begin = (panel * n + base) * (panel_k // 8)
             words[begin : begin + packed_n.size] = packed_n.reshape(-1).view(np.int32)
             begin_s = (panel * n + base) * (panel_k // 32)
-            scales[begin_s : begin_s + converted.size] = converted.T.reshape(-1)
+            flat = converted.T.reshape(-1)
+            if compact_scales:
+                flat = flat.reshape(-1, 2, 16).transpose(0, 2, 1).reshape(-1)
+            scales[begin_s : begin_s + converted.size] = flat
     return words, scales
 
 
-def pack_experts(experts, *, n, k, count, panel_k=None, block_n=None):
+def pack_experts(
+    experts,
+    *,
+    n,
+    k,
+    count,
+    panel_k=None,
+    block_n=None,
+    compact_scales=False,
+):
     """Pack an iterable of (uint8 codes[N,K/2], E8M0[N,K/32]) pairs.
 
     The iterable may read one expert at a time from safetensors. Only packed
     final payloads and the plain converter's bounded scratch are retained.
     Returns contiguous P[E,...] int32 and S2[E,...] FP16 numpy arrays.
+    compact_scales=True stores interleaved uint8 FP16 high bytes instead;
+    subnormals are sign-tagged after an exact 2^10 boost.
     """
     block_n = (128 if n % 128 == 0 else 64) if block_n is None else block_n
     panel_k = (
@@ -100,7 +131,10 @@ def pack_experts(experts, *, n, k, count, panel_k=None, block_n=None):
         )
     panels = k // panel_k
     words = np.empty((count, panels * n * panel_k // 8), dtype=np.int32)
-    scales = np.empty((count, panels * n * panel_k // 32), dtype=np.float16)
+    scales = np.empty(
+        (count, panels * n * panel_k // 32),
+        dtype=np.uint8 if compact_scales else np.float16,
+    )
     seen = 0
     for index, (codes, exponents) in enumerate(experts):
         if (
@@ -112,7 +146,12 @@ def pack_experts(experts, *, n, k, count, panel_k=None, block_n=None):
                 "expert count or checkpoint shape differs from local geometry"
             )
         words[index], scales[index] = _repack_expert(
-            codes, exponents, k=k, panel_k=panel_k, block_n=block_n
+            codes,
+            exponents,
+            k=k,
+            panel_k=panel_k,
+            block_n=block_n,
+            compact_scales=compact_scales,
         )
         seen += 1
     if seen != count:

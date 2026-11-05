@@ -44,6 +44,10 @@ def check(actual, x, weights, ends):
 
 
 def run(args):
+    if args.compact_scales is None:
+        args.compact_scales = args.native and args.weight_format == "mxfp4"
+    if args.compact_scales and (not args.native or args.weight_format != "mxfp4"):
+        raise ValueError("compact scales require native MXFP4")
     if args.weight_format == "int4" and (args.model is not None or args.build):
         raise ValueError("INT4 qualification uses synthetic INT4 payloads and JIT")
     from ascendflow.device import health_snapshot
@@ -128,7 +132,13 @@ def run(args):
                 )
             )
             pp, ss = pack_experts(
-                zip(codes, exponents), n=n, k=k, count=e, panel_k=pk, block_n=bn
+                zip(codes, exponents),
+                n=n,
+                k=k,
+                count=e,
+                panel_k=pk,
+                block_n=bn,
+                compact_scales=args.compact_scales,
             )
             return pp, ss, [weight(c, s, k) for c, s in zip(codes, exponents)]
 
@@ -170,6 +180,25 @@ def run(args):
             gl = p.new_zeros((e,), dtype=torch.int64)
             metadata = metadata_values([0] * e).npu()
             routing = metadata if args.metadata else gl
+            # Invalid weight/scale pairs must fail at bind, before any launch.
+            from deepseek_v4_1_kernels.ops.quant_grouped_gemm import (
+                mxfp4_fp16_scales_enabled,
+            )
+
+            invalid_dtype = None
+            if args.weight_format == "int4":
+                invalid_dtype = torch.uint8
+                message = "INT4 requires FP16 scales"
+            elif not mxfp4_fp16_scales_enabled():
+                invalid_dtype = torch.float16
+                message = "MXFP4 FP16 scales are disabled"
+            if invalid_dtype is not None:
+                try:
+                    op.bind(xx, p, s.to(invalid_dtype), routing, out=yy)
+                except ValueError as error:
+                    assert message in str(error), str(error)
+                else:
+                    raise AssertionError("C++ binding accepted a disabled scale format")
             yy = torch.empty_like(yy)
             hints = dict(max_expert_rows=1, mean_expert_rows=0)
             first = op.bind(xx, p, s, routing, out=yy, **hints)
@@ -329,6 +358,7 @@ def run(args):
         "projection": args.projection,
         "graph_weights": "synthetic updates",
         "native": args.native,
+        "compact_scales": args.compact_scales,
     }
     (output / "device.json").write_text(json.dumps(record, indent=2) + "\n")
     print(
@@ -342,8 +372,12 @@ def main():
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--artifact", type=Path)
     parser.add_argument("--native", action="store_true")
+    scales = parser.add_mutually_exclusive_group()
+    scales.add_argument("--compact-scales", dest="compact_scales", action="store_true")
+    scales.add_argument("--fp16-scales", dest="compact_scales", action="store_false")
+    parser.set_defaults(compact_scales=None)
     parser.add_argument(
-        "--block-m", type=int, default=0, choices=(0, 16, 32, 64, 128, 256)
+        "--block-m", type=int, default=0, choices=(0, 16, 128, 256)
     )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--build", action="store_true")

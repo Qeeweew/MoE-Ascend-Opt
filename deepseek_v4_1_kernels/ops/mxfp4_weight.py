@@ -1,4 +1,4 @@
-"""Startup NPU repack from compressed checkpoint shards into final P/S2."""
+"""Startup NPU repack into final P/S2 (FP16 or sign-tagged uint8 high bytes)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,9 @@ from deepseek_v4_1_kernels.runtime.native import (
 
 
 class MXFP4WeightPacker(NativeOperator):
-    def __init__(self, k, n, *, panel_k, block_n, device="npu:0"):
+    def __init__(
+        self, k, n, *, panel_k, block_n, device="npu:0", compact_scales=True
+    ):
         super().__init__(device)
         if (
             k <= 0
@@ -29,6 +31,7 @@ class MXFP4WeightPacker(NativeOperator):
                 "packing requires exact group32 panels and complete N blocks"
             )
         self.k, self.n, self.pk, self.bn = k, n, panel_k, block_n
+        self.compact = bool(compact_scales)
         self.library = load_library()
         # Tiny shape-dependent UB gather tables; checkpoint bytes stay compressed.
         rank = np.array(
@@ -49,7 +52,10 @@ class MXFP4WeightPacker(NativeOperator):
             col < 8, (row % 2 * count + row // 2 * 8 + col) * 2, 0
         ).astype(np.uint32)
         at = np.arange(panel_k // 32 * 32, dtype=np.uint32)
-        scale_ids = ((at % 32) * 32 + at // 32) * 2
+        column = at % 32
+        if self.compact:
+            column = (column % 2) * 16 + column // 2
+        scale_ids = (column * 32 + at // 32) * 2
         tables = np.concatenate(
             (
                 rank_lut.view(np.uint8),
@@ -70,6 +76,8 @@ class MXFP4WeightPacker(NativeOperator):
         )
 
     def __call__(self, codes, scales, *, packed, s2):
+        if s2.dtype != (torch.uint8 if self.compact else torch.float16):
+            raise ValueError("scale output dtype differs from startup packing layout")
         args = (codes, scales, self.tables, packed, s2)
         record_inputs(self, args, torch.npu.current_stream(self.device))
         self.library.mxfp4_pack(*args, self.pk, self.bn)

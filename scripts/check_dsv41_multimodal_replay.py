@@ -215,8 +215,13 @@ def main():
             image_case("mixed-two-images", 170, ["red", "blue"], 2),
             image_case("mixed-chunked-image", 4300, ["blue"], 3),
         ]
+        if info["attn_dp_size"] == 8:
+            mixed += [
+                {**case, "dp": case["dp"] + 4, "label": case["label"] + "-dp8"}
+                for case in mixed
+            ]
         for hot in (False, True):
-            with ThreadPoolExecutor(4) as pool:
+            with ThreadPoolExecutor(len(mixed)) as pool:
                 for record in pool.map(
                     lambda case, hot=hot: generate(case, hot=hot), mixed
                 ):

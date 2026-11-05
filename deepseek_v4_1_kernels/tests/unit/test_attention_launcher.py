@@ -43,7 +43,9 @@ def launcher(tmp_path):
     return launch
 
 
-@pytest.mark.parametrize("dp,ep,dspark", [(8, 1, 0), (4, 1, 0), (2, 1, 0), (8, 8, 1), (4, 8, 1)])
+@pytest.mark.parametrize(
+    "dp,ep,dspark", [(8, 1, 0), (4, 1, 0), (2, 1, 0), (8, 8, 1), (4, 8, 1)]
+)
 @pytest.mark.parametrize("requests", [64, 65, 512])
 def test_attention_topology_graph_capacity(launcher, dp, ep, dspark, requests):
     result = launcher(
@@ -60,7 +62,7 @@ def test_attention_topology_graph_capacity(launcher, dp, ep, dspark, requests):
         ("--attn-dp-size", dp),
         ("--dp-size", 1),
         ("--ep-size", ep),
-        ("--chunked-prefill-size", (4096 if dspark and dp == 4 and ep == 8 else 8192) * dp),
+        ("--chunked-prefill-size", (2048 if dspark and ep == 8 else 8192) * dp),
     ):
         assert command[command.index(flag) + 1] == str(value)
     start = command.index("--cuda-graph-bs-decode") + 1
@@ -70,6 +72,9 @@ def test_attention_topology_graph_capacity(launcher, dp, ep, dspark, requests):
     assert min(buckets) == tp and all(x % tp == 0 for x in buckets)
     assert max(buckets) >= (requests + dp - 1) // dp
     assert "--disable-cuda-graph" not in command
+    if dp in (4, 8) and ep == 8:
+        assert "--enable-decoder-swa-bounded-replay" in command
+        assert "--enable-encoder-swa-bounded-replay" in command
     if dspark:
         assert command[command.index("--speculative-algorithm") + 1] == "DSPARK"
         assert "--enable-dp-lm-head" in command
@@ -82,13 +87,30 @@ def test_command_line_request_override_extends_graph(launcher):
     command = json.loads(result.stdout.splitlines()[-1])
     start = command.index("--cuda-graph-bs-decode") + 1
     end = next(i for i in range(start, len(command)) if command[i].startswith("--"))
-    assert int(command[end - 1]) == 32
+    assert int(command[end - 1]) == 16
+
+
+def test_default_dp8_keeps_both_bounded_modes_and_graph(launcher):
+    result = launcher("serve_dsv41_8npu.sh")
+    command = json.loads(result.stdout.splitlines()[-1])
+    assert command[command.index("--attn-dp-size") + 1] == "8"
+    assert command[command.index("--ep-size") + 1] == "8"
+    assert "--enable-decoder-swa-bounded-replay" in command
+    assert "--enable-encoder-swa-bounded-replay" in command
+    assert "--disable-cuda-graph" not in command
+    assert "--max-total-tokens" not in command
+    assert command[command.index("--chunked-prefill-size") + 1] == "16384"
+    assert command[command.index("--mem-fraction-static") + 1] == "0.88"
 
 
 def test_single_card_profile(launcher):
     result = launcher(
-        "serve_dsv41_cpu_offload.sh", "--max-running-requests=12", "--port", "31090",
-        MOE_DSV41_NPU_EXPERTS=1, MOE_DSV41_MOE_SP=1,
+        "serve_dsv41_cpu_offload.sh",
+        "--max-running-requests=12",
+        "--port",
+        "31090",
+        MOE_DSV41_NPU_EXPERTS=1,
+        MOE_DSV41_MOE_SP=1,
     )
     command = json.loads(result.stdout.splitlines()[-1])
     start = command.index("--cuda-graph-bs-decode") + 1
@@ -106,7 +128,9 @@ def test_single_card_profile(launcher):
     assert environment["TASK_QUEUE_ENABLE"] == "0"
 
 
-@pytest.mark.parametrize("script", ["serve_dsv41_cpu_offload.sh", "serve_dsv41_8npu.sh"])
+@pytest.mark.parametrize(
+    "script", ["serve_dsv41_cpu_offload.sh", "serve_dsv41_8npu.sh"]
+)
 def test_check_only_after_override_does_not_launch(launcher, script):
     result = launcher(script, "--port", "31090", "--check-only")
     commands = [json.loads(line) for line in result.stdout.splitlines()]

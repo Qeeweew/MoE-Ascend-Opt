@@ -53,6 +53,7 @@ def worker(rank, output, checkpoint, ep):
     method.create_weights(
         layer, experts, 5120, width, torch.bfloat16, moe_intermediate_size=2304
     )
+    assert layer.af_s13.dtype == layer.af_s2.dtype == torch.uint8
     method.create_moe_runner(
         layer,
         SimpleNamespace(

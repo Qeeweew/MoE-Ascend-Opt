@@ -6,7 +6,7 @@ SGLang，不修改 SGLang 或 sgl-kernel-npu 源码。
 | 入口 | 部署配置 | 默认端口 |
 |---|---|---|
 | `scripts/serve_dsv41_cpu_offload.sh` | 单 NPU，模型 TP/EP=1，CPU NUMA TP4×20 | 31086 |
-| `scripts/serve_dsv41_8npu.sh` | Attention DP4/TP2，MoE EP8，DSpark，1M KV 容量 | 31088 |
+| `scripts/serve_dsv41_8npu.sh` | Attention DP8/TP1，MoE EP8，DSpark，1M KV 容量 | 31088 |
 
 八卡参数及通信合同见[八卡部署](deepseek_v41_dp8_tp8.md)。以下为单卡 CPU 卸载配置。
 
@@ -127,7 +127,7 @@ CPU 压缩权重、NUMA TP、NPU eager/Graph 桥接、流式 prefill 选择与 G
 有独立数值验收入口。单卡私有 SWA / encoder replay 已通过局部数值、更新输入的 Graph、
 实际 eager batch / Radix 驱逐，以及32K重复请求和32769-token跨chunk的有限HTTP回归。
 这些检查不能代表完整任务质量、跨 batch 数值一致性或最长上下文验收。八卡
-Attention DP4/TP2 + MoE EP8已接入CED与encoder replay，部署、独立开关和有限验收
+Attention DP8/TP1 与 DP4/TP2 + MoE EP8已接入CED与encoder replay，部署、独立开关和有限验收
 见[八卡指南](deepseek_v41_dp8_tp8.md)及[实施方案](design/deepseek_v41_dp4_bounded_replay.md)。
 
 - [CPU MoE 合同与测试](mxfp4_cpu_moe.md)

@@ -207,6 +207,10 @@ def main():
     parser.add_argument("--input-tokens", type=int, help="Exact cold prompt length")
     parser.add_argument("--model-path", default="/mnt/models/DeepSeek-V4.1-Flash-1017")
     parser.add_argument(
+        "--prompt-file", type=Path,
+        help="JSON list of text prompts; use --chat for official encoding",
+    )
+    parser.add_argument(
         "--balance-dp",
         action="store_true",
         help="Pin requests evenly to attention DP ranks",
@@ -234,6 +238,8 @@ def main():
         parser.error("balance-dp and dp-rank are mutually exclusive")
     if args.input_tokens is not None and args.input_tokens < 128:
         parser.error("input-tokens must be at least 128")
+    if args.prompt_file is not None and args.input_tokens is not None:
+        parser.error("prompt-file and input-tokens are mutually exclusive")
     report = {
         "server_info": request(args.url, "/server_info"),
         "prompt_offset": args.prompt_offset,
@@ -243,6 +249,7 @@ def main():
         "warmup_rounds": args.warmup_rounds,
         "input_tokens": args.input_tokens,
         "balance_dp": args.balance_dp,
+        "prompt_file": str(args.prompt_file) if args.prompt_file else None,
         "cases": [],
     }
     assert not report["server_info"].get("disable_cuda_graph", False)
@@ -257,7 +264,12 @@ def main():
         args.output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
 
     save()
-    prompts = PROMPTS
+    prompts = json.loads(args.prompt_file.read_text()) if args.prompt_file else PROMPTS
+    if not isinstance(prompts, list) or not prompts or not all(
+        isinstance(p, str) and p for p in prompts
+    ):
+        parser.error("prompt-file must contain a nonempty JSON list of nonempty strings")
+    report["prompt_texts"] = prompts
     if args.input_tokens:
         prompts = fixed_length_prompts(
             args.model_path, args.input_tokens, max(args.concurrency)
@@ -267,7 +279,7 @@ def main():
 
         prompts = [
             encode_messages([{"role": "user", "content": text}], thinking_mode="chat")
-            for text in PROMPTS
+            for text in prompts
         ]
     for concurrency in args.concurrency:
         # Warm the exact prompt mix and batch size before measured requests.
@@ -335,6 +347,12 @@ def main():
                 "per_request_tpot_ms": statistics.mean(
                     row["tpot_ms"] for row in requests
                 ),
+                "cached_tokens_per_request": dict(Counter(
+                    row["response"]["meta_info"]["cached_tokens"] for row in requests
+                )),
+                "dp_request_counts": dict(Counter(
+                    row["response"]["meta_info"]["dp_rank"] for row in requests
+                )),
                 "requests": requests,
             }
             if args.profile_prefix:

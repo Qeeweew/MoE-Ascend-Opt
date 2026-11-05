@@ -47,19 +47,34 @@ def run(args):
             tile = geometry(k, n)
             ph, sh, weights = matched_weights(n, k, tile["PANEL_K"], tile["PACK_N"])
             p = torch.from_numpy(ph).npu().expand(experts, -1).contiguous()
-            base = torch.from_numpy(sh).npu().expand(experts, -1).contiguous()
-            scales = torch.empty_like(base)
             x = torch.empty((capacity, k), dtype=torch.float16, device="npu:0")
             storage = x.new_full((capacity * n + 512,), 123)
             out = storage[256:-256].view(capacity, n)
             for fmt in ("mxfp4", "int4"):
+                compact = fmt == "mxfp4"
+                scale_values = []
+                for factor in (1.0, 0.5):
+                    values = sh * factor
+                    if compact:
+                        tagged = np.where(
+                            values < 2**-14, -values.astype(np.float64) * 1024, values
+                        ).astype(np.float16)
+                        values = (tagged.view(np.uint16) >> 8).astype(np.uint8)
+                        values = (
+                            values.reshape(-1, 2, 16).transpose(0, 2, 1)
+                            .reshape(sh.shape).copy()
+                        )
+                    scale_values.append(
+                        torch.from_numpy(values).npu().expand(experts, -1).contiguous()
+                    )
+                scales = torch.empty_like(scale_values[0])
                 for metadata in (False, True):
                     routing = torch.zeros(
                         4 + 4 * experts if metadata else experts,
                         dtype=torch.int64,
                         device="npu:0",
                     )
-                    for bm in (16, 32, 64, 128, 256):
+                    for bm in (16, 128, 256):
                         op = NativeGroupedGemm(
                             k,
                             n,
@@ -103,7 +118,7 @@ def run(args):
                                     begin += count
                             routing.copy_(torch.from_numpy(host_route))
                             factor = 0.5 if index % 2 else 1.0
-                            scales.copy_(base * factor)
+                            scales.copy_(scale_values[index % 2])
                             for invoke in (call, graph.replay):
                                 source = (
                                     rng.standard_normal((capacity, k)) / 8

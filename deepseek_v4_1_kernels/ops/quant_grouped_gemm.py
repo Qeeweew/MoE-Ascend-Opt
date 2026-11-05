@@ -30,6 +30,13 @@ def select_geometry(k, n, *, rows, mean, bound, cores):
     return geometry(k, n, block_m=bm)
 
 
+def mxfp4_fp16_scales_enabled():
+    """Whether this library includes optional FP16-scale MXFP4 reference kernels."""
+    from deepseek_v4_1_kernels.runtime.native import load_library
+
+    return load_library().quant_gmm_mxfp4_fp16_scales()
+
+
 class _Bound:
     kernel_names = ("quant_grouped_gemm",)
 
@@ -46,6 +53,9 @@ class NativeGroupedGemm:
 
     block_m=0 selects tiling from caller-known row bounds. Keep each bound call
     alive for its entire Graph lifetime, and warm it on the capture stream.
+    MXFP4 scales use startup-packed uint8 interleaved FP16 high bytes,
+    with sign-tagged subnormals. FP16 S/2 requires a reference build. Signed INT4
+    retains arbitrary FP16 scales.
     """
 
     def __init__(

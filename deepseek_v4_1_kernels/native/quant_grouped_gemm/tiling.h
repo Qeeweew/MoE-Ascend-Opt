@@ -37,12 +37,20 @@ inline FastDiv32 make_divisor(uint32_t divisor) {
     return {divisor, proposed + 1, log};
 }
 
+// Weight and scale encodings form one format, not independent template axes.
+enum class WeightEncoding { Int4Fp16, Mxfp4Byte, Mxfp4Fp16 };
+#ifndef DSV41_MXFP4_FP16_SCALES
+#define DSV41_MXFP4_FP16_SCALES 0
+#endif
+inline constexpr bool Mxfp4Fp16Scales = DSV41_MXFP4_FP16_SCALES != 0;
+
 struct Arguments {
     void *stream;
     int cores;
     void *a, *p, *s, *r, *c, *w;
     int k, n, pk, sk, experts;
-    bool metadata, int4;
+    bool metadata;
+    WeightEncoding encoding;
     FastDiv32 ndiv;
 };
 enum Field { K, N, BM, BN, PACK_N, PANEL_K, STEP_K, CK, MICRO_K, MX_MICRO_K, Fields };
@@ -97,14 +105,17 @@ constexpr Geometry tile_geometry(int bm, int bn, int width, int sk, bool long_k)
              buffered[1] && long_k ? buffered[1] : micro[1]}};
 }
 
-// Runtime host tiling, based only on divisibility and hardware resource budgets.
-inline Geometry geometry(int k, int n, int bm) {
+constexpr int DirectPanelK = 320;
+constexpr int storage_panel_limit(int width) { return width == 64 ? 512 : 256; }
+
+// Runtime host tiling, also evaluated at compile time to prune unused variants.
+constexpr Geometry geometry(int k, int n, int bm) {
     Geometry best{};
     if (k <= 0 || n <= 0 || k % 32 || n % 64 ||
-        (bm != 16 && bm != 32 && bm != 64 && bm != 128 && bm != 256))
+        (bm != 16 && bm != 128 && bm != 256))
         return best;
     int width = n % 128 == 0 ? 128 : 64;
-    int pk = k <= 320 ? k : gcd(k, width == 64 ? 512 : 256);
+    int pk = k <= DirectPanelK ? k : gcd(k, storage_panel_limit(width));
     int bn = width == 128 && n % 256 == 0 ? 256 : width;
     if (bm >= 128) {
         bn = width;
@@ -125,5 +136,26 @@ inline Geometry geometry(int k, int n, int bm) {
         best = candidate;
     }
     return best;
+}
+
+constexpr bool reachable_variant(int bm, int bn, int width, int sk, bool long_k) {
+    // N affects tiling only through Width/BN; every selected pair has N=BN
+    // as a witness. Short reductions similarly have the unique witness K=SK.
+    const auto selected = [=](int k) {
+        const auto g = geometry(k, bn, bm);
+        return g[BN] == bn && g[PACK_N] == width && g[STEP_K] == sk && (k > sk) == long_k;
+    };
+    if (!long_k)
+        return selected(sk);
+    for (int k = sk + 32; k <= DirectPanelK; k += 32)
+        if (selected(k))
+            return true;
+    // Larger K uses a power-of-two PK=gcd(K,limit). SK divides PK, or is
+    // 2*PK; the doubled step can divide K only when PK=limit. Any reachable
+    // divisor SK has witness K=2*limit+SK, whose PK forbids larger steps.
+    // The same witness covers doubled SK. This proves reachability for
+    // arbitrary K, without imposing a matrix-size bound or a shape list.
+    const int period = 2 * storage_panel_limit(width);
+    return (sk & (sk - 1)) == 0 && sk <= period && selected(period + sk);
 }
 } // namespace dsv41::gmm

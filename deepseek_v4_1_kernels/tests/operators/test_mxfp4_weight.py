@@ -31,15 +31,27 @@ def main(args):
     records = []
 
     def check(codes, scales, k, n, pk, bn, label):
-        op = MXFP4WeightPacker(k, n, panel_k=pk, block_n=bn)
+        op = MXFP4WeightPacker(
+            k, n, panel_k=pk, block_n=bn, compact_scales=args.compact_scales
+        )
         p = torch.empty(n * k // 8, dtype=torch.int32, device="npu:0")
-        s = torch.empty(n * k // 32, dtype=torch.float16, device="npu:0")
+        s = torch.empty(
+            n * k // 32,
+            dtype=torch.uint8 if args.compact_scales else torch.float16,
+            device="npu:0",
+        )
         source, exponents = (
             torch.from_numpy(np.array(codes)),
             torch.from_numpy(np.array(scales)),
         )
         expected_p, expected_s = pack_experts(
-            [(codes, scales)], k=k, n=n, count=1, panel_k=pk, block_n=bn
+            [(codes, scales)],
+            k=k,
+            n=n,
+            count=1,
+            panel_k=pk,
+            block_n=bn,
+            compact_scales=args.compact_scales,
         )
         times = []
         for repeat in range(4):
@@ -67,9 +79,9 @@ def main(args):
         (288, 5120, 288, 128),
     ):
         codes = rng.integers(0, 256, (n, k // 2), dtype=np.uint8)
-        scales = (np.arange(n * k // 32).reshape(n, k // 32) % 40 + 104).astype(
-            np.uint8
-        )
+        scales = (
+            np.arange(n * k // 32).reshape(n, k // 32) % 40 + 104
+        ).astype(np.uint8)
         check(codes, scales, k, n, pk, bn, "synthetic-all-nibbles-and-exponents")
     if args.checkpoint:
         for expert in (0, 383):
@@ -100,4 +112,5 @@ if __name__ == "__main__":
     p.add_argument("--physical", type=int, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--checkpoint")
+    p.add_argument("--compact-scales", action="store_true")
     main(p.parse_args())

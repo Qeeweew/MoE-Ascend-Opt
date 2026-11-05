@@ -19,8 +19,9 @@ def run(command, log, deadline):
         text=True,
         start_new_session=True,
     )
+    timeout = max(0.01, deadline - time.monotonic())
     try:
-        output, _ = process.communicate(timeout=max(0.01, deadline - time.monotonic()))
+        output, _ = process.communicate(timeout=timeout)
     except BaseException as error:
         try:
             os.killpg(process.pid, signal.SIGKILL)
@@ -30,7 +31,7 @@ def run(command, log, deadline):
         log.write_text(output)
         if isinstance(error, subprocess.TimeoutExpired):
             raise TimeoutError(
-                f"operator build exceeded {MAX_BUILD_SECONDS}s: {log}"
+                f"operator build exceeded {timeout:.0f}s: {log}"
             ) from None
         raise
     log.write_text(output)

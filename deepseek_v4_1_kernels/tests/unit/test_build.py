@@ -24,6 +24,8 @@ foreach(component IN LISTS DSV41_COMPONENTS)
   list(APPEND sources "native/${component}.cpp")
 endforeach()
 add_library(dsv41_kernels SHARED ${sources})
+target_compile_definitions(dsv41_kernels PRIVATE
+  DSV41_MXFP4_FP16_SCALES=$<BOOL:${DSV41_MXFP4_FP16_SCALES}>)
 """)
     probe = tmp_path / "probe.cpp"
     probe.write_text("""#include <dlfcn.h>
@@ -79,6 +81,27 @@ def test_partial_build_refreshes_other_header_dependents(project):
         "example",
         "second",
     ]
+
+
+def test_reference_feature_is_explicit_and_resets_cached_cmake_option(project):
+    native, output, probe = project
+    (native / "example.cpp").write_text(
+        'extern "C" int value() { return DSV41_MXFP4_FP16_SCALES; }\n'
+    )
+    libraries = []
+    for enabled in (False, True, False):
+        # The last build omits the option, checking the default against a
+        # previously enabled CMake cache and published manifest.
+        kwargs = {"mxfp4_fp16_scales": True} if enabled else {}
+        build.build_native(output, components=["example"], **kwargs)
+        library = (output / build.LIBRARY).resolve()
+        libraries.append(library)
+        assert value(probe, library) == int(enabled)
+        manifest = json.loads((output / "manifest.json").read_text())
+        assert manifest["features"]["mxfp4_fp16_scales"] == enabled
+    assert libraries[0] != libraries[1]
+    assert value(probe, libraries[1]) == 1
+    assert value(probe, libraries[0]) == 0
 
 
 @pytest.mark.parametrize("failure", ["compile", "link"])

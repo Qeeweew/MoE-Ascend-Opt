@@ -86,6 +86,9 @@ class Contracts(unittest.TestCase):
             validate_options(parallel)
             parallel.enable_encoder_swa_bounded_replay = True
             validate_options(parallel)
+            parallel.attn_dp_size = 8
+            validate_options(parallel)
+            parallel.attn_dp_size = 4
             for name, value in (("attn_dp_size", 2), ("ep_size", 4),
                                 ("moe_a2a_backend", "deepep")):
                 invalid = copy.copy(parallel)

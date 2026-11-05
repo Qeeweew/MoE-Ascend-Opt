@@ -8,10 +8,13 @@
 2026-10-27 下一步专项见 [CED 与 bounded replay 实施方案](../docs/design/deepseek_v41_prefill_optimizations.md)。
 CED已接通NPU eager prefill；单卡CPU卸载入口默认同时开启CED与encoder replay。
 单卡CPU卸载路径已实现请求私有BF16 SWA与合并encoder replay；局部数值、Graph及真实
-batch/缓存分配器回归通过，完整服务验收见部署文档。多卡Attention DP4/TP2 + MoE EP8
+batch/缓存分配器回归通过，完整服务验收见部署文档。多卡Attention DP8/TP1（保留DP4/TP2）+ MoE EP8
 已接入CED与请求私有SWA、合并encoder replay；全局无晚层工作的chunk跳过后19层，
 晚层设备元数据提前上传、RoPE按尾窗复用，prefill保持eager。通信几何、AST融合引用与验收合同见
 [多卡方案](../docs/design/deepseek_v41_dp4_bounded_replay.md)。
+resident MXFP4 grouped GEMM已改用统一8-bit scale：主模型/draft均为FP16高字节交错布局，
+符号标记与精确缩放保留subnormal；EP8每卡常驻scale减少2.026978 GiB，
+有限Graph性能对照及DP8服务验收见[八卡部署](../docs/deepseek_v41_dp8_tp8.md)。
 NPU流式MXFP4 prefill已实现并通过独立验证，激活留NPU、只传活跃专家，默认行数阈值8192；
 单字节scale和4bit权重保留CPU压缩格式，所有层共享有界workspace。
 pinned ring已绑定物理NPU对应NUMA并验证页归属；CPU worker将压缩panel在普通内存中重排后

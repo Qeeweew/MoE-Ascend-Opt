@@ -36,8 +36,7 @@ def late_layer_dp_counts(fb, local_rows):
     p = get_parallel()
     mode = getattr(fb, "forward_mode", None)
     can_skip = (
-        p.attn_dp_size == 4
-        and p.attn_tp_size == 2
+        (p.attn_dp_size, p.attn_tp_size) in ((4, 2), (8, 1))
         and mode is not None
         and (
             mode.is_idle()
@@ -123,8 +122,7 @@ def prepare_balanced_tail(fb, counts):
 
     p = get_parallel()
     if (
-        p.attn_dp_size == 4
-        and p.attn_tp_size == 2
+        (p.attn_dp_size, p.attn_tp_size) in ((4, 2), (8, 1))
         and p.moe_ep_size == 8
         and len(counts) == p.attn_dp_size
         and counts[0] > 0

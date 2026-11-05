@@ -1,4 +1,4 @@
-"""Eight NPUs: isolated draft attention TP2, MoE EP8 and stable Graph replay.
+"""Eight NPUs: isolated draft attention TP1/2, MoE EP8 and stable Graph replay.
 
 Synthetic, rank-dependent expert contributions have an exact independent
 reference. No model weights are loaded and no profiler is used.
@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 
-def worker(rank, directory):
+def worker(rank, directory, dp_size):
     import torch
     import torch.distributed as dist
     import torch_npu  # noqa: F401
@@ -47,7 +47,7 @@ def worker(rank, directory):
         device="npu",
         dtype="bfloat16",
         tp_size=8,
-        attn_dp_size=4,
+        attn_dp_size=dp_size,
         ep_size=8,
         language_model_only=True,
         disable_shared_experts_fusion=True,
@@ -66,7 +66,8 @@ def worker(rank, directory):
     geometry.set_metadata(5120, torch.bfloat16, device)
     apply()
     dp = get_parallel().attn_dp_rank
-    assert dp == rank // 2
+    tp_width = 8 // dp_size
+    assert dp == rank // tp_width
     deferred = []
 
     class Experts:
@@ -106,12 +107,19 @@ def worker(rank, directory):
 
     with patch.dict(os.environ, MOE_DSV41_910B="1"):
         apply_prefill()
-    loop_globals = deepseek_v4.DeepseekV4Model._forward_layers_hc_pre_from_prev.__globals__
+    loop_globals = (
+        deepseek_v4.DeepseekV4Model._forward_layers_hc_pre_from_prev.__globals__
+    )
     assert loop_globals["late_layer_dp_counts"] is late_layer_dp_counts
     enter_late_layer_dp = loop_globals["enter_late_layer_dp"]
     exit_late_layer_dp = loop_globals["exit_late_layer_dp"]
 
-    early, merged, late = [257, 0, 4096, 129], [385, 0, 4224, 257], [140, 0, 1, 140]
+    early, merged, late = (
+        [257, 0, 4096, 129] * (dp_size // 4),
+        [385, 0, 4224, 257] * (dp_size // 4),
+        [140, 0, 1, 140] * (dp_size // 4),
+    )
+    logprobs = [1, 0, 1, 1] * (dp_size // 4)
     assert gather_dp_rows(merged[dp]) == merged
     gpu_early = torch.tensor(early, dtype=torch.int64, device=device)
     fb = SimpleNamespace(
@@ -120,34 +128,39 @@ def worker(rank, directory):
         global_num_tokens_cpu=early,
         global_num_tokens_gpu=gpu_early.clone(),
         global_num_tokens_padded_cpu=early,
-        global_num_tokens_for_logprob_cpu=[1, 0, 1, 1],
-        global_num_tokens_for_logprob_gpu=torch.tensor([1, 0, 1, 1], device=device),
+        global_num_tokens_for_logprob_cpu=logprobs,
+        global_num_tokens_for_logprob_gpu=torch.tensor(logprobs, device=device),
         global_dp_buffer_len=sum(early),
         dp_padding_mode=DpPaddingMode.SUM_LEN,
-        dp_local_start_pos=None, dp_local_num_tokens=None,
+        dp_local_start_pos=None,
+        dp_local_num_tokens=None,
         global_num_token_non_padded=None,
         global_num_token_non_padded_cpu=merged[dp],
         num_token_non_padded=None,
     )
-    prepare_replay_dp(fb, SimpleNamespace(token_to_kv_pool=SimpleNamespace(request_window=True)))
+    prepare_replay_dp(
+        fb, SimpleNamespace(token_to_kv_pool=SimpleNamespace(request_window=True))
+    )
     assert fb.global_num_tokens_cpu == merged
     assert fb.global_num_tokens_gpu.tolist() == merged
-    assert fb.global_num_tokens_for_logprob_cpu == [1, 0, 1, 1]
+    assert fb.global_num_tokens_for_logprob_cpu == logprobs
     assert late_layer_dp_counts(fb, late[dp]) == late
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    fb.forward_mode = ForwardMode.IDLE if dp == 1 else ForwardMode.EXTEND
+    fb.forward_mode = ForwardMode.IDLE if dp % 4 == 1 else ForwardMode.EXTEND
     fb._dsv41_ced_empty_chunk = True
     late_layer_dp_counts(fb, late[dp])
     assert fb._dsv41_ced_skip_all
     fb.forward_mode = ForwardMode.TARGET_VERIFY if dp == 2 else fb.forward_mode
     late_layer_dp_counts(fb, late[dp])
     assert not fb._dsv41_ced_skip_all
-    fb.forward_mode = ForwardMode.IDLE if dp == 1 else ForwardMode.EXTEND
+    fb.forward_mode = ForwardMode.IDLE if dp % 4 == 1 else ForwardMode.EXTEND
     fb._dsv41_ced_empty_chunk = dp != 3
     late_layer_dp_counts(fb, late[dp])
     assert not fb._dsv41_ced_skip_all
-    records.append(dict(empty_chunks_skip=True, verify_peer_veto=True, tail_peer_veto=True))
+    records.append(
+        dict(empty_chunks_skip=True, verify_peer_veto=True, tail_peer_veto=True)
+    )
     original = dict(vars(fb))
     staged = fb._dsv41_ced_dp_inputs
     saved = enter_late_layer_dp(fb, late)
@@ -170,21 +183,26 @@ def worker(rank, directory):
     exit_late_layer_dp(fb, saved)
     assert all(getattr(fb, key) is value for key, value in before.items())
     original = before
-    records.append(dict(encoder_replay_counts=True, ced_counts=True, tp2_replicas=True))
-    saved = enter_late_layer_dp(fb, [140] * 4)
+    records.append(
+        dict(encoder_replay_counts=True, ced_counts=True, attention_tp=tp_width)
+    )
+    saved = enter_late_layer_dp(fb, [140] * dp_size)
     assert fb.dp_padding_mode == DpPaddingMode.MAX_LEN
-    assert geometry.get_global_dp_buffer_len() == 560
+    assert geometry.get_global_dp_buffer_len() == 140 * dp_size
     assert geometry.get_local_dp_buffer_len() == 140
     exit_late_layer_dp(fb, saved)
     assert all(getattr(fb, key) is value for key, value in original.items())
 
     # Replica disagreement must fail on every rank before device collectives.
-    try:
-        gather_dp_rows(rank)
-    except RuntimeError as error:
-        assert "within attention TP" in str(error)
+    if tp_width > 1:
+        try:
+            gather_dp_rows(rank)
+        except RuntimeError as error:
+            assert "within attention TP" in str(error)
+        else:
+            raise AssertionError("mismatched TP replicas were accepted")
     else:
-        raise AssertionError("mismatched TP replicas were accepted")
+        assert gather_dp_rows(rank) == list(range(8))
 
     # Instantiate the real draft projection. Its weights use attention TP,
     # while the model retains full TP8 for MoE. Independent DP requests must
@@ -218,7 +236,9 @@ def worker(rank, directory):
         (5, width), rank + 1, dtype=torch.bfloat16, device=device
     )
     expected_projection = torch.full(
-        (5, 32), width * (4 * dp + 3), dtype=torch.bfloat16
+        (5, 32),
+        width * sum(range(dp * tp_width + 1, (dp + 1) * tp_width + 1)),
+        dtype=torch.bfloat16,
     )
     torch.testing.assert_close(
         projection(projection_input)[0].cpu(), expected_projection, rtol=0, atol=0
@@ -238,11 +258,11 @@ def worker(rank, directory):
         torch.testing.assert_close(
             projection_output.cpu(), expected_projection * factor, rtol=0, atol=0
         )
-    records.append(dict(draft_attention_tp2=True, independent_dp=True, graph=True))
+    records.append(dict(draft_attention_tp=tp_width, independent_dp=True, graph=True))
 
     def configure(counts, mode, stride=None):
         nonlocal source, batch, local_live, global_live
-        lengths = counts if stride is None else [stride] * 4
+        lengths = counts if stride is None else [stride] * dp_size
         n = lengths[dp]
         local_live = torch.arange(n, device=device) < counts[dp]
         global_live = torch.cat(
@@ -279,13 +299,13 @@ def worker(rank, directory):
     # Odd lengths, idle DP ranks, single active DP, large compact prefill,
     # equal-size prefill, and the all-idle case.
     for counts in (
-        [6] * 4,
-        [0, 1, 7, 2],
-        [17, 0, 0, 0],
-        [0, 0, 0, 33],
-        [8192, 0, 0, 0],
-        [2048, 2048, 2048, 2048],
-        [0] * 4,
+        [6] * dp_size,
+        [0, 1, 7, 2] * (dp_size // 4),
+        [17] + [0] * (dp_size - 1),
+        [0] * (dp_size - 1) + [33],
+        [8192] + [0] * (dp_size - 1),
+        [2048] * dp_size,
+        [0] * dp_size,
     ):
         expected = configure(counts, DpPaddingMode.SUM_LEN)
         for sp in (False, True):
@@ -307,18 +327,18 @@ def worker(rank, directory):
     # threshold or batch limit. Restore inputs because legacy TP2 gather
     # borrows input storage for its reduce-scatter.
     for rows in (2, 6, 16, 128, 140, 8192):
-        expected = configure([rows] * 4, DpPaddingMode.MAX_LEN, stride=rows)
+        expected = configure([rows] * dp_size, DpPaddingMode.MAX_LEN, stride=rows)
         for sp in (False, True):
             os.environ["MOE_DSV41_MOE_SP"] = str(int(sp))
             source.copy_((2.0 ** (dp + torch.arange(rows, device=device) % 4))[:, None])
             torch.testing.assert_close(invoke().cpu(), expected, rtol=0, atol=0)
-            assert deferred[-1] == sp
+            assert deferred[-1] == (sp if tp_width == 2 else True)
         records.append(
             dict(mode="MAX_LEN", rows=rows, eager=True, old_and_new_exact=True)
         )
 
     # Returned model outputs remain live across subsequent MoE calls.
-    expected = configure([6] * 4, DpPaddingMode.MAX_LEN, stride=6)
+    expected = configure([6] * dp_size, DpPaddingMode.MAX_LEN, stride=6)
     os.environ["MOE_DSV41_MOE_SP"] = "1"
     first = invoke()
     source.mul_(2)
@@ -330,7 +350,7 @@ def worker(rank, directory):
 
     # Replay changes real counts and poison padding, without changing the
     # captured collective sizes, addresses or host branch decisions.
-    expected = configure([6] * 4, DpPaddingMode.MAX_LEN, stride=6)
+    expected = configure([6] * dp_size, DpPaddingMode.MAX_LEN, stride=6)
     for sp in (False, True):
         os.environ["MOE_DSV41_MOE_SP"] = str(int(sp))
         stream = torch.npu.Stream()
@@ -342,7 +362,12 @@ def worker(rank, directory):
         with torch.npu.graph(graph, stream=stream):
             output = invoke()
         pointer = output.data_ptr()
-        for counts in ([6] * 4, [0, 1, 6, 3], [0] * 4, [6, 0, 0, 0]):
+        for counts in (
+            [6] * dp_size,
+            [0, 1, 6, 3] * (dp_size // 4),
+            [0] * dp_size,
+            [6] + [0] * (dp_size - 1),
+        ):
             local_live.copy_(torch.arange(6, device=device) < counts[dp])
             global_live.copy_(
                 torch.cat([torch.arange(6, device=device) < count for count in counts])
@@ -372,6 +397,7 @@ def worker(rank, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--dp", type=int, choices=(4, 8), default=4)
     args = parser.parse_args()
     physical = os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")
     assert len(physical) == len(set(physical)) == 8
@@ -379,9 +405,9 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     import torch.multiprocessing as mp
 
-    mp.spawn(worker, args=(args.output.resolve(),), nprocs=8, join=True)
+    mp.spawn(worker, args=(args.output.resolve(), args.dp), nprocs=8, join=True)
     (args.output / "result.json").write_text(json.dumps(dict(status="passed")) + "\n")
-    print("PASS: EP8 MoE-local SP, independent reference, eager and Graph", flush=True)
+    print(f"PASS: attention DP{args.dp}/TP{8 // args.dp}, EP8, independent reference, eager and Graph", flush=True)
 
 
 if __name__ == "__main__":

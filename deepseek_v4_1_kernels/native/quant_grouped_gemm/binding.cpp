@@ -7,8 +7,6 @@ extern "C" int rtGetL2CacheOffset(uint32_t device, uint64_t *offset);
 
 #define DECLARE(B) extern "C" void dsv41_quant_gmm_bm##B(const dsv41::gmm::Arguments &, int, int)
 DECLARE(16);
-DECLARE(32);
-DECLARE(64);
 DECLARE(128);
 DECLARE(256);
 #undef DECLARE
@@ -20,14 +18,14 @@ std::vector<Geometry> geometries(int64_t k, int64_t n, int64_t bm = 0) {
     TORCH_CHECK_VALUE(k > 0 && k <= INT32_MAX && n > 0 && n <= INT32_MAX,
                       "positive INT32 K/N required");
     std::vector<Geometry> result;
-    for (int v : {16, 32, 64, 128, 256}) {
+    for (int v : {16, 128, 256}) {
         if (bm && bm != v)
             continue;
         const auto g = geometry(k, n, v);
         TORCH_CHECK_VALUE(g[K], "K group32 / N block64 geometry required");
         result.push_back(g);
     }
-    TORCH_CHECK_VALUE(!result.empty(), "BM must be 0 (automatic), 16, 32, 64, 128 or 256");
+    TORCH_CHECK_VALUE(!result.empty(), "BM must be 0 (automatic), 16, 128 or 256");
     return result;
 }
 std::vector<int64_t> values(const Geometry &g) { return {g.values, g.values + Fields}; }
@@ -47,15 +45,11 @@ int64_t select(const std::vector<Geometry> &gs, int64_t rows, double mean, int64
         TORCH_CHECK(false, "complete native grouped GEMM tiling required");
     };
     mean = std::min(mean, double(bound));
-    int bm = 16;
-    for (int v : {32, 64, 128, 256})
-        if (v <= mean)
-            bm = v;
-    if (bm < 128) {
+    if (mean < 128) {
         const auto &compact = gs[index(128)];
-        if (bound > 16 && (compact[BM] * compact[BN] == 32768 || bm >= 32))
+        if (bound > 16 && (compact[BM] * compact[BN] == 32768 || mean >= 32))
             return index(128);
-        return index(bm);
+        return index(16);
     }
     const auto active =
         std::max(1.0, std::min(double(rows), std::ceil(rows / std::max(1.0, mean))));
@@ -77,14 +71,18 @@ class BoundQuantGemm : public torch::CustomClassHolder {
     Geometry geometry_;
     FastDiv32 ndiv_;
     std::array<at::Tensor, 6> tensors_;
-    int cores_, metadata_, int4_;
+    int cores_, metadata_;
+    WeightEncoding encoding_;
     uint64_t alias_;
 
   public:
     BoundQuantGemm(Geometry geometry, std::array<at::Tensor, 6> tensors, int cores, bool metadata,
                    bool int4, uint64_t alias)
         : geometry_(geometry), ndiv_(make_divisor(geometry[N] / geometry[BN])),
-          tensors_(std::move(tensors)), cores_(cores), metadata_(metadata), int4_(int4),
+          tensors_(std::move(tensors)), cores_(cores), metadata_(metadata),
+          encoding_(int4 ? WeightEncoding::Int4Fp16
+                    : tensors_[2].scalar_type() == at::kByte ? WeightEncoding::Mxfp4Byte
+                                                            : WeightEncoding::Mxfp4Fp16),
           alias_(alias) {}
     at::Tensor workspace() const { return tensors_[5]; }
     int64_t block_m() const { return geometry_[BM]; }
@@ -111,15 +109,13 @@ class BoundQuantGemm : public torch::CustomClassHolder {
                        int(geometry_[STEP_K]),
                        int(tensors_[1].size(0)),
                        bool(metadata_),
-                       bool(int4_),
+                       encoding_,
                        ndiv_};
 #define CASE(B)                                                                                    \
     case B:                                                                                        \
         return dsv41_quant_gmm_bm##B(args, geometry_[BN], geometry_[PACK_N])
         switch (geometry_[BM]) {
             CASE(16);
-            CASE(32);
-            CASE(64);
             CASE(128);
             CASE(256);
         }
@@ -167,7 +163,17 @@ class QuantGemm : public torch::CustomClassHolder {
         const auto experts = packed.size(0), rows = x.size(0);
         check(x, at::kHalf, device_, {rows, g[K]});
         check(packed, at::kInt, device_, {experts, g[K] * g[N] / 8});
-        check(scales, at::kHalf, device_, {experts, g[K] * g[N] / 32});
+        if (int4_) {
+            TORCH_CHECK_VALUE(scales.scalar_type() == at::kHalf, "INT4 requires FP16 scales");
+        } else {
+            TORCH_CHECK_VALUE(scales.scalar_type() != at::kHalf || Mxfp4Fp16Scales,
+                              "MXFP4 FP16 scales are disabled; use byte scales or rebuild with "
+                              "--enable-mxfp4-fp16-scales for reference comparisons");
+            TORCH_CHECK_VALUE(scales.scalar_type() == at::kByte ||
+                                  (Mxfp4Fp16Scales && scales.scalar_type() == at::kHalf),
+                              "MXFP4 requires preprocessed uint8 scales");
+        }
+        check(scales, scales.scalar_type(), device_, {experts, g[K] * g[N] / 32});
         check(out, at::kHalf, device_, {rows, g[N]});
         check(routing, at::kLong, device_);
         TORCH_CHECK(routing.dim() == 1 &&
@@ -204,6 +210,7 @@ class QuantGemm : public torch::CustomClassHolder {
 };
 } // namespace
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
+    m.def("quant_gmm_mxfp4_fp16_scales() -> bool", [] { return Mxfp4Fp16Scales; });
     m.def("quant_gmm_geometry(int k, int n, int bm) -> int[]", &geometry_config);
     m.def("quant_gmm_select(int k, int n, int rows, float mean, int bound, int cores) -> int",
           &select_config);

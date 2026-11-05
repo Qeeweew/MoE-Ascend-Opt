@@ -7,6 +7,26 @@ from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import mean_row_policy, native
 from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import fixture, weight
 
 
+@pytest.mark.parametrize(
+    "k,n,pk,bn", [(1280, 64, 256, 64), (288, 128, 288, 128), (960, 64, 160, 64)]
+)
+def test_unified_scale_bytes_restore_all_fp16_powers(k, n, pk, bn):
+    codes = np.full((n, k // 2), 0x11, dtype=np.uint8)
+    exponents = (104 + np.arange(n * k // 32) % 40).astype(np.uint8).reshape(n, k // 32)
+    arguments = dict(n=n, k=k, count=1, panel_k=pk, block_n=bn)
+    p, reference = pack_experts([(codes, exponents)], **arguments)
+    packed, scales = pack_experts([(codes, exponents)], compact_scales=True, **arguments)
+    np.testing.assert_array_equal(packed, p)
+    assert scales.dtype == np.uint8 and scales.nbytes * 2 == reference.nbytes
+    # Decode via numerical FP16 scaling, independent of the exponent formula
+    # in the startup converter. Compare every bit, including all subnormals.
+    high = scales.reshape(-1, 16, 2).transpose(0, 2, 1).reshape(scales.shape)
+    tagged = (high.astype(np.uint16) << 8).view(np.float16).astype(np.float64)
+    restored = np.where(tagged < 0, -tagged / 1024, tagged).astype(np.float16)
+    np.testing.assert_array_equal(restored.view(np.uint16), reference.view(np.uint16))
+    assert np.isfinite(restored).all() and (restored > 0).all()
+
+
 def unpack(words, scales, n, k, pk, block_n=None):
     block_n = (128 if n % 128 == 0 else 64) if block_n is None else block_n
     # Decode the public address formula and signed ranks with an independent LUT.

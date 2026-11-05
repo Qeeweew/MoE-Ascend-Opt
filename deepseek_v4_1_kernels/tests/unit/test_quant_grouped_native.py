@@ -50,12 +50,90 @@ int main() {
     subprocess.run([str(binary)], check=True)
 
 
+def test_pruned_variants_cover_unchanged_tiling_and_have_reachable_witnesses(tmp_path):
+    header = Path(__file__).resolve().parents[2] / "native/quant_grouped_gemm/tiling.h"
+    source = tmp_path / "reachability.cpp"
+    source.write_text(
+        f'#include "{header}"\n'
+        + r"""
+#include <climits>
+#include <set>
+#include <tuple>
+#include <vector>
+using namespace dsv41::gmm;
+
+// Frozen pre-pruning host policy, independent of the reachability proof.
+Geometry previous(int k, int n, int bm) {
+    Geometry best{};
+    int width = n % 128 == 0 ? 128 : 64;
+    int pk = k <= 320 ? k : gcd(k, width == 64 ? 512 : 256);
+    int bn = width == 128 && n % 256 == 0 ? 256 : width;
+    if (bm >= 128) {
+        bn = width;
+        for (int v = width; v <= 256; v += width)
+            if (n % v == 0 && bm * v <= 32768) bn = v;
+    }
+    bool split_n = (bn / width) % 2 == 0;
+    for (int sk = 32; sk <= 1024; sk += 32) {
+        if (k % sk || !(pk % sk == 0 || (bm == 16 && !split_n && sk == 2 * pk)))
+            continue;
+        auto g = tile_geometry(bm, bn, width, sk, k > sk);
+        if (!g[STEP_K]) continue;
+        g[K] = k; g[N] = n; g[PANEL_K] = pk;
+        best = g;
+    }
+    return best;
+}
+
+static_assert(reachable_variant(16, 64, 64, 1024, true));
+static_assert(!reachable_variant(16, 64, 64, 96, true));
+static_assert(!reachable_variant(256, 256, 128, 32, false));
+int main() {
+    using Key = std::tuple<int,int,int,int,bool>;
+    std::set<Key> compiled, observed;
+    for (int bm : {16,128,256})
+        for (int bn : {64,128,192,256}) for (int width : {64,128})
+            for (int sk = 32; sk <= 1024; sk += 32) for (bool long_k : {false,true})
+                if (reachable_variant(bm,bn,width,sk,long_k))
+                    compiled.emplace(bm,bn,width,sk,long_k);
+    std::vector<int> ks, ns;
+    // Exhaustive small dimensions cross all panel/step choices and N residues.
+    for (int k = 32; k <= 8192; k += 32) ks.push_back(k);
+    for (int n = 64; n <= 768; n += 64) ns.push_back(n);
+    // Include the full INT32 boundary and random dimensions far beyond the
+    // finite witness range; pruning must never become a matrix-size limit.
+    for (int i = 0; i < 32; ++i) ks.push_back(INT_MAX / 32 * 32 - i * 32);
+    for (int i = 0; i < 12; ++i) ns.push_back(INT_MAX / 64 * 64 - i * 64);
+    uint64_t state = 29;
+    for (int i = 0; i < 256; ++i) {
+        state = state * 6364136223846793005ull + 1;
+        ks.push_back(int(state % (INT_MAX / 32) + 1) * 32);
+    }
+    for (int bm : {16,128,256}) for (int k : ks) for (int n : ns) {
+        auto g = geometry(k,n,bm), old = previous(k,n,bm);
+        for (int i = 0; i < Fields; ++i)
+            if (g.values[i] != old.values[i]) return 1;
+        Key key{bm,int(g[BN]),int(g[PACK_N]),int(g[STEP_K]),k > g[STEP_K]};
+        if (!g[STEP_K] || !compiled.count(key)) return 2;
+        observed.insert(key);
+    }
+    return compiled == observed ? 0 : 3;
+}
+"""
+    )
+    binary = tmp_path / "reachability"
+    subprocess.run(
+        ["g++", "-std=c++17", "-O2", str(source), "-o", str(binary)], check=True
+    )
+    subprocess.run([str(binary)], check=True)
+
+
 @pytest.mark.parametrize(
     "k,n", [(5120, 4608), (2304, 5120), (5120, 576), (288, 5120), (512, 256)]
 )
 def test_native_geometries_fit_real_arch22_budgets(k, n):
     previous_pack = None
-    for bm in (16, 32, 64, 128, 256):
+    for bm in (16, 128, 256):
         p = geometry(k, n, block_m=bm)
         pk, sk, bn, ck = [p[key] for key in ("PANEL_K", "STEP_K", "BN", "CK")]
         assert previous_pack in (None, pk)
@@ -86,7 +164,10 @@ def test_joined_compute_panel_preserves_storage_and_fits_l1():
         512,
         1024,
     )
-    for k, n, bm in ((0, 64, 16), (48, 64, 16), (32, 96, 16), (32, 64, 17)):
+    for k, n, bm in (
+        (0, 64, 16), (48, 64, 16), (32, 96, 16), (32, 64, 17),
+        (32, 64, 32), (32, 64, 64),
+    ):
         with pytest.raises(ValueError):
             geometry(k, n, block_m=bm)
 
@@ -108,7 +189,7 @@ def test_odd_group32_k_split_counts_shared_scale_reads():
     ],
 )
 def test_generic_policy_preserves_storage_and_resource_limits(k, n):
-    for bm in (16, 32, 64, 128, 256):
+    for bm in (16, 128, 256):
         p = geometry(k, n, block_m=bm)
         assert n % p["BN"] == 0
         assert p["BN"] % p["PACK_N"] == 0
@@ -140,6 +221,35 @@ def test_row_bounds_select_fixed_gemv_or_compact_m_without_route_scan():
             select_geometry(5120, 4608, rows=4096, mean=mean, bound=bound, cores=20)
 
 
+def test_removing_unused_bms_preserves_automatic_selection():
+    for k, n in ((5120, 576), (288, 5120), (5120, 4608), (2304, 5120), (224, 320)):
+        gs = {bm: geometry(k, n, block_m=bm) for bm in (16, 128, 256)}
+        for rows in (4096, 393216):
+            for mean in (0, 1, 16, 17, 31, 32, 63, 64, 127, 128, 129, 255, 256, 512):
+                for bound in (16, 31, 32, 128, rows):
+                    clipped = min(mean, bound)
+                    # Frozen five-BM policy: 32/64 always redirected to 128.
+                    bm = max(v for v in (16, 32, 64, 128, 256) if v <= max(16, clipped))
+                    if bm < 128:
+                        wide = gs[128]["BM"] * gs[128]["BN"] == 32768
+                        expected = 128 if bound > 16 and (wide or bm >= 32) else bm
+                    else:
+                        active = max(1, min(rows, math.ceil(rows / max(1, clipped))))
+
+                        def work(bm):
+                            g = gs[bm]
+                            tiles = active * math.ceil(clipped / bm) * (n / g["BN"])
+                            cube = bm * g["BN"] * k / 4096
+                            operands = k * (bm + g["BN"]) / 64
+                            orientation = bm if active <= 20 or 2 * k > n else g["BN"]
+                            return math.ceil(tiles / 20) * max(cube, operands), -orientation
+
+                        expected = min((128, 256), key=work)
+                    assert select_geometry(
+                        k, n, rows=rows, mean=mean, bound=bound, cores=20
+                    )["BM"] == expected
+
+
 @pytest.mark.parametrize("k", [512, 2048])
 def test_low_expert_occupancy_reuses_panels_without_changing_storage(k):
     short = select_geometry(k, 8192, rows=256, mean=256, bound=256, cores=20)
@@ -151,31 +261,46 @@ def test_low_expert_occupancy_reuses_panels_without_changing_storage(k):
     )
 
 
-def test_profiler_local_indices_cannot_mix_weight_formats(tmp_path):
+@pytest.mark.parametrize("encoding", ["legacy", "e8m0", "fp16_high", "fp16", "demangled"])
+def test_profiler_local_indices_cannot_mix_weight_formats(tmp_path, encoding):
     # Each kernel numbers its own samples from zero. Deliberately interleave
     # formats in the application and give their device durations distinct values.
     workload, profile = tmp_path / "workload", tmp_path / "profile"
     workload.mkdir()
     records = []
+    mx_name = "quant_grouped_gemmILi128ELi256ELi128ELi256ELb1ELb0ELi1EE"
+    int_name = "quant_grouped_gemmILi128ELi128ELi128ELi128ELb0ELb1ELi0EE"
+    if encoding == "demangled":
+        mx_name = "quant_grouped_gemm<128, 256, 128, 256, false, dsv41::gmm::WeightEncoding::Mxfp4E8M0, 1>"
+        int_name = "quant_grouped_gemm<128, 256, 128, 256, true, dsv41::gmm::WeightEncoding::Int4Fp16, 1>"
+    elif encoding != "legacy":
+        value = {"e8m0": 1, "fp16_high": 2, "fp16": 3}[encoding]
+        mx_name = f"quant_grouped_gemmILi128ELi256ELi128ELi256ELb0ELN5dsv413gmm14WeightEncodingE{value}ELi1EE"
+        int_name = "quant_grouped_gemmILi128ELi128ELi128ELi128ELb1ELN5dsv413gmm14WeightEncodingE0ELi0EE"
     for backend, fmt, us, name in [
         (
             "native",
             "mxfp4",
             10,
-            "quant_grouped_gemmILi128ELi256ELi128ELi256ELb1ELb0ELi1EE",
+            mx_name,
         ),
         ("ascendflow", "int4", 40, "int4_grouped_gemm"),
         (
             "native",
             "int4",
             20,
-            "quant_grouped_gemmILi128ELi128ELi128ELi128ELb0ELb1ELi0EE",
+            int_name,
         ),
         ("ascendflow", "mxfp4", 30, "mxfp4_grouped_gemm"),
     ]:
         path = profile / name / "0" / "OpBasicInfo.csv"
         path.parent.mkdir(parents=True)
-        path.write_text(f"Op Name,Task Duration(us)\n{name},{us}\n")
+        import csv
+
+        with path.open("w") as file:
+            writer = csv.writer(file)
+            writer.writerow(["Op Name", "Task Duration(us)"])
+            writer.writerow([name, us])
         records.append(
             dict(
                 backend=backend,
