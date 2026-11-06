@@ -138,6 +138,9 @@ Graph合计约1.147–1.149 GiB。两组均已压缩scale，
 启动见[八卡部署](deepseek_v41_dp8_tp8.md)，分别设置 `DSV41_ATTN_DP_SIZE=4` 和 `8`；
 两次均显式绑定物理卡并使用 `--random-seed 171164994`。顺序为先DP4后DP8，
 没有跨拓扑交替重复启动；这是本轮固定负载对照的限制。
+复现本报告须显式设 `DSV41_PREFILL_CHUNK_SIZE=16384`、
+`MOE_DSV41_MOE_SCRATCH_REUSE=0` 与 `MOE_DSV41_MOE_COMPACT_PREFILL=0`；
+当前默认已启用激活复用/本地路由缩容，并调整了DP8 chunk，不能直接混用两轮结果。
 
 ```bash
 # 两种拓扑分别启动、预热后运行；OUTPUT_DIR指向各自独立结果目录。

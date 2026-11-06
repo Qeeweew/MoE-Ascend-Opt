@@ -55,6 +55,9 @@ if [[ "${DSV41_ENABLE_DSPARK}" == 1 ]]; then
     DSV41_SPECULATIVE_ARGS+=(--enable-dp-lm-head)
     if [[ "${DSV41_MOE_EP_SIZE}" == 8 ]]; then
         DSV41_LOCAL_PREFILL=2048
+        if [[ "${DSV41_ATTN_DP_SIZE}" == 8 ]]; then
+            DSV41_LOCAL_PREFILL=4096
+        fi
     fi
 fi
 DSV41_KV_CAP_ARGS=()

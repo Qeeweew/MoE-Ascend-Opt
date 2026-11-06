@@ -102,23 +102,32 @@ class NativeGroupedGemm:
         out,
         max_expert_rows=None,
         mean_expert_rows=None,
+        tiling_rows=None,
         workspace=None,
     ):
         import math
+
         import torch
+
         from deepseek_v4_1_kernels.runtime.native import (
-            check_tensor, load_library, require_disjoint,
+            check_tensor,
+            load_library,
+            require_disjoint,
         )
 
         if packed.shape[0] != self.experts:
             raise ValueError("expert count differs from the operator")
         rows = x.shape[0]
+        # Allocation capacity and the caller's established tiling budget need
+        # not match after eager EP compaction. This hint never changes access
+        # bounds, input/output shapes, or the device routing metadata.
+        budget = rows if tiling_rows is None else tiling_rows
         bound = rows if max_expert_rows is None else max_expert_rows
         mean = rows / self.experts if mean_expert_rows is None else mean_expert_rows
-        if not 0 <= bound <= rows or not math.isfinite(mean) or mean < 0:
+        if not 0 <= bound <= rows <= budget or not math.isfinite(mean) or mean < 0:
             raise ValueError("valid host-known expert row bounds required")
         params = (
-            select_geometry(self.k, self.n, rows=rows, mean=mean, bound=bound, cores=self.cores)
+            select_geometry(self.k, self.n, rows=budget, mean=mean, bound=bound, cores=self.cores)
             if self.adaptive else self.params
         )
         bm = params["BM"]

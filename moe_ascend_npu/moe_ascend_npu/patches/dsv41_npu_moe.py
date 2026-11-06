@@ -66,23 +66,47 @@ class ExpertScratch:
     """Serial layers share intermediate activations on one execution stream.
 
     Graphs keep their old generation when an eager prefill grows the arena.
-    Gathered input and down output share storage: GEMM1 has finished reading
-    the former before GEMM2 writes the latter on the same stream. The combined
-    model output remains independently allocated by the caller. A fourfold
-    decrease releases an eager arena: a large DP prefill must not leave its
-    unused route capacity resident during subsequent single-request work.
+    Flat views reuse the dead input for activation and the dead gate/up region
+    for down output. Every individual kernel still has disjoint input/output.
+    Inverse indices retain the original route-slot capacity even when expert
+    activations use only this rank's compact rows. A fourfold global route-slot
+    budget decrease releases an eager arena; local routing skew within that
+    budget keeps the high-water capacity and does not invalidate bindings.
     """
 
-    def __init__(self, device, hidden, width):
+    def __init__(self, device, hidden, width, *, reuse=None):
         self.device, self.hidden, self.width = device, hidden, width
-        self.capacity, self.buffers, self.retired = 0, None, []
+        self.reuse = (
+            os.environ.get("MOE_DSV41_MOE_SCRATCH_REUSE", "1") != "0"
+            if reuse is None
+            else reuse
+        )
+        self.shrink_by_slots = os.environ.get("MOE_DSV41_MOE_STABLE_ARENA", "1") != "0"
+        self.capacity, self.slot_capacity, self.buffers, self.retired = 0, 0, None, []
         self.bindings, self.graph_bindings, self.retired_bindings = {}, {}, []
         self.captured = False
 
-    def get(self, rows):
+    def get(self, rows, *, slots=None):
+        slots = rows if slots is None else slots
+        if not 0 <= rows <= slots:
+            raise ValueError("expert rows must fit the original route slot capacity")
         capturing = torch.npu.is_current_stream_capturing()
-        shrink = not capturing and not self.captured and 0 < rows * 4 <= self.capacity
-        if rows > self.capacity or shrink:
+        shrink_rows, shrink_capacity = (
+            (slots, self.slot_capacity)
+            if self.shrink_by_slots
+            else (rows, self.capacity)
+        )
+        shrink = (
+            not capturing
+            and not self.captured
+            and 0 < shrink_rows * 4 <= shrink_capacity
+        )
+        if (
+            self.buffers is None
+            or rows > self.capacity
+            or slots > self.slot_capacity
+            or shrink
+        ):
             if capturing:
                 raise RuntimeError("warm resident expert scratch before Graph capture")
             # Large prefill arenas occupy several GiB. Retire only Graph-owned
@@ -92,26 +116,59 @@ class ExpertScratch:
                 self.retired.append(self.buffers)
                 self.retired_bindings.append(self.graph_bindings)
             self.bindings, self.graph_bindings = {}, {}
-            self.buffers, self.capacity, self.captured = None, 0, False
+            self.buffers = None
+            self.capacity = self.slot_capacity = 0
+            self.captured = False
             capacity = rows
-            buffers = tuple(
-                torch.empty(shape, dtype=dtype, device=self.device)
-                for shape, dtype in (
-                    ((capacity, self.hidden), torch.float16),
-                    ((capacity,), torch.int64),
-                    ((capacity, 2 * self.width), torch.float16),
-                    ((capacity, self.width), torch.float16),
+            if self.reuse:
+                h, i = capacity * self.hidden, capacity * self.width
+                start = max(h, i)
+                storage = torch.empty(
+                    (start + 2 * i,), dtype=torch.float16, device=self.device
                 )
-            )
-            buffers += (buffers[0],)
-            self.capacity, self.buffers = capacity, buffers
+                sorted_x = storage[:h].view(capacity, self.hidden)
+                gate_up = storage[start : start + 2 * i].view(capacity, 2 * self.width)
+                activated = storage[:i].view(capacity, self.width)
+                values = storage[i : i + h].view(capacity, self.hidden)
+            else:
+                sorted_x, gate_up, activated = (
+                    torch.empty(shape, dtype=torch.float16, device=self.device)
+                    for shape in (
+                        (capacity, self.hidden),
+                        (capacity, 2 * self.width),
+                        (capacity, self.width),
+                    )
+                )
+                values = sorted_x
+            inverse = torch.empty((slots,), dtype=torch.int64, device=self.device)
+            buffers = (sorted_x, inverse, gate_up, activated, values)
+            self.capacity, self.slot_capacity, self.buffers = capacity, slots, buffers
         self.captured |= capturing
-        return tuple(value[:rows] for value in self.buffers)
+        return tuple(
+            value[: slots if index == 1 else rows]
+            for index, value in enumerate(self.buffers)
+        )
 
 
 @cache
 def expert_scratch(device, stream, hidden, width):
     return ExpertScratch(device, hidden, width)
+
+
+def compact_prefill(batch):
+    """Include idle/decode EP peers participating in a global eager prefill."""
+    return (
+        batch is not None
+        and os.environ.get("MOE_DSV41_MOE_COMPACT_PREFILL", "1") != "0"
+        and not torch.npu.is_current_stream_capturing()
+        and (
+            batch.is_extend_in_batch
+            or (
+                batch.forward_mode.is_extend_without_speculative()
+                and not batch.forward_mode.is_cuda_graph()
+            )
+        )
+    )
 
 
 @cache
@@ -151,6 +208,11 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
         self.global_i = attrs["moe_intermediate_size"]
         self.rank, self.tp = layer.moe_tp_rank, layer.moe_tp_size
         self.ep = layer.moe_ep_size
+        self.no_sync_tokens = int(
+            os.environ.get("MOE_DSV41_MOE_NO_SYNC_TOKENS", "4096")
+        )
+        if self.no_sync_tokens < 0:
+            raise ValueError("MoE no-sync token budget must be nonnegative")
         self.first_expert = layer._expert_storage_rank * self.e
         if layer._num_global_routed != self.e * self.ep:
             raise ValueError("resident EP requires contiguous equal expert shards")
@@ -316,7 +378,7 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
     def apply(self, layer, dispatch_output):
         raise RuntimeError("resident MXFP4 uses the V4.1 native routing entry")
 
-    def routed(self, x, routing):
+    def routed(self, x, routing, *, compact=False):
         if x.shape[0] == 0:
             return torch.empty_like(x)
         from deepseek_v4_1_kernels.ops.moe_routes import MoERoutes
@@ -325,13 +387,35 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
             self.routes = MoERoutes(device=x.device)
         if self.ep > 1:
             routing = self.routes.partition(routing, self.first_expert, self.e)
-        rows = routing.ids.numel()
+        slots = routing.ids.numel()
+        # Only eager prefill opts in: Graph warmup/capture keeps conservative,
+        # stable capacities and never reads a device scalar back to the CPU.
+        capturing = torch.npu.is_current_stream_capturing()
+        compact = compact and self.ep > 1 and not capturing
         arena = expert_scratch(
             x.device, torch.npu.current_stream(x.device).npu_stream, self.h, self.i
         )
-        sorted_x, inverse, gate_up, activated, values = arena.get(rows)
+        # kB is a proven upper bound even for a completely skewed EP rank.
+        # Reuse an already sufficient arena, or spend a bounded amount for a
+        # small global batch. Neither case needs the device's exact local L.
+        no_sync_tokens = getattr(self, "no_sync_tokens", 0)
+        bounded = (
+            compact
+            and no_sync_tokens > 0
+            and (x.shape[0] <= no_sync_tokens or arena.capacity >= slots)
+        )
+        rows = int(routing.metadata[1].item()) if compact and not bounded else slots
+        if not 0 <= rows <= slots:
+            raise ValueError("invalid compact local expert row count")
+        sorted_x, inverse, gate_up, activated, values = arena.get(rows, slots=slots)
+        if not rows:
+            return self.routes.combine(values, inverse, routing)
+        bound = min(x.shape[0], rows)
+        mean = slots / (self.e * self.ep)
         self.routes.gather(x, routing, out=sorted_x, inverse=inverse)
-        bound, mean = x.shape[0], rows / (self.e * self.ep)
+        # Compaction changes capacity, not the established global-budget tiling
+        # policy. Local means can cross a BM threshold at each layer and cause
+        # substantially more weight decoding on the hot experts.
         key = (routing.metadata.data_ptr(), rows, bound, mean)
         previous_key, invoke = arena.bindings.get(self.local_experts, (None, None))
         if previous_key != key:
@@ -343,6 +427,7 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
                 out=values,
                 max_expert_rows=bound,
                 mean_expert_rows=mean,
+                tiling_rows=slots,
             )
             # Router metadata can be newly allocated in eager execution. Keep
             # only this layer's latest binding; captured bindings live with the
@@ -440,7 +525,11 @@ def apply():
             image_mask=image_mask,
             **dp_args,
         )
-        routed = method.routed(hidden_states, routing)
+        routed = method.routed(
+            hidden_states,
+            routing,
+            compact=compact_prefill(forward_batch),
+        )
         shared = (
             self._forward_shared_experts(hidden_states, gemm_output_zero_allocator)
             if (

@@ -156,6 +156,9 @@ with torch.npu.graph(graph, stream=stream):
 每个计算块按执行 stream 复用稳定 workspace；在执行调用的 stream 上绑定并预热，
 再进行 Graph 捕获。预绑定调用持有 Tensor，热循环启动一次 mixed kernel。
 Graph 中可原地修改 A/P/S/路由。
+`bind(..., tiling_rows=global_route_slots)` 可让紧凑 EP 缓冲沿用调用方原有的选块预算；
+该提示须不小于实际激活容量，只影响 host tiling，输入/输出 shape 与设备访问范围仍按
+实际容量和路由 metadata 校验。`max_expert_rows` 仍不得超过实际分配行数。
 
 ## DS V4.1 接入
 
@@ -163,22 +166,41 @@ Graph 中可原地修改 A/P/S/路由。
 checkpoint loader 直接写最终 v2 压缩权重，无二次格式转换。BF16 模型边界、FP32
 clipped SiLU（limit=10）、独立 BF16 shared experts 和 TP/EP 通信合同不变。
 
-中间激活沿用串行层共享 arena，gather 输入与 down 输出复用存储。每层只缓存最新
-预绑定调用，避免 eager Router 新分配的 metadata 累积；Graph 绑定随 arena generation
+中间激活使用串行层共享的 flat arena：激活覆盖已读完的 gather 输入，down 输出覆盖
+已消费的 gate/up 及旧输入区间；每个 kernel 自身的读写区间保持不重叠。
+容量为 `R*(max(H,I)+2I)` 个 FP16 元素，inverse 独立保存完整 `B*topk` 槽。
+eager EP prefill 在需要时读取准确本地路由行数 L，按 L 准备大激活；idle/decode EP peer 若参与
+全局 prefill，也使用同一策略。全局token数不超过`MOE_DSV41_MOE_NO_SYNC_TOKENS`
+（默认4096），或现有arena已能覆盖最坏`kB`时，直接使用保守容量，跳过计数读回。
+预算设0恢复逐层准确计数；该预算不是kernel的batch上限。decode/verify Graph 的预热和捕获继续采用保守容量，
+不在捕获或 replay 中读取主机计数。
+
+`MOE_DSV41_MOE_SCRATCH_REUSE=0` 与 `MOE_DSV41_MOE_COMPACT_PREFILL=0` 可分别
+关闭以上两项作独立对照，默认均开启；关闭缩容时仍按全局 route-slot 容量分配。
+gather/combine 接受较小的连续 FP16 激活，但调用方须保证 metadata 有效前缀和所有
+非负专家 slot 的 inverse 均落在实际容量内，不以截断方式处理溢出。
+实现与显存验收见[DP8/EP8 显存方案](../../docs/design/deepseek_v41_ep8_moe_memory.md)。
+
+每层只缓存最新预绑定调用，避免 eager Router 新分配的 metadata 累积；Graph 绑定随 arena generation
 保留，eager prefill 增长/缩小时释放旧 eager generation。CPU MoE 卸载路径不使用本实现。
+
+`MOE_DSV41_MOE_STABLE_ARENA=1`按全局route-slot预算缩小四倍决定eager释放；同一预算内
+保留本地路由高水位，避免不同层的`L`变化反复缩容/扩容。设0恢复按本地行数缩容作消融。
+gather、两次GEMM、SwiGLU和combine统一由Python提交，SwiGLU直接使用工具链JIT的
+预绑定接口；在执行stream上预热，再捕获Graph。C++主机编排的取舍见显存方案报告。
 
 ## 验收与性能口径
 
-当前版本为9个编译单元、18个 mixed kernel，统一库2.697 MiB。
-540项CPU/arena、768项小矩阵、40个scale指数的18项逐位/Graph，
+当前版本为9个编译单元、18个 mixed kernel，统一库ABI15、2.689 MiB；设备GEMM未改变。
+当前569项CPU/arena通过；此前768项小矩阵、40个scale指数的18项逐位/Graph，
 以及四个真实投影尺寸×两种格式的224项独立参考/canary/Graph检查通过。
 数值验收使用独立参考、完整 canary、非默认 stream 及原地更新输入/权重/路由的
 Graph replay；小矩阵检查完整输出，真实大矩阵抽查17行。
 
-此前版本的八卡 EP8/TP1 与 EP1/TP8 resident 入口通过六个 checkpoint 专家检查，
-覆盖6/2048/8192/16384 token、all-reduce/reduce-scatter、动态 DP Graph，以及
-arena增长/缩小后旧 Graph replay。本轮未重跑八卡串联、整模型 HTTP 或任务质量，
-单卡 GEMM 性能不代表八卡关键路径或完整模型吞吐。
+当前ABI15的Python resident EP8/TP1入口通过八卡六个checkpoint专家检查，覆盖
+6/2048/8192/16384/32768 token、零本地路由rank、all-reduce/reduce-scatter、动态DP
+Graph及arena增长/缩小后旧Graph replay。EP1/TP8资格为此前版本记录；当前Python
+安全容量组合未重新验收整模型HTTP性能或任务质量，单卡GEMM性能不代表完整模型吞吐。
 
 性能采用物理 NPU5 的 `msprof op` / `OpBasicInfo` 主 kernel device task 中位数。
 对照修改前提交的模板版本及前一已验证版本，四个实际投影尺寸、两种格式、
@@ -203,7 +225,7 @@ balanced/shared-six路由共80点。两侧保持相同输入、caller row bounds
 EP8 INT4 down K2304/N5120、4096 token另有同卡各20次采样：前一验证版
 664.27 µs，保留版664.72 µs，中位延迟增加0.07%。
 
-原生 ABI 为12；新接口需要重建扩展并重启进程，UINT8 scale 存储合同保持一致。
+原生 ABI 为15；新接口需要重建扩展并重启进程，UINT8 scale 存储合同保持一致。
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=5 ASCEND_DEVICE_ID=0 OPENBLAS_NUM_THREADS=4 \

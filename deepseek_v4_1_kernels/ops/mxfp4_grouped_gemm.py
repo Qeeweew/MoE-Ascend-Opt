@@ -299,8 +299,10 @@ class MXFP4LocalExperts:
         out,
         max_expert_rows=None,
         mean_expert_rows=None,
+        tiling_rows=None,
     ):
         """Bind two GEMMs and one activation to caller-owned stable buffers."""
+        hints = {} if tiling_rows is None else {"tiling_rows": tiling_rows}
         gate = self.gate_up.bind(
             x,
             *self.gate_up_weight,
@@ -308,6 +310,7 @@ class MXFP4LocalExperts:
             out=gate_up,
             max_expert_rows=max_expert_rows,
             mean_expert_rows=mean_expert_rows,
+            **hints,
         )
         rows = routing[1:2] if self.gate_up.uses_metadata else routing[-1:]
         activate = self.activation_op.bind(gate_up, out=activation, rows=rows)
@@ -318,6 +321,7 @@ class MXFP4LocalExperts:
             out=out,
             max_expert_rows=max_expert_rows,
             mean_expert_rows=mean_expert_rows,
+            **hints,
         )
 
         def invoke():
@@ -339,6 +343,7 @@ class MXFP4LocalExperts:
         out=None,
         max_expert_rows=None,
         mean_expert_rows=None,
+        tiling_rows=None,
     ):
         gate_up = (
             x.new_empty((x.shape[0], self.gate_up.n)) if gate_up is None else gate_up
@@ -355,4 +360,5 @@ class MXFP4LocalExperts:
             out=out,
             max_expert_rows=max_expert_rows,
             mean_expert_rows=mean_expert_rows,
+            tiling_rows=tiling_rows,
         )()

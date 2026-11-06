@@ -18,7 +18,11 @@ void gather(const at::Tensor &x, const at::Tensor &order, const at::Tensor &meta
     check(metadata, at::kLong, device);
     TORCH_CHECK_VALUE(metadata.dim() == 1 && metadata.numel() >= 8 && metadata.numel() % 4 == 0,
                       "invalid grouped metadata");
-    check(sorted, at::kHalf, device, {x.size(0) * topk, x.size(1)});
+    check(sorted, at::kHalf, device);
+    // metadata[1] is the device-side valid prefix, bounded by this capacity.
+    // The caller obtains exact eager EP counts or supplies a safe Graph bound.
+    TORCH_CHECK_VALUE(sorted.dim() == 2 && sorted.size(1) == x.size(1) &&
+                      sorted.size(0) <= x.size(0) * topk, "invalid compact gather capacity");
     check(inverse, at::kLong, device, {x.size(0) * topk});
     disjoint({sorted, inverse}, {x, order, metadata});
     if (!x.size(0))
@@ -38,7 +42,7 @@ void combine(const at::Tensor &values, const at::Tensor &inverse, const at::Tens
     const auto device = values.device();
     check(values, at::kHalf, device);
     check(ids, at::kInt, device);
-    TORCH_CHECK_VALUE(ids.dim() == 2 && values.dim() == 2 && values.size(0) == ids.numel(),
+    TORCH_CHECK_VALUE(ids.dim() == 2 && values.dim() == 2 && values.size(0) <= ids.numel(),
                       "invalid route combine shape");
     check(inverse, at::kLong, device, {ids.numel()});
     check(weights, at::kFloat, device, ids.sizes());

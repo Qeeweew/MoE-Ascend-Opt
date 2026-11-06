@@ -19,13 +19,6 @@ def worker(rank, output, checkpoint, ep):
     import torch
     import torch.distributed as dist
     import torch_npu  # noqa: F401
-    from deepseek_v4_1_kernels.ops import MXFP4LocalExperts, NativeGroupedGemm, Router
-    from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import (
-        checkpoint as read,
-    )
-    from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import (
-        weight,
-    )
     from moe_ascend_npu.patches.dsv41_npu_moe import (
         ResidentMXFP4Method,
         expert_scratch,
@@ -33,6 +26,14 @@ def worker(rank, output, checkpoint, ep):
     )
     from moe_ascend_npu.patches.dsv41_npu_moe import (
         activation as activation_op,
+    )
+
+    from deepseek_v4_1_kernels.ops import MXFP4LocalExperts, NativeGroupedGemm, Router
+    from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import (
+        checkpoint as read,
+    )
+    from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import (
+        weight,
     )
 
     torch.set_num_threads(1)
@@ -210,11 +211,11 @@ def worker(rank, output, checkpoint, ep):
     counts.fill_(6)
     prefill_geometries = []
     oracle = expected[:1]
-    for tokens in (6, 2048, 8192, 16384):
+    for tokens in (6, 2048, 8192, 16384, 32768):
         repeated = gathered[:1].expand(tokens, -1).contiguous()
         scores = torch.zeros((tokens, 384), device=device)
         plan = router.grouped(scores, bias)
-        value = method.routed(repeated, plan)
+        value = method.routed(repeated, plan, compact=True)
         dist.all_reduce(value)
         torch.testing.assert_close(
             value, oracle.expand_as(value), rtol=0.025, atol=0.02
@@ -222,9 +223,25 @@ def worker(rank, output, checkpoint, ep):
         current = expert_scratch(
             device, torch.npu.current_stream(device).npu_stream, 5120, width
         )
-        _, invoke = current.bindings[method.local_experts]
+        local_rows = int(
+            plan.counts[method.first_expert : method.first_expert + experts]
+            .sum()
+            .item()
+        )
+        if ep > 1:
+            assert current.capacity >= local_rows
+            assert current.slot_capacity >= tokens * 6
+        binding = current.bindings.get(method.local_experts)
         prefill_geometries.append(
-            dict(tokens=tokens, block_m=[op.block_m for op in invoke.projections])
+            dict(
+                tokens=tokens,
+                local_rows=local_rows,
+                activation_capacity=current.capacity,
+                inverse_capacity=current.slot_capacity,
+                block_m=[op.block_m for op in binding[1].projections]
+                if binding and local_rows
+                else [],
+            )
         )
     (output / f"rank-{rank}.json").write_text(
         json.dumps(

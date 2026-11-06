@@ -10,7 +10,7 @@
 ```bash
 # 首次启动/更新 native 源码后显式构建 native 组件。
 deepseek_v4_1_kernels/.venv/bin/python -m \
-  deepseek_v4_1_kernels.build --components quant_grouped_gemm
+  deepseek_v4_1_kernels.build --components quant_grouped_gemm moe_routes
 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash scripts/serve_dsv41_8npu.sh --check-only
 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash scripts/serve_dsv41_8npu.sh
 ```
@@ -28,18 +28,22 @@ ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash scripts/serve_dsv41_8npu.sh
 | `DSV41_CONTEXT_LENGTH` | `1048576` |
 | `DSV41_MAX_TOTAL_TOKENS` | 默认不设置，由 `mem_fraction_static` 自动规划 KV；可显式设置容量上限 |
 | `DSV41_MAX_RUNNING_REQUESTS` | `64` |
-| `DSV41_PREFILL_CHUNK_SIZE` | `16384`，上游除以 attention DP8，得到本地 chunk2048 |
-| `DSV41_MEM_FRACTION_STATIC` | `0.88`，按 DP8、每卡2048 chunk、64并发与自动KV规划实测 |
+| `DSV41_PREFILL_CHUNK_SIZE` | `32768`，上游除以 attention DP8，得到本地 chunk4096 |
+| `DSV41_MEM_FRACTION_STATIC` | `0.88`，配合本地路由缩容、64并发与自动KV规划 |
 | `PYTORCH_NPU_ALLOC_CONF` | `expandable_segments:True,per_process_memory_fraction:0.94`，为 CANN 独立分配保留空间 |
 | `DSV41_NATIVE_DIR` | `deepseek_v4_1_kernels/build/native`，包含运行时维度 MoE GEMM 的统一扩展 |
 | `TASK_QUEUE_ENABLE` | `0`，Torch 与 ACL 直接提交 |
 | `MOE_DSV41_W8A8` | `1`，主模型/draft dense、shared experts 均使用 G256 |
 | `MOE_DSV41_DRAFT_W8A8` / `MOE_DSV41_SHARED_W8A8` | `1` / `1`；分别设 `0` 恢复原 BF16 对照 |
 | `MOE_DSV41_MOE_SP` | `1`，在符合条件的 MoE 边界启用本地 token 分片 |
+| `MOE_DSV41_MOE_SCRATCH_REUSE` | `1`，串行阶段复用同一专家激活存储 |
+| `MOE_DSV41_MOE_COMPACT_PREFILL` | `1`，eager EP prefill 按本地容量缩容，满足安全上界时可跳过计数；decode/verify Graph 保留保守容量 |
+| `MOE_DSV41_MOE_NO_SYNC_TOKENS` | `4096`，全局token预算；预算内或现有arena可覆盖最坏`kB`时省去计数读回，设0恢复逐层准确计数 |
+| `MOE_DSV41_MOE_STABLE_ARENA` | `1`，按全局route-slot预算缩容，跨层保留本地路由高水位；设0恢复按本地行数缩容 |
 | `DSV41_ENABLE_CED` | DP8/TP1 与 DP4/TP2 + EP8 默认 `1`，晚层 prefill 仅保留每请求 prompt 尾140行 |
 | `DSV41_ENABLE_ENCODER_REPLAY` | DP8/TP1 与 DP4/TP2 + EP8 默认 `1`，target 使用请求私有 BF16 SWA ring与合并replay |
 
-DSpark + EP8 默认每个 attention DP 的 chunk 为2048行：DP8 全局16384，DP4 全局8192。
+DSpark + EP8 默认 DP8 每卡chunk4096行、全局32768；DP4 保持每卡2048、全局8192。
 可显式设置 `DSV41_PREFILL_CHUNK_SIZE` 覆盖部署预算。
 可用 `DSV41_ENABLE_DSPARK=0` 切换普通 decode。Radix 和 NPU Graph 保持开启；
 默认 target/draft 捕获本地 batch1..8（DP4 为2、4、6、8、10、12、14、16），覆盖均衡的全局64并发。
@@ -47,26 +51,32 @@ DSpark + EP8 默认每个 attention DP 的 chunk 为2048行：DP8 全局16384，
 
 ### 自动 KV 与显存预算
 
-2026-11-05，DP8/TP1 + EP8、DSpark、64并发预算、全局chunk16384（每卡2048）、
-CED、双向bounded replay、Radix与target/draft Graph均开启，不设置`--max-total-tokens`。
-使用现有8-bit scale库，保留原MoE激活缓冲分配，未采用本地路由缩容或MoE分块。
+当前ABI15由Python提交MoE算子，使用阶段复用、本地路由容量、稳定arena和小全局batch
+计数跳过。全局chunk32768 / 每卡4096，target/draft Graph保持开启。更新需要增量构建
+native `moe_routes`组件并重启。569项CPU检查、八卡真实专家数值/HCCL/eager/Graph replay
+通过；当前Python安全容量组合的完整模型性能未重新测量。
 
-| `mem_fraction_static` | 每DP自动KV容量/token | 每rank KV/GiB | 验收结果 |
-|---:|---:|---:|---|
-| 0.90 | 2760832 | 7.516 | 首组4K×8 prefill申请434 MiB MoE激活缓冲时OOM |
-| **0.88** | **2326784** | **6.350** | 299请求回归与接近1M×8 prefill冒烟通过 |
+`MOE_DSV41_MOE_NO_SYNC_TOKENS=4096`指每步MoE的全局token数，独立于prompt总长。
+预算内使用最坏路由容量，其他大batch按准确本地行数缩容。该策略可能为小请求多保留
+数百MiB的专家arena；设0恢复逐层计数，稳定arena与阶段复用继续生效。
 
-每DP的2326784 token由该DP上的所有请求共享；单请求context上限仍为1048576。
-容量来自本机自动规划，会随运行环境和预留空间略有变化。`mem_fraction_static=0.88`
-控制KV规划；`PYTORCH_NPU_ALLOC_CONF`中的0.94仍是独立的进程分配上限。
+KV由每个DP上的所有请求共享，单请求context上限为1048576。自动容量随可用显存变化；
+`mem_fraction_static=0.88`控制KV规划，allocator中的0.94是独立的进程分配上限。
+下表为相同模型、DP8/EP8、DSpark、64请求预算、CED/Radix/encoder replay与Graph
+开启时的历史自动KV验收，不能视为当前默认组合的重复验收：
 
-299请求覆盖4K/8K/32K/128K冷prefill、128K热命中、8K×64、64并发320-token decode、
-decode与32K prefill重叠、26项图像replay、图像后再次prefill、57项bounded replay与前缀缓存。
-另有8个并发请求，每请求1048449输入token、冷缓存、输出1 token，全部返回42；
-该组耗时550.36秒。它验证长输入的显存与HTTP冒烟，不代表完整任务质量或长上下文decode验收。
-全部307请求无OOM。约2秒一次的HBM采样中，长输入阶段单卡最高占用62.372 GiB，
-最少物理余量1.628 GiB；这是采样峰值，不能等同于精确瞬时峰值或PyTorch可分配余量。
-原始记录在本地忽略的`runs/dp8-auto-kv-chunk2048/`。以上显存参数在DP8验收，DP4需另测。
+| 分配与全局chunk | mem fraction | 每DP KV/token | 结果 |
+|---|---:|---:|---|
+| 原分配，16384 | 0.90 | 2760832 | 首组4K×8申请434 MiB专家激活时OOM |
+| 原分配，16384 | 0.88 | 2326784 | 299项HTTP回归与接近1M×8 prefill冒烟通过 |
+| 阶段复用+准确本地容量，32768（ABI13） | 0.88 | 2326912 | 32K×8 allocated窗口峰值55.8908 GiB，专家arena高水位1102.37 MiB；decode、混合请求与文本/图像replay通过 |
+
+allocated窗口不含启动峰值及CANN/HCCL框架外分配。ABI13 chunk32768组另通过8路冷请求，
+每请求1048449输入token、输出1 token，总耗时405.40秒；HBM采样最高62.117 GiB、
+最少物理余量1.883 GiB。这是执行与显存冒烟，不代表长上下文decode、任务质量或跨batch
+数值一致性。完整分项对照、同步代价和固定版本CUDA调研见
+[MoE显存优化报告](design/deepseek_v41_ep8_moe_memory.md)。原始数据在本地忽略的
+`runs/moe-memory-opt/`与`runs/dp8-auto-kv-chunk2048/`；以上预算在DP8验收，DP4需另测。
 
 CED 与 encoder replay 可分别设 `0` 关闭，便于四组合对照；其他可选拓扑默认使用
 原分页路径。两项采用近似 bounded replay 语义。主 KV / Indexer 缓存命中后，
@@ -150,7 +160,7 @@ DSV41_ENABLE_CED=0 DSV41_ENABLE_ENCODER_REPLAY=0 \
 ```
 
 多卡独立验收入口见 [测试说明](../deepseek_v4_1_kernels/tests/README.md)。
-本轮默认 **DP8/TP1 + EP8** 已在物理NPU0..7通过完整模型加载、内置预热、
+此前8-bit scale接入后的 **DP8/TP1 + EP8** 已在物理NPU0..7通过完整模型加载、内置预热、
 CED与encoder replay组合、Radix、DSpark、target/draft batch1..8 NPU Graph。
 48项文本与26项图像HTTP回归通过；另64并发（每DP8请求、513-token输入）全部返回42，共138个HTTP请求：覆盖全部8个DP rank、单DP六并发、冷热前缀、
 513/769/4097/8193/32769-token输入、不等长/空闲peer，以及320-token连续生成与
@@ -158,8 +168,8 @@ CED与encoder replay组合、Radix、DSpark、target/draft batch1..8 NPU Graph�
 图像replay包括单图/双图、跨2048-token chunk、更换图片缓存隔离和八DP混合并发。
 独立DP8通信检查包含晚层计数、空chunk全局跳过、verify/真实tail peer阻止跳过、
 SUM_LEN/MAX_LEN、shared expert单次累加、动态有效行与稳定地址Graph；DP4回归保留。
-原始记录在本地忽略的 `runs/mxfp4-scale-dp8/`。这些为有限功能验收，尚未完成完整任务
-质量、跨batch数值一致性或真实1M输入请求验收。
+原始记录在本地忽略的 `runs/mxfp4-scale-dp8/`。该历史阶段为有限功能验收，未完成完整任务
+质量、跨batch数值一致性或真实1M输入请求验收；后续接近1M冷prefill冒烟见上文显存预算。
 
 以下为此前 **DP4/TP2** 的有限结论：
 四组合各32项HTTP回归已通过，覆盖热前缀、32769-token跨chunk及320-token连续生成。

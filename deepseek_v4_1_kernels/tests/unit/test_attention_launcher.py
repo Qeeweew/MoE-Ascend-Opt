@@ -62,7 +62,10 @@ def test_attention_topology_graph_capacity(launcher, dp, ep, dspark, requests):
         ("--attn-dp-size", dp),
         ("--dp-size", 1),
         ("--ep-size", ep),
-        ("--chunked-prefill-size", (2048 if dspark and ep == 8 else 8192) * dp),
+        (
+            "--chunked-prefill-size",
+            ((4096 if dp == 8 else 2048) if dspark and ep == 8 else 8192) * dp,
+        ),
     ):
         assert command[command.index(flag) + 1] == str(value)
     start = command.index("--cuda-graph-bs-decode") + 1
@@ -99,8 +102,19 @@ def test_default_dp8_keeps_both_bounded_modes_and_graph(launcher):
     assert "--enable-encoder-swa-bounded-replay" in command
     assert "--disable-cuda-graph" not in command
     assert "--max-total-tokens" not in command
-    assert command[command.index("--chunked-prefill-size") + 1] == "16384"
+    assert command[command.index("--chunked-prefill-size") + 1] == "32768"
     assert command[command.index("--mem-fraction-static") + 1] == "0.88"
+
+
+@pytest.mark.parametrize("dp", [4, 8])
+def test_explicit_global_prefill_budget_overrides_topology_default(launcher, dp):
+    result = launcher(
+        "serve_dsv41_8npu.sh",
+        DSV41_ATTN_DP_SIZE=dp,
+        DSV41_PREFILL_CHUNK_SIZE=16384,
+    )
+    command = json.loads(result.stdout.splitlines()[-1])
+    assert command[command.index("--chunked-prefill-size") + 1] == "16384"
 
 
 def test_single_card_profile(launcher):

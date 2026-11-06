@@ -182,7 +182,10 @@ ASCEND_RT_VISIBLE_DEVICES=0 ASCEND_DEVICE_ID=0 MOE_DSV41_910B=1 MOE_DSV41_TEST_N
 仍通过 `test_dsv41_attention.py --actual-mqa` 的独立参考检查。
 `integration.test_resident_tp8` 同时验证 all-reduce 与 reduce-scatter 的 eager、
 更新 DP 有效行 Graph，以及暂存扩容后的旧Graph replay和未捕获旧代际释放；
-它只加载真实 layer 0 的前六个专家。
+它只加载真实 layer 0 中分布在全局专家编号范围内的六个专家。
+`--ep 8` 另覆盖准确本地行数的紧凑 eager prefill，行数6/2048/8192/16384/32768，
+含零本地路由 rank；`test_moe_ep_routes --hidden 5120` 检查紧凑 gather/combine 与
+完整 inverse 的 canary，覆盖全路由集中到一个 rank、DP 空洞与更新路由 Graph。
 
 W8A8 group128/256独立资格（先用`builders.w8a8 --group-size 128/256`
 显式选择分组并构建对应shape与ND/NZ布局）：

@@ -8,6 +8,7 @@ profiler trace、调试转储、优化过程记录和逐次实验日志放在本
 | DeepSeek V4.1 / 910B 部署、CED 开关和性能口径 | [部署指南](deepseek_v41.md) |
 | Attention DP8/TP1（兼容DP4/TP2）+ MoE EP8、DSpark、共享 Engram | [八卡部署与验收](deepseek_v41_dp8_tp8.md) |
 | 相同八卡/EP8下DP4与DP8的decode、并发prefill和kernel profile | [拓扑性能对照](deepseek_v41_dp4_dp8_performance.md) |
+| DP8/EP8 grouped GEMM 阶段复用、本地路由缩容、CUDA/DeepEP 对照与显存实测 | [MoE 显存优化](design/deepseek_v41_ep8_moe_memory.md) |
 | DSpark开关、decode延迟与CPU MoE带宽实测 | [Decode对照](deepseek_v41_decode_performance.md) |
 | CED 与 encoder replay 合同 | [Prefill 设计](design/deepseek_v41_prefill_optimizations.md) |
 | DP4/TP2 + EP8 bounded replay 实施与验收 | [多卡方案](design/deepseek_v41_dp4_bounded_replay.md) |

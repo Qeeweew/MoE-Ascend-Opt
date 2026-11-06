@@ -56,6 +56,11 @@ class MoERoutes(NativeOperator):
         return out
 
     def gather(self, x, routing, *, out=None, inverse=None):
+        """Gather valid expert rows; out capacity must cover metadata[1].
+
+        An eager EP caller may use its exact local count. Inverse always covers
+        all original route slots, including high slot IDs in a compact plan.
+        """
         rows, topk = routing.ids.shape
         out = (
             x.new_empty((rows * topk, x.shape[1]), dtype=torch.float16)
@@ -69,6 +74,7 @@ class MoERoutes(NativeOperator):
         return out, inverse
 
     def combine(self, values, inverse, routing, *, out=None):
+        """Reduce local routes; every nonnegative id needs a valid inverse row."""
         out = (
             values.new_empty(
                 (routing.ids.shape[0], values.shape[1]), dtype=torch.bfloat16

@@ -5,6 +5,7 @@ import json
 import math
 
 import pytest
+
 from deepseek_v4_1_kernels.benchmarks.quant_grouped_gemm import (
     compare_records,
     panel_weight_traffic,
@@ -106,6 +107,53 @@ def test_row_bounds_select_fixed_gemv_or_compact_m_without_route_scan():
     for mean, bound in [(float("nan"), 16), (-1, 16), (1, 4097)]:
         with pytest.raises(ValueError):
             select_geometry(5120, 4608, rows=4096, mean=mean, bound=bound, cores=20)
+
+
+def test_compact_allocation_keeps_tiling_budget_separate(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import torch
+
+    from deepseek_v4_1_kernels.ops import quant_grouped_gemm as gmm
+    from deepseek_v4_1_kernels.runtime import native
+
+    op = object.__new__(gmm.NativeGroupedGemm)
+    op.k, op.n, op.experts, op.cores = 32, 64, 2, 20
+    op.device, op.weight_format, op.adaptive = torch.device("cpu"), "int4", True
+    params = geometry(32, 64)
+    select = Mock(return_value=params)
+    monkeypatch.setattr(gmm, "select_geometry", select)
+    checked = {}
+
+    def check(value, dtype, shape, device, name):
+        assert value.dtype == dtype and value.device == device and value.is_contiguous()
+        assert shape is None or tuple(value.shape) == tuple(shape)
+        checked[name] = shape
+
+    monkeypatch.setattr(native, "check_tensor", check)
+    monkeypatch.setattr(
+        torch.npu, "current_stream", lambda device: SimpleNamespace(npu_stream=7)
+    )
+    x, out = torch.empty(3, 32).half(), torch.empty(3, 64).half()
+    packed, scales = torch.empty(2, 256, dtype=torch.int32), torch.empty(2, 64).half()
+    routes = torch.zeros(12, dtype=torch.int64)
+    workspace = torch.empty(op.cores * 2 * params["BN"] * params["STEP_K"]).half()
+    op.bind(
+        x,
+        packed,
+        scales,
+        routes,
+        out=out,
+        max_expert_rows=3,
+        mean_expert_rows=16,
+        tiling_rows=32,
+        workspace=workspace,
+    )
+    select.assert_called_once_with(32, 64, rows=32, mean=16, bound=3, cores=20)
+    assert checked["input"] == (3, 32) and checked["output"] == (3, 64)
+    with pytest.raises(ValueError, match="row bounds"):
+        op.bind(x, packed, scales, routes, out=out, tiling_rows=2, workspace=workspace)
 
 
 def test_removing_unused_bms_preserves_automatic_selection():

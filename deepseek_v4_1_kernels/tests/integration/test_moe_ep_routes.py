@@ -16,6 +16,7 @@ def run(args):
     health = health_snapshot(args.physical, args.output)
     import torch
     import torch_npu  # noqa: F401
+
     from deepseek_v4_1_kernels.ops.moe_routes import MoERoutes
     from deepseek_v4_1_kernels.ops.router import Router
 
@@ -106,6 +107,30 @@ def run(args):
                         rtol=0,
                         atol=0,
                     )
+                    # Exact eager capacity must retain inverse entries indexed
+                    # by the original global slots, including the final token.
+                    guard = 64
+                    compact_storage = x.new_full(
+                        (total * args.hidden + 2 * guard,), 123, dtype=torch.float16
+                    )
+                    compact = compact_storage[guard:-guard].view(total, args.hidden)
+                    inverse_storage = torch.full(
+                        (rows * 6 + 2 * guard,), -999, dtype=torch.int64, device=x.device
+                    )
+                    inverse = inverse_storage[guard:-guard]
+                    routes.gather(x, plan, out=compact, inverse=inverse)
+                    compact_output = routes.combine(compact, inverse, plan)
+                    torch.testing.assert_close(compact_output, output, rtol=0, atol=0)
+                    order = plan.order.cpu()[:total]
+                    expected_rows = x.cpu()[order // 6].float().half()
+                    torch.testing.assert_close(compact.cpu(), expected_rows, rtol=0, atol=0)
+                    torch.testing.assert_close(
+                        inverse.cpu()[order], torch.arange(total), rtol=0, atol=0
+                    )
+                    assert bool((compact_storage[:guard] == 123).all())
+                    assert bool((compact_storage[-guard:] == 123).all())
+                    assert bool((inverse_storage[:guard] == -999).all())
+                    assert bool((inverse_storage[-guard:] == -999).all())
                     assert torch.isfinite(output).all()
                     summed += output.cpu().float()
                 torch.testing.assert_close(coverage, (ids >= 0).long(), rtol=0, atol=0)
@@ -116,7 +141,7 @@ def run(args):
                 )
                 torch.testing.assert_close(summed, expected, rtol=0.008, atol=0.003)
                 assert pointers == [v.data_ptr() for p in plans for v in p]
-                records.append(dict(rows=rows, ep=ep, mode=mode))
+                records.append(dict(rows=rows, ep=ep, mode=mode, compact_canary=True))
             del graph
     (args.output / "result.json").write_text(
         json.dumps(dict(status="passed", health=health, cases=records), indent=2) + "\n"

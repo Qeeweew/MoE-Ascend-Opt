@@ -38,9 +38,12 @@ cmake --build deepseek_v4_1_kernels/build/cmake --parallel 2
 
 扩展直接链接 Engram、QLI、RoPE/quant/cache scatter、Compressor、
 Router、CED、FP8 解码、DSpark schedule 与 MXFP4 prefill。
-MoE 的 gather/GEMM/activate/GEMM/scatter 整专家提交也在扩展内部，直接调用链接的 kernel。
+流式 MXFP4 MoE 的整专家提交在扩展内部，直接调用链接的 kernel。
 draft attention 直接读取分页 KV；已移除独立 GM draft-window gather。
-统一 native ABI 为 12，Engram history 使用紧凑 `[slots,3]` INT32；
+统一 native ABI 为 15；resident MoE 由 Python 组合原有算子，
+SwiGLU 使用工具链 JIT 与预绑定调用。
+MoE gather/combine 支持紧凑本地专家激活容量，inverse 仍覆盖
+全部原始路由槽；Engram history 使用紧凑 `[slots,3]` INT32。
 旧库须重新构建，不能与新 Python 接口混用。
 通用路由组件为 `moe_routes`，Python 接口为 `MoERoutes`；GroupList 转紧凑表的
 组件与 Torch 算子统一名为 `grouped_gemm_metadata`，两者都不限定权重量化格式。
@@ -50,8 +53,9 @@ draft attention 直接读取分页 KV；已移除独立 GM draft-window gather�
 C++ 从 Tensor 提取 shape、dtype、stride，执行校验和 launch 选择。
 Python 保留调用适配、checkpoint/CPU 元数据加载和显式输出容器；不传裸地址或 tiling 结构。
 
-量化 grouped GEMM 使用普通 `torch.ops.dsv41.quant_gmm`，不注册配置或预绑定类。
-Python 复用 stream/BM 对应的 workspace，PyTorch 负责 Graph 捕获/replay。
+量化 grouped GEMM 仍使用普通 `torch.ops.dsv41.quant_gmm`，Python 复用 stream/BM
+对应的 workspace。resident MoE 由 Python 提交 gather、预绑定的两次 GEMM 与
+SwiGLU、combine；PyTorch 负责 Graph 捕获/replay。
 BM/BN 均由 CMake 宏固定，共9个编译单元；UB/L1/L0 地址图由这两个参数编译期确定。
 设备模板只保留 `WeightEncoding`，默认共18个 mixed kernel，分别裁剪 INT4+FP16 scale
 与 MXFP4+UINT8 scale 的解码分支。K/N、存储/发布 K panel 使用运行时标量；
