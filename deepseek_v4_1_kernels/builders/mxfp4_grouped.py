@@ -235,10 +235,19 @@ def main():
     if args.activation_dim is not None:
         if args.activation_dim <= 0 or args.activation_dim % 32:
             parser.error("activation dimension must be a positive multiple of 32")
+        from ascendflow.device import ACL
+
+        device = ACL()
+        try:
+            groups = device.resources.vector_cores
+        finally:
+            device.close()
         build_operator(
-            "mxfp4_swiglu",
+            "clipped_swiglu_packed",
             args.output,
             D=args.activation_dim,
+            DTYPE="f16",
+            GROUPS=groups,
             force=args.force,
         )
         return

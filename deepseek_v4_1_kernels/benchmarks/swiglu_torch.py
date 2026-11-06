@@ -23,7 +23,7 @@ def run(args):
     torch.set_num_threads(1)
     records = []
     with TorchRuntime() as runtime:
-        kernel = runtime.kernel(args.library, "mxfp4_swiglu")
+        kernel = runtime.kernel(args.library, "clipped_swiglu_packed")
         d = next(t for t in kernel.metadata["tensors"] if t["name"] == "Y")["shape"][1]
         for rows in (6, 36, 512, 2048, 8192, 32768):
             gu = torch.randn((rows, 2 * d), dtype=torch.float16, device="npu:0") * 8
@@ -52,7 +52,7 @@ def run(args):
                 tasks = list(
                     csv.DictReader(next(directory.rglob("task_time.csv")).open())
                 )
-                assert len(tasks) == 1 and tasks[0]["kernel_name"] == "mxfp4_swiglu", (
+                assert len(tasks) == 1 and tasks[0]["kernel_name"] == "clipped_swiglu_packed", (
                     tasks
                 )
             nodes = 16 if rows <= 2048 else 1
@@ -134,7 +134,7 @@ if __name__ == "__main__":
         "--library",
         type=Path,
         default=Path(
-            "deepseek_v4_1_kernels/build/af/mxfp4_swiglu/2304/mxfp4_swiglu.so"
+            "deepseek_v4_1_kernels/build/af/clipped_swiglu_packed/f16/2304/clipped_swiglu_packed.so"
         ),
     )
     parser.add_argument("--output", type=Path, required=True)

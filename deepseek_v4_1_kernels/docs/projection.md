@@ -71,7 +71,7 @@ shared_output = mlp(
 ```
 
 gate/up GEMM 输出 BF16；gate 仅 clamp 上界 10，up clamp 到 [-10,10]；SwiGLU 用 FP32
-稳定 sigmoid，带一次 FP32 reciprocal Newton 后写 BF16；down GEMM 输出 BF16。
+`exp(gate)/(1+exp(gate))`，默认FP32 div后写BF16；两种存储dtype共用算式，down GEMM输出BF16。
 shared expert 的结果尚未在这里与 CPU routed-expert 输出相加。所有 scratch 显式提供，
 可在 graph capture 前一次性分配，forward 不编译、不转换权重。
 

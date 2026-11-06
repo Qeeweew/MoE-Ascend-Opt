@@ -113,10 +113,11 @@ BM256 双缓冲 L1 占用从 `4*512*(256+64)=640 KiB` 降为320 KiB，满足512 
 plain/grouped 共用解码、buffer、gemm_rows 与 gemm_panel；完整块使用 unitflag
 流水，尾块保留行掩码及普通同步。
 
-`ops.MXFP4SwiGLU` 读取 `[gate,up]`，仅在UB内转FP32：gate先上限clamp10，
+`ops.PackedClippedSwiGLU(dtype="f16")` 读取 `[gate,up]`，仅在UB内转FP32：gate先上限clamp10，
 up对称clamp±10，再做SiLU和乘法，直接写FP16；没有 `up+1`。
-有限 FP16 gate 下限取 −80，使 FP32 exp(-gate) 有限；该区间以下的结果
-在 FP16 输出处已舍入为零。使用一次 FP32 倒数 Newton 修正。D 为正32倍数，
+利用`gate<=CLAMP<=10`，统一FP32计算`sigmoid=exp(gate)/(1+exp(gate))`，
+再乘gate和up；BF16使用同一计算流程。没有额外gate下限或倒数Newton修正。
+CLAMP合同为`0<CLAMP<=10`。D 为正32倍数，
 内部补齐64 lane，只保存逻辑列；没有 FP32 显存中间张量。
 
 TP8激活严格读取`[M,576]`、输出`[M,288]`。可选`gate_up=`和`activation=`
@@ -140,10 +141,10 @@ deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.builders.mxfp4_g
   --output deepseek_v4_1_kernels/build/mxfp4-gmm/tp8-down
 deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.builders.mxfp4_grouped \
   --activation-dim 288 \
-  --output deepseek_v4_1_kernels/build/af/mxfp4_swiglu/288
+  --output deepseek_v4_1_kernels/build/af/clipped_swiglu_packed/f16/288
 ```
 
-激活只传 `--activation-dim D`，标准目录为 `build/af/mxfp4_swiglu/D/`。
+激活只传 `--activation-dim D`，标准目录为 `build/af/clipped_swiglu_packed/f16/D/`。
 独立GroupList→AICPU生成器另构建native组件
 `grouped_gemm_metadata`。新扩展在新进程生效，旧Graph继续持有原库与runtime。
 
@@ -183,7 +184,7 @@ EP只改变本地专家子集/顺序；通信后的metadata必须按实际接收
 ```bash
 deepseek_v4_1_kernels/.venv/bin/python -m pytest deepseek_v4_1_kernels/tests/unit -q
 ASCEND_RT_VISIBLE_DEVICES=1 ASCEND_DEVICE_ID=0 OPENBLAS_NUM_THREADS=1 \
-  deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests.operators.test_mxfp4_swiglu \
+  deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests.operators.test_swiglu \
   --physical 1 --dims 288 --output runs/mxfp4_grouped/new-native-activation-check
 ```
 

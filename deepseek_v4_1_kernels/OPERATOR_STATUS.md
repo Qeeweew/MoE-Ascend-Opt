@@ -8,7 +8,7 @@ AscendFlow 缺失能力暂用 Ascend C；小型通用编译器特性单独验证
 |---|---|---|
 | INT8 QLI | 固定 arch22、ratio1/2、TopK512、candidate source/consumer | 单算子、空K、canary、Graph和主代理串联通过；[接口](docs/qli.md) |
 | BF16 C0/C1/C2 attention | AscendFlow；运行时 B/T、动态页表/物理池；直接读取真实 Q，window/compressed/sink联合softmax | 本轮90项动态shape比较、18项T8192比较、真实MQA verify Graph及跨prefill长度workspace复用通过；历史分页/1M局部索引资格见[接口](docs/ascendflow_ops.md) |
-| RMSNorm / clipped SwiGLU | AscendFlow；FP32统计与Newton修正、主eps1e-20、clamp10 | 主代理102项基础组合通过；D128索引串联通过；scratch按32B对齐 |
+| RMSNorm / clipped SwiGLU | AscendFlow；RMS FP32统计与rsqrt Newton修正、主eps1e-20；SwiGLU统一FP32正指数公式、FP16/BF16存储特化、默认div、clamp10 | 94项BF16 elementwise、117项FP16、396项shared MLP比较通过，含更新Graph；原容差；D128索引串联通过；scratch按32B对齐；[带宽与PMU](docs/ascendflow_ops.md#swiglu默认div验收) |
 | RoPE / Index quant / scatter | Ascend C；RoPE尾64维strided DMA/双缓冲/跨head trig广播；Q FP16 scale / K FP32 codes、重复slot last-wins | 原132数值组+22 cache gather组、新增56项tile/8K/32K/跨2GiB与Graph、真实SGLang两项串联通过；32K主RoPE27.79→1.73ms；重构前32K server已复测，见prefill记录；[接口](docs/position_quant.md) |
 | C1/C2 compressor | Ascend C ABI2；C2 FP32 pool→BF16 norm、even RoPE anchor、只提交accepted prefix | 主代理272项通过；[接口](docs/compressor.md) |
 | mHC pre/post/head | 全部AscendFlow：FP32向量/Cube投影、归并/RMS/20轮Sinkhorn、分块stats/post与post→下一combine/norm融合；保留lag与BF16边界，无SyncAll | 独立算子313项、shared/router串联60项、真实0/20/39层、8K/32K统计采样及checkpoint状态机Graph通过；本次八卡16K单流、8/64并发和实际融合task验收通过。完整任务质量及全模型prefill性能无回退未验收；[接口](docs/mhc.md) |

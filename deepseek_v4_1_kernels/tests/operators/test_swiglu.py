@@ -17,7 +17,7 @@ def run(args):
     import torch
     import torch_npu  # noqa: F401
     from ascendflow import TorchRuntime
-    from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import MXFP4SwiGLU
+    from deepseek_v4_1_kernels.ops.elementwise import ClippedSwiGLU, PackedClippedSwiGLU
 
     torch.npu.set_device(0)
     torch.set_num_threads(1)
@@ -57,7 +57,7 @@ def run(args):
     with TorchRuntime() as runtime:
         for d in args.dims:
             input_width, output_width = 2 * d, d
-            op = MXFP4SwiGLU(runtime, logical_d=d)
+            op = PackedClippedSwiGLU(runtime, dimension=d, dtype="f16")
             assert all(t["dtype"] == "f16" for t in op.kernel.metadata["tensors"])
             for rows in (0, 1, 6, 33, 2048, *([32768] if d == 2304 else [])):
                 source = values(rows, d)
@@ -92,7 +92,7 @@ def run(args):
                     stream.synchronize()
                     check(out, source, ())
                     assert [x.data_ptr(), out.data_ptr()] == addresses
-            prefix = MXFP4SwiGLU(runtime, logical_d=d, prefix=True)
+            prefix = PackedClippedSwiGLU(runtime, dimension=d, dtype="f16", prefix=True)
             source = values(33, d)
             x.copy_(torch.from_numpy(source))
             count = torch.tensor([33], dtype=torch.int64, device="npu")
@@ -112,6 +112,32 @@ def run(args):
                 stream.synchronize()
                 check(out[:valid], source[:valid], (out[valid:],))
             del prefix_graph
+            if d in (288, 2304):
+                separate = ClippedSwiGLU(runtime, dimension=d, dtype="f16")
+                source = values(33, d)
+                gate, up = [
+                    torch.from_numpy(part.copy()).npu()
+                    for part in np.split(source, 2, axis=-1)
+                ]
+                split_call = separate.bind(gate, up, out=out)
+                stream.wait_stream(torch.npu.current_stream())
+                with torch.npu.stream(stream):
+                    split_call()
+                stream.synchronize()
+                check(out, source, ())
+                with torch.npu.graph(
+                    split_graph := torch.npu.NPUGraph(), stream=stream
+                ):
+                    split_call()
+                for _ in range(3):
+                    source = values(33, d)
+                    with torch.npu.stream(stream):
+                        gate.copy_(torch.from_numpy(source[:, :d].copy()))
+                        up.copy_(torch.from_numpy(source[:, d:].copy()))
+                        split_graph.replay()
+                    stream.synchronize()
+                    check(out, source, ())
+                del split_graph
     (args.output / "result.json").write_text(
         json.dumps({"health": health, "cases": records}, indent=2) + "\n"
     )

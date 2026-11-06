@@ -155,9 +155,9 @@ def run(args):
     import torch_npu  # noqa: F401
     from ascendflow import TorchRuntime
     from deepseek_v4_1_kernels.builders.mxfp4_grouped import pack_experts
+    from deepseek_v4_1_kernels.ops.elementwise import PackedClippedSwiGLU
     from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import (
         MXFP4GroupedGemm,
-        MXFP4SwiGLU,
         native_policy,
     )
     from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import fixture, weight
@@ -245,7 +245,7 @@ def run(args):
                                 **policy_fn(k, n, policy=policy),
                             )
                         )
-        act = MXFP4SwiGLU(runtime, logical_d=j, prefix=True)
+        act = PackedClippedSwiGLU(runtime, dimension=j, dtype="f16", prefix=True)
         stream = torch.npu.Stream()
         report["profile_boundary"] = "producer_stream_complete_before_snapshot"
         for number, (batch, active) in enumerate(points(args.batches, args.active)):
@@ -344,7 +344,7 @@ def run(args):
                             getattr(
                                 call,
                                 "kernel_names",
-                                ("mxfp4_swiglu_prefix",)
+                                ("clipped_swiglu_packed_prefix",)
                                 if call is activate
                                 else ("mxfp4_grouped_gemm_metadata",),
                             )

@@ -96,50 +96,6 @@ def mean_row_policy(k, n, mean_rows, *, panel_k=None, block_n=None):
     )
 
 
-class MXFP4SwiGLU:
-    """FP16 [gate,up] -> FP16 activation; arithmetic stays in FP32 UB."""
-
-    def __init__(
-        self, runtime=None, *, logical_d=V41.intermediate, limit=10.0, prefix=False
-    ):
-        from deepseek_v4_1_kernels.ascendflow_ops.elementwise import (
-            mxfp4_swiglu,
-            mxfp4_swiglu_prefix,
-        )
-
-        entry = mxfp4_swiglu_prefix if prefix else mxfp4_swiglu
-        self.kernel = entry.compile(runtime=runtime, D=logical_d, CLAMP=limit)
-        self.prefix = prefix
-        self.entry = entry
-        self.large = None
-        self.d = logical_d
-        self.limit = float(limit)
-
-    def bind(self, gate_up, *, out, rows=None):
-        import torch
-
-        arguments = {"Rows": rows} if self.prefix else {}
-        kernel = self.kernel
-        if gate_up.shape[0] >= 80:
-            if self.large is None:
-                if torch.npu.is_current_stream_capturing():
-                    raise RuntimeError("warm the SwiGLU row tile before Graph capture")
-                self.large = self.entry.compile(
-                    runtime=self.kernel.runtime,
-                    D=self.d,
-                    CLAMP=self.limit,
-                    ROWS_PER_TASK=2,
-                )
-            kernel = self.large
-        return kernel.bind(GateUp=gate_up, Y=out, **arguments)
-
-    def __call__(self, gate_up, *, out=None, rows=None):
-        if out is None:
-            out = gate_up.new_empty((gate_up.shape[0], self.d))
-        self.bind(gate_up, out=out, rows=rows)()
-        return out
-
-
 class MXFP4GroupedGemm:
     """One BM per invocation, estimated from mean rows/expert before capture.
 
@@ -311,11 +267,14 @@ class MXFP4LocalExperts:
         self.gate_up_weight, self.down_weight = gate_up_weight, down_weight
         self.limit = float(limit)
         if activation_op is None:
-            activation_op = MXFP4SwiGLU(
+            from deepseek_v4_1_kernels.ops.elementwise import PackedClippedSwiGLU
+
+            activation_op = PackedClippedSwiGLU(
                 gate_up.runtime
                 if hasattr(gate_up, "runtime")
                 else gate_up.kernel.runtime,
-                logical_d=down.k,
+                dimension=down.k,
+                dtype="f16",
                 limit=self.limit,
                 prefix=True,
             )
@@ -323,8 +282,11 @@ class MXFP4LocalExperts:
             activation_op.d != down.k
             or activation_op.limit != self.limit
             or not activation_op.prefix
+            or activation_op.dtype != "f16"
         ):
-            raise ValueError("activation geometry/clamp differs from the local experts")
+            raise ValueError(
+                "activation geometry/clamp/FP16 dtype differs from the local experts"
+            )
         self.activation_op = activation_op
 
     def bind(

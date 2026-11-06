@@ -11,7 +11,7 @@
 | C1 / C2 + SWA | `ascendflow_ops/sparse_attention.py:sparse_mla`，分页/选行 helper 位于 `attention_gather.py` | 910B eager、更新输入的 Graph replay、独立 FP32 oracle 通过 |
 | C0 / SWA128 | `ascendflow_ops/swa.py` | 实际仅 QK/softmax/PV 的窗口分支，不执行或假造长程 KV 分支；同上验证通过 |
 | weighted RMSNorm | `ascendflow_ops/elementwise.py:rms_norm` | BF16 存储，FP32 平方和/均值/eps/rsqrt/affine；默认 **eps=1e-20** |
-| clipped SwiGLU | `ascendflow_ops/elementwise.py:clipped_swiglu` | gate 仅上界 10，up 为 [-10,10]；FP32 稳定 sigmoid，最终写 BF16 |
+| clipped SwiGLU | `ascendflow_ops/elementwise.py:swiglu_rows`；分离/打包/有效前缀薄入口 | FP16/BF16存储、FP32计算；gate仅上界10，up为[-10,10]；默认div |
 | interleaved RoPE / inverse RoPE | Ascend C 独立实现 | 当前DSL仍缺UB lane permutation；见[position_quant](position_quant.md)，不以此阻塞独立算子 |
 | C1/C2 compressor、cache epilogue、mHC | 已独立实现，见各自接口文档 | attention 调用方提供已经构造好的 KV/cache/indices；模型接线另行验收 |
 | DSpark draft 非因果 SWA | `ascendflow_ops/swa.py:draft_swa` | 直接读取分页 KV；完整草稿块未来 token 可见，无 GM window gather |
@@ -43,10 +43,21 @@ build_operator("c2", "build/c2")
 关联本层名称、显式参数、源码hash与库hash。JIT使用工具链内容缓存，离线发布使用
 组件构建缓存；均不在Graph replay时编译，不提高solver预算处理拒绝。
 
-RMSNorm / SwiGLU 的 `M` 为运行时维度，没有 batch 上限。D 是 constexpr、64 对齐；
+RMSNorm / SwiGLU 的 `M` 为运行时维度，没有 batch 上限。D 是 constexpr；
+SwiGLU要求正32倍数，内部补齐64 lane；RMSNorm要求64对齐。
 RMSNorm 当前实现 D<=8192，D>4096 时要求 128 对齐并分成两块 FP32 reduction 后合并。
 这是向量 reduction 指令几何，不是 batch 限制；D=5120 使用 2×2560。
-group 数默认 40，对应目标机器 40 个 AIV，空任务不读输入。
+RMSNorm与分离SwiGLU默认40个group，打包SwiGLU由JIT读取设备AIV数；目标机器均为40。
+空任务不读输入。
+
+`ClippedSwiGLU(dtype="bf16"/"f16")` 接收分离Gate/Up，
+`PackedClippedSwiGLU(dtype="bf16"/"f16", prefix=False/True)` 接收`[gate,up]`。
+三种DSL入口共享`swiglu_rows`；dtype、布局与行块在编译时特化，与权重量化格式无关。
+gate上限已保证`gate<=CLAMP<=10`，FP16/BF16统一使用FP32
+`sigmoid=exp(gate)/(1+exp(gate))`，再乘gate和up；没有按dtype选择的计算分支，
+没有额外下限裁剪、符号比较、where或倒数修正。CLAMP合同为`0<CLAMP<=10`。
+所有输入布局和dtype在M>=80时统一使用两行块，其余使用单行块；
+有效前缀从设备Rows读取，Graph捕获前须预热相应行块。
 
 attention 的 B/T、Cu 长度、物理页数和页表列数均为运行时维度；head/tile 几何固定。
 同一个 artifact 可改变请求数、query 行数、Cu、页映射、indices 和窗口缩短值，
@@ -181,6 +192,42 @@ ASCEND_RT_VISIBLE_DEVICES=4 ASCEND_DEVICE_ID=0 msprof \
   --application='/usr/bin/env /root/workspace/MoE-Ascend-Opt/deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.benchmarks.ascendflow --physical 4 --only c2 --samples 5'
 ```
 
+## SwiGLU默认div验收
+
+2026-11-06，数值验证固定物理5，性能新旧库对照固定物理6，均为910B3、40 AIV。
+CANN 9.1.0、`-O2`，AscendFlow `3c70b8b`。两种存储dtype的生成ASC具有相同FP32
+运算与同步序列，只在输入/输出转换和类型声明上不同；统一使用上文的正指数公式。
+117项FP16、94项BF16 elementwise、396项shared MLP比较及531项CPU检查通过；
+保持原容差。额外以零绝对容差核对BF16 gate为−85/−80时的微小非零输出。
+
+新旧库使用相同输入/输出地址，交替执行3轮，每轮每版本20次Graph replay。
+旧库为最初带倒数Newton修正的实现；加速包含删除修正、统一FP32公式、统一行块调度三项变化。
+BF16旧库每任务单行，新库与FP16统一为两行；所有布局均已验收更新输入Graph。
+下表为设备task中位数，排除构建、分配、传输及host提交间隔。
+有效带宽按两份16-bit输入与一份输出的`6*M*D`字节计算，峰值分母为1600 GB/s；
+该比率不是HBM硬件利用率计数器。大问题性能入口抽17行检查数值，独立数值测试覆盖完整输出。
+
+| 输入 | M | D | 旧task us | 新task us | 加速 | 有效GB/s | 峰值比率 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| FP16打包 | 65536 | 2304 | 1302.2 | 949.0 | 1.372× | 954.6 | 59.7% |
+| FP16打包 | 262144 | 288 | 1374.4 | 1023.7 | 1.343× | 442.5 | 27.7% |
+| BF16分离 | 65536 | 2304 | 2696.1 | 967.6 | 2.787× | 936.3 | 58.5% |
+| BF16打包 | 65536 | 2304 | 2698.8 | 966.0 | 2.794× | 937.8 | 58.6% |
+
+独立Default PMU的两种dtype、D2304样本均核对读576 MiB、写288 MiB，等于逻辑字节；
+L2读取命中约0.0008%，向量流水占用约97%。PMU eager任务与上表Graph任务分别保留。
+GM计数吞吐与物理HBM带宽分开报告，kernel replay可能改变cache驻留。
+
+性能入口为`benchmarks.swiglu --physical 5 --baseline OLD.so --library NEW.so
+--tokens 8192 32768 65536 --output runs/swiglu-check`。
+默认入口为`clipped_swiglu_packed`；分离输入传`--entry clipped_swiglu`，
+旧库入口名不同传`--baseline-entry`。离线库须保留同目录的ASC与compile JSON。
+`--eager`供`msprof op --replay-mode=kernel --aic-metrics=Default --kernel-name='*swiglu*'`
+采集，再用`--pmu-summary PROFILE_DIR --output WORKLOAD_DIR`核对GM字节与L2命中率。
+原始CSV、逐次时长、编译命令和库/ASC hash保存在本地忽略的`runs/swiglu_exp_20261106/`；
+新构建位于`build/swiglu_exp_20261106/direct-v2/`，旧库仍位于
+`build/swiglu_div_20261106/baseline/`，版本间没有覆盖已加载的库。
+
 ## 编译器缺口复现
 
 交错 RoPE 要访问 `x[...,0::2]` / `x[...,1::2]`，或将偶/奇 lane 原位交换。
@@ -202,7 +249,8 @@ Draft attention 使用 `load_index` 与 `valid_rows` 将分页 KV 的真实片�
 在本地初始化的 tile 上处理页边界和尾部；不再生成 GM window 或 visible 暂存张量。
 历史独立 gather 所需的 `store_index` 和 GM→UB `valid_rows` 属于通用编译器能力，
 其设备回归仍独立保留，不代表该旧算子继续用于生产。
-RMS scratch按32字节向上对齐，支持D128；rsqrt与SwiGLU reciprocal使用FP32 Newton修正。
+RMS scratch按32字节向上对齐，支持D128；rsqrt使用FP32 Newton修正。
+BF16与FP16 SwiGLU均直接使用默认FP32 div，不再做倒数Newton修正。
 
 mHC 嵌套 raw UB 复用的同步缺陷现已在编译器修复，见 [mHC](mhc.md)。
 CPU 最小回归位于 AscendFlow `tests/sync/test_nested_cell_channels.py`；原始单 UB

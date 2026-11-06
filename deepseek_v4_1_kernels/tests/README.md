@@ -133,15 +133,20 @@ M32769及B1/3/8/21，包含非默认stream和更新输入/权重/scale后的Grap
 精确fixture另检查FP32跨组小量累加与INT8 -128极值；性能对照单独保存在`runs/`。
 
 `operators:router_grouped` 验证top-k直接输出GMM metadata、稳定分桶、主/draft形状与Graph；
-`operators:mxfp4_swiglu` 验证独立FP16输入输出、FP32核内计算，含真实TP维度和32K；
+`operators:swiglu` 验证独立FP16输入输出、FP32核内计算，含真实TP维度和32K；
 直接模块入口的`--dims`检查原生FP16输入/输出尺寸，并同时验证metadata指定有效
 前缀与未使用尾部canary。EP/TP性能统一使用`benchmarks.mxfp4_decode_sweep`，
 以`msprof op --replay-mode=kernel`采集一次eager调用，扫描batch和激活专家数；
 Graph正确性由独立operator与integration测试验证。
 `integration:router_grouped_moe` 串联router、GMM1、融合激活、GMM2和SGLang BF16边界，
 覆盖TP1/2/4/8本地分片；trace断言零AICPU、两次dtype转换、两阶段GEMM及一次融合激活。
-相应性能入口是 `benchmarks.router_grouped` 和 `benchmarks.mxfp4_swiglu`；
+相应性能入口是 `benchmarks.router_grouped` 和 `benchmarks.swiglu_torch`；
 原始数据保存在本地忽略的 `runs/mxfp4_grouped/`。
+
+`operators:attention_elementwise --only elementwise` 另覆盖BF16分离/打包SwiGLU的
+32K行、极端负gate、更新输入Graph和打包输出canary；原有数值容差保持不变。
+`benchmarks.swiglu` 对比独立旧/新库的Graph设备task，或作为`msprof op` eager负载，
+记录库/ASC/编译身份、有效GM带宽及PMU读写量与L2命中率，见[算子合同](../docs/ascendflow_ops.md)。
 
 八卡启动链路另有独立入口（先绑定对应物理设备，设置 `DSV41_NATIVE_DIR`，
 完整构建需要 `moe_routes` 和 `mxfp4_weight` 组件）：

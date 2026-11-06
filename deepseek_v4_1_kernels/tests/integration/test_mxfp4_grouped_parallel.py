@@ -150,7 +150,7 @@ def run(args):
                         >= 2
                     ), kernels
                     assert (
-                        sum(v for k, v in kernels.items() if "mxfp4_swiglu" in k) == 1
+                        sum(v for k, v in kernels.items() if "clipped_swiglu_packed" in k) == 1
                     ), kernels
                 partials.append(actual.float())
                 references.append(expected.float())

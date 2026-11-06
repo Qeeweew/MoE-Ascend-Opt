@@ -5,6 +5,7 @@ from importlib import import_module
 _EXPORTS = {
     "RMSNorm": "elementwise",
     "ClippedSwiGLU": "elementwise",
+    "PackedClippedSwiGLU": "elementwise",
     "WindowAttention": "attention",
     "SparseAttention": "attention",
     "DraftAttention": "attention",
@@ -35,7 +36,6 @@ _EXPORTS = {
     "DSparkSchedule": "dspark_schedule",
     "MXFP4GroupedGemm": "mxfp4_grouped_gemm",
     "MXFP4LocalExperts": "mxfp4_grouped_gemm",
-    "MXFP4SwiGLU": "mxfp4_grouped_gemm",
     "MoERoutes": "moe_routes",
     "MXFP4WeightPacker": "mxfp4_weight",
     "Int4Gemm": "int4",

@@ -17,7 +17,11 @@ import torch_npu  # noqa: F401
 from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.builders.ascendflow import build_operator
 from deepseek_v4_1_kernels.ops.attention import SparseAttention, WindowAttention
-from deepseek_v4_1_kernels.ops.elementwise import ClippedSwiGLU, RMSNorm
+from deepseek_v4_1_kernels.ops.elementwise import (
+    ClippedSwiGLU,
+    PackedClippedSwiGLU,
+    RMSNorm,
+)
 from deepseek_v4_1_kernels.paths import ROOT
 from deepseek_v4_1_kernels.tests.references.attention import (
     attention_data,
@@ -43,7 +47,10 @@ def elementwise(runtime, directory, records):
     norm = RMSNorm(runtime)
     swiglu = ClippedSwiGLU(runtime)
     for mode, op, d in (("rms", norm, 5120), ("swiglu", swiglu, 2304)):
-        for m in (0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 257):
+        rows = (0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 257)
+        if mode == "swiglu":
+            rows += (2048, 32768)
+        for m in rows:
             x = torch.randn(m, d).bfloat16()
             if mode == "rms":
                 if m:
@@ -110,7 +117,58 @@ def elementwise(runtime, directory, records):
                     )
                 )
 
+    packed_swiglu(runtime, records)
     task_queue_order(runtime, directory, records)
+
+
+def packed_swiglu(runtime, records):
+    op = PackedClippedSwiGLU(runtime, dimension=2304)
+    for m in (0, 1, 6, 33, 2048, 32768):
+        x = torch.empty((m, 4608), device="npu", dtype=torch.bfloat16)
+        storage = torch.full((m * 2304 + 64,), 123, device="npu", dtype=torch.bfloat16)
+        out = storage[32:-32].view(m, 2304)
+        call = op.bind(x, out=out)
+        stream = torch.npu.Stream()
+        graph = None
+        for replay in range(3):
+            source = (torch.randn(m, 4608) * 15).bfloat16()
+            if m:
+                source[0, :12] = torch.tensor(
+                    [-1e30, -1000, -100, -85, -80, -30, -10, -1, 0, 1, 10, 1000]
+                ).bfloat16()
+                source[0, 2307:2309] = 10
+            gate, up = source.float().chunk(2, -1)
+            expected = (
+                torch.nn.functional.silu(gate.clamp(max=10)) * up.clamp(-10, 10)
+            ).bfloat16()
+            with torch.npu.stream(stream):
+                x.copy_(source)
+                if graph is None:
+                    call()
+                else:
+                    graph.replay()
+            stream.synchronize()
+            records.append(
+                compare(
+                    out,
+                    expected,
+                    f"swiglu_packed/M{m}/{'eager' if replay == 0 else 'graph' + str(replay)}",
+                    atol=0.0001,
+                    rtol=0.008,
+                )
+            )
+            if m:
+                # Tiny BF16 outputs must pass a relative check; the ordinary
+                # absolute tolerance would hide an accidental lower clamp.
+                torch.testing.assert_close(
+                    out[0, 3:5].cpu(), expected[0, 3:5], rtol=0.008, atol=0
+                )
+            assert bool((storage[:32] == 123).all())
+            assert bool((storage[-32:] == 123).all())
+            if graph is None:
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph, stream=stream):
+                    call()
 
 
 def task_queue_order(runtime, directory, records):

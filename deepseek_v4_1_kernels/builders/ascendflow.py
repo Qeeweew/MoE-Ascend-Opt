@@ -21,7 +21,8 @@ COMPILER = ROOT.parent / "AscendFlow"
 OPERATORS = {
     "rms_norm": ("elementwise.py", "rms_norm"),
     "clipped_swiglu": ("elementwise.py", "clipped_swiglu"),
-    "mxfp4_swiglu": ("elementwise.py", "mxfp4_swiglu"),
+    "clipped_swiglu_packed": ("elementwise.py", "clipped_swiglu_packed"),
+    "clipped_swiglu_packed_prefix": ("elementwise.py", "clipped_swiglu_packed_prefix"),
     "swa": ("swa.py", "swa_mla"),
     "draft_swa": ("swa.py", "draft_swa"),
     "mhc_project": ("mhc_project.py", "mhc_project"),

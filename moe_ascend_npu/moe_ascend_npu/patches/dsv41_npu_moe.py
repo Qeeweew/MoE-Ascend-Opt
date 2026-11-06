@@ -57,9 +57,9 @@ def projections(experts, hidden, width, policy="small"):
 
 @cache
 def activation(width):
-    from deepseek_v4_1_kernels.ops.mxfp4_grouped_gemm import MXFP4SwiGLU
+    from deepseek_v4_1_kernels.ops.elementwise import PackedClippedSwiGLU
 
-    return MXFP4SwiGLU(logical_d=width, prefix=True)
+    return PackedClippedSwiGLU(dimension=width, dtype="f16", prefix=True)
 
 
 class ExpertScratch:

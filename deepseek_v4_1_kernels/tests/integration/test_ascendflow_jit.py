@@ -39,7 +39,7 @@ def main():
         DraftAttention,
         MXFP4GroupedGemm,
         MXFP4LocalExperts,
-        MXFP4SwiGLU,
+        PackedClippedSwiGLU,
         RMSNorm,
         W8A8Group,
         WindowAttention,
@@ -171,10 +171,10 @@ def main():
 
         gate_up = torch.randn(6, 128, dtype=torch.float16).npu()
         out = torch.empty(6, 64, dtype=torch.float16, device="npu:0")
-        op = MXFP4SwiGLU(owner, logical_d=64, limit=7.0)
+        op = PackedClippedSwiGLU(owner, dimension=64, limit=7.0, dtype="f16")
         libraries.add(op.kernel.library._name)
         check(
-            "mxfp4_swiglu",
+            "clipped_swiglu_packed",
             op.bind(gate_up, out=out),
             gate_up,
             out,
@@ -299,7 +299,7 @@ def main():
         with next(profile_dir.rglob("kernel_details.csv")).open() as stream:
             names = Counter(row["Name"] for row in csv.DictReader(stream))
         assert sum(v for k, v in names.items() if "mxfp4_grouped_gemm" in k) == 2, names
-        assert sum(v for k, v in names.items() if "mxfp4_swiglu" in k) == 1, names
+        assert sum(v for k, v in names.items() if "clipped_swiglu_packed" in k) == 1, names
         records.append(dict(operator="prepared_moe_launches", gemm=2, activation=1))
 
         q = torch.randn(1, 64, 512, dtype=torch.bfloat16).npu()
