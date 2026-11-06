@@ -28,7 +28,10 @@ def run(args):
         x = (rng.standard_normal((rows, 2 * d)) * 15).astype(np.float16)
         if rows:
             edges = np.array(
-                [-65504, -1000, -100, -30, -10, -1, -0.0, 0.0, 1, 10, 11, 65504],
+                [
+                    -65504, -1000, -100, -90, -89, -88, -85, -80,
+                    -30, -10, -1, -0.0, 0.0, 1, 10, 11, 65504,
+                ],
                 dtype=np.float16,
             )
             x.flat[: min(len(edges), x.size)] = edges[: min(len(edges), x.size)]

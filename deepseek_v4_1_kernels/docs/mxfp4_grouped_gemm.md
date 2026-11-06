@@ -115,9 +115,9 @@ plain/grouped 共用解码、buffer、gemm_rows 与 gemm_panel；完整块使用
 
 `ops.PackedClippedSwiGLU(dtype="f16")` 读取 `[gate,up]`，仅在UB内转FP32：gate先上限clamp10，
 up对称clamp±10，再做SiLU和乘法，直接写FP16；没有 `up+1`。
-利用`gate<=CLAMP<=10`，统一FP32计算`sigmoid=exp(gate)/(1+exp(gate))`，
-再乘gate和up；BF16使用同一计算流程。没有额外gate下限或倒数Newton修正。
-CLAMP合同为`0<CLAMP<=10`。D 为正32倍数，
+统一FP32计算`sigmoid=1/(1+exp(-gate))`，再乘gate和up；BF16使用同一计算流程。
+没有额外gate下限或倒数Newton修正，CLAMP要求为正值；默认仍为V4.1的10。
+极大负gate的exp可为+inf，910B默认div对其倒数返回0。D 为正32倍数，
 内部补齐64 lane，只保存逻辑列；没有 FP32 显存中间张量。
 
 TP8激活严格读取`[M,576]`、输出`[M,288]`。可选`gate_up=`和`activation=`

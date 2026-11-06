@@ -53,9 +53,10 @@ RMSNorm与分离SwiGLU默认40个group，打包SwiGLU由JIT读取设备AIV数；
 `ClippedSwiGLU(dtype="bf16"/"f16")` 接收分离Gate/Up，
 `PackedClippedSwiGLU(dtype="bf16"/"f16", prefix=False/True)` 接收`[gate,up]`。
 三种DSL入口共享`swiglu_rows`；dtype、布局与行块在编译时特化，与权重量化格式无关。
-gate上限已保证`gate<=CLAMP<=10`，FP16/BF16统一使用FP32
-`sigmoid=exp(gate)/(1+exp(gate))`，再乘gate和up；没有按dtype选择的计算分支，
-没有额外下限裁剪、符号比较、where或倒数修正。CLAMP合同为`0<CLAMP<=10`。
+FP16/BF16统一使用FP32 `sigmoid=1/(1+exp(-gate))`，再乘gate和up；
+没有按dtype选择的计算分支，没有额外下限裁剪、符号比较、where或倒数修正。
+模型默认CLAMP=10，接口要求CLAMP>0，不再为公式附加CLAMP上限。
+极大负gate的exp可为+inf，910B默认div实测返回0，sigmoid输出有限。
 所有输入布局和dtype在M>=80时统一使用两行块，其余使用单行块；
 有效前缀从设备Rows读取，Graph捕获前须预热相应行块。
 
@@ -196,27 +197,29 @@ ASCEND_RT_VISIBLE_DEVICES=4 ASCEND_DEVICE_ID=0 msprof \
 
 2026-11-06，数值验证固定物理5，性能新旧库对照固定物理6，均为910B3、40 AIV。
 CANN 9.1.0、`-O2`，AscendFlow `3c70b8b`。两种存储dtype的生成ASC具有相同FP32
-运算与同步序列，只在输入/输出转换和类型声明上不同；统一使用上文的正指数公式。
+运算与同步序列，只在输入/输出转换和类型声明上不同；统一使用倒数sigmoid。
 117项FP16、94项BF16 elementwise、396项shared MLP比较及531项CPU检查通过；
 保持原容差。额外以零绝对容差核对BF16 gate为−85/−80时的微小非零输出。
+无clip的独立FP32 sigmoid另覆盖±3e38及指数溢出边界，18个exp输出为+inf的输入
+仍得到有限sigmoid；实测输出范围[0,1]，更新输入Graph也通过。
 
 新旧库使用相同输入/输出地址，交替执行3轮，每轮每版本20次Graph replay。
-旧库为最初带倒数Newton修正的实现；加速包含删除修正、统一FP32公式、统一行块调度三项变化。
-BF16旧库每任务单行，新库与FP16统一为两行；所有布局均已验收更新输入Graph。
+旧库为`bc5474a`的正指数公式，新库改为`1/(1+exp(-gate))`；分块、dtype、布局相同。
+D2304任务时长增加约2.5%，D288基本持平；未增加倒数修正或放宽容差。
 下表为设备task中位数，排除构建、分配、传输及host提交间隔。
 有效带宽按两份16-bit输入与一份输出的`6*M*D`字节计算，峰值分母为1600 GB/s；
 该比率不是HBM硬件利用率计数器。大问题性能入口抽17行检查数值，独立数值测试覆盖完整输出。
 
-| 输入 | M | D | 旧task us | 新task us | 加速 | 有效GB/s | 峰值比率 |
+| 输入 | M | D | 旧task us | 新task us | 速度比(旧/新) | 有效GB/s | 峰值比率 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| FP16打包 | 65536 | 2304 | 1302.2 | 949.0 | 1.372× | 954.6 | 59.7% |
-| FP16打包 | 262144 | 288 | 1374.4 | 1023.7 | 1.343× | 442.5 | 27.7% |
-| BF16分离 | 65536 | 2304 | 2696.1 | 967.6 | 2.787× | 936.3 | 58.5% |
-| BF16打包 | 65536 | 2304 | 2698.8 | 966.0 | 2.794× | 937.8 | 58.6% |
+| FP16打包 | 65536 | 2304 | 948.6 | 972.7 | 0.975× | 931.4 | 58.2% |
+| FP16打包 | 262144 | 288 | 1023.6 | 1023.5 | 1.000× | 442.6 | 27.7% |
+| BF16分离 | 65536 | 2304 | 967.4 | 990.9 | 0.976× | 914.3 | 57.1% |
+| BF16打包 | 65536 | 2304 | 964.3 | 988.6 | 0.975× | 916.4 | 57.3% |
 
 独立Default PMU的两种dtype、D2304样本均核对读576 MiB、写288 MiB，等于逻辑字节；
-L2读取命中约0.0008%，向量流水占用约97%。PMU eager任务与上表Graph任务分别保留。
-GM计数吞吐与物理HBM带宽分开报告，kernel replay可能改变cache驻留。
+PMU eager任务与上表Graph任务分别保留。GM计数吞吐与物理HBM带宽分开报告，
+kernel replay可能改变cache驻留。
 
 性能入口为`benchmarks.swiglu --physical 5 --baseline OLD.so --library NEW.so
 --tokens 8192 32768 65536 --output runs/swiglu-check`。
@@ -224,9 +227,9 @@ GM计数吞吐与物理HBM带宽分开报告，kernel replay可能改变cache驻
 旧库入口名不同传`--baseline-entry`。离线库须保留同目录的ASC与compile JSON。
 `--eager`供`msprof op --replay-mode=kernel --aic-metrics=Default --kernel-name='*swiglu*'`
 采集，再用`--pmu-summary PROFILE_DIR --output WORKLOAD_DIR`核对GM字节与L2命中率。
-原始CSV、逐次时长、编译命令和库/ASC hash保存在本地忽略的`runs/swiglu_exp_20261106/`；
-新构建位于`build/swiglu_exp_20261106/direct-v2/`，旧库仍位于
-`build/swiglu_div_20261106/baseline/`，版本间没有覆盖已加载的库。
+原始CSV、逐次时长、编译命令和库/ASC hash保存在本地忽略的`runs/swiglu_reciprocal_20261106/`；
+新构建位于`build/swiglu_reciprocal_20261106/current/`，旧库位于
+`build/swiglu_exp_20261106/direct-v2/`，版本间没有覆盖已加载的库。
 
 ## 编译器缺口复现
 

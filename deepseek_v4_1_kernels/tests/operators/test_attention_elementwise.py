@@ -133,8 +133,11 @@ def packed_swiglu(runtime, records):
         for replay in range(3):
             source = (torch.randn(m, 4608) * 15).bfloat16()
             if m:
-                source[0, :12] = torch.tensor(
-                    [-1e30, -1000, -100, -85, -80, -30, -10, -1, 0, 1, 10, 1000]
+                source[0, :16] = torch.tensor(
+                    [
+                        -1e30, -1000, -100, -85, -80, -30, -10, -1,
+                        0, 1, 10, 1000, -90, -89, -88, -87,
+                    ]
                 ).bfloat16()
                 source[0, 2307:2309] = 10
             gate, up = source.float().chunk(2, -1)

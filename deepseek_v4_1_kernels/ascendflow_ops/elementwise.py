@@ -75,8 +75,8 @@ def rms_norm(
 
 @N.inline
 def swiglu_rows(Gate, Up, Y, M, D, CLAMP, GROUPS, group, ROWS, DTYPE, PACKED):
-    assert D > 0 and D % 32 == 0 and CLAMP > 0.0 and CLAMP <= 10.0, (
-        "whole vector lanes and V4.1 clamp in (0, 10]"
+    assert D > 0 and D % 32 == 0 and CLAMP > 0.0, (
+        "whole vector lanes and positive clamp"
     )
     assert DTYPE == "bf16" or DTYPE == "f16", "16-bit floating storage"
     assert ROWS > 0, "positive row tile"
@@ -90,7 +90,9 @@ def swiglu_rows(Gate, Up, Y, M, D, CLAMP, GROUPS, group, ROWS, DTYPE, PACKED):
     negative = N.alloc_ub((WIDTH,), N.f32)
     work = N.alloc_ub((WIDTH,), N.f32)
     limit = N.alloc_ub((WIDTH,), N.f32)
+    ones = N.alloc_ub((WIDTH,), N.f32)
     N.fill(limit, -CLAMP)
+    N.fill(ones, 1.0)
     if ROWS > 1:
         for slot in N.unroll(2):
             N.fill(gate16.at(slot), 0.0)
@@ -155,11 +157,11 @@ def swiglu_rows(Gate, Up, Y, M, D, CLAMP, GROUPS, group, ROWS, DTYPE, PACKED):
             N.mul(up, -1.0, out=up)
             N.maximum(up, limit, out=up)
             N.mul(up, -1.0, out=up)
-            # gate <= CLAMP <= 10: exp(gate) is finite in FP32 for both
-            # storage dtypes. exp(g)/(1+exp(g)) needs no lower bound or select.
-            N.exp(gate, out=negative)
-            N.add(negative, 1.0, out=work)
-            N.div(negative, work, out=negative)
+            # negative already holds -clipped_gate. Use the same reciprocal
+            # sigmoid for both storage dtypes, without Newton refinement.
+            N.exp(negative, out=work)
+            N.add(work, 1.0, out=work)
+            N.div(ones, work, out=negative)
             N.mul(gate, negative, out=work)
             N.mul(work, up, out=work)
             N.cast(work, out=packed.at(task)[:WIDTH])
