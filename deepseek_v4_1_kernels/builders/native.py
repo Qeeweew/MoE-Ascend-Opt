@@ -91,9 +91,8 @@ def build_native(
         command = ["cmake", "--build", str(workspace), "--parallel", str(jobs)]
         if force:
             command.append("--clean-first")
-        # Each BM is a separate compiler target with three default weight/scale
-        # combinations. Budget a bounded compiler interval per parallel wave.
-        waves = (3 + jobs - 1) // jobs if "quant_grouped_gemm" in names else 1
+        # Nine BM/BN compilation units, with a bounded budget per parallel wave.
+        waves = (9 + jobs - 1) // jobs if "quant_grouped_gemm" in names else 1
         run(command, output / "build.log", time.monotonic() + MAX_BUILD_SECONDS * waves)
         if _sources() != sources:
             raise RuntimeError("sources changed during build; rerun before publishing")

@@ -93,23 +93,27 @@ Graph资格；INT4使用独立signed −8…7及FP16 group32参考。`--metadata
 省略则检查GroupList。性能入口`benchmarks.int4_grouped_gemm`分别记录唯一权重量与
 M tile重读量，并用Default PMU逐次核对AIV实际GM→UB字节；见[权重带宽](../docs/int4_grouped_gemm.md)。
 
-同一资格入口加 `--native` 可验收 Ascend C grouped GEMM，
+同一资格入口加 `--native` 可验收 Ascend C grouped GEMM，始终使用紧凑 metadata，
+不接受 GroupList，也无需 `--metadata`；检查 Python 与 C++ 入口拒绝旧格式。
 `--weight-format` 选择 MXFP4 或 INT4，`--block-m 16/128/256` 可固定计算块。
 native MXFP4 使用统一的 UINT8 高字节布局，符号标记与精确缩放覆盖全部次正规 scale。
 `--fp16-scales` 仅用于显式启用 `--enable-mxfp4-fp16-scales` 的参考库，
 默认库在绑定时拒绝该组合。INT4 始终用 FP16 scale。
 默认覆盖 decode、medium、prefill；添加 `--gemv` 验收每专家 0–16 行的批量 GEMV：
 空组、稀疏/密集/共享/混合专家、完整输出与 canary，以及更新 A/P/scale/路由的 7 次 Graph replay。
-先显式运行 `build --components quant_grouped_gemm`；统一扩展包含 BM16/128/256，
-K/N 是运行时参数，新增尺寸无需编译。`operators.test_quant_grouped_gemm_small_tiles`
-覆盖六组通用尺寸、全部 BM、两格式/路由及动态 Graph；测试不隐式编译。
+先显式运行 `build --components quant_grouped_gemm`；统一扩展按 BM/BN 编译9个单元，包含 BM16/128/256；
+每个单元仅按 WeightEncoding 实例化两种默认格式，共18个 mixed kernel。
+K/N、存储/发布 K步长是运行时参数，Cube/解码块容量由 BM/BN 推导，
+新增尺寸无需编译。step和调度下标用32位普通除法/取余，GM地址偏移使用64位。
+`operators.test_quant_grouped_gemm_small_tiles`
+覆盖八组尺寸（含 K288/320 的分块输出和 K 尾块）、全部 BM、两格式及动态 Graph；测试不隐式编译。
 `operators.test_quant_grouped_gemm_scales` 独立检查全部40个合法scale指数、
-混合正规/次正规数、三种BM/两种路由、输入符号与scale原地更新、eager/Graph及canary。
+混合正规/次正规数、三种BM/紧凑路由、输入符号与scale原地更新、eager/Graph及canary。
 性能脚本 `benchmarks.quant_grouped_gemm --shapes KxN ...`
 分别支持 msprof 主 kernel 与 `--graph` 完整调用计时，详见[原生合同](../docs/quant_grouped_gemm.md)。
 默认路由为 6:1、36:6、36:36、96:6；`--cases` 指定其他行数/活跃专家数，
 `--mean global --row-bound capacity` 验证生产调用方的保守提示，
-`--distribution hot --placement tail --grouplist` 检查热点与长空洞。
+`--distribution hot --placement tail` 检查热点与稀疏专家编号。
 
 原 `repros/mhc_nested_raw.py` 已纳入 `probes/mhc_nested_raw.py` 和
 `compiler/test_nested_raw.py`。CPU 反例与同步回归属于 AscendFlow 自身的

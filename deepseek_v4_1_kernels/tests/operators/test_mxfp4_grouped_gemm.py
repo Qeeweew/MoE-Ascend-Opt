@@ -89,7 +89,6 @@ def run(args):
                 args.n,
                 experts=args.experts,
                 weight_format=args.weight_format,
-                metadata=args.metadata,
                 block_m=args.block_m,
             )
         else:
@@ -146,7 +145,7 @@ def run(args):
         row_hints = {}
 
         def compute(x, p, s, gl, out, metadata):
-            routing = metadata if args.metadata else gl
+            routing = metadata if args.native or args.metadata else gl
             if args.native:
                 key = tuple(t.data_ptr() for t in (x, p, s, routing, out))
                 if key not in native_bound:
@@ -179,7 +178,7 @@ def run(args):
             xx, yy = probe[:k].view(1, k), probe[:n].view(1, n)
             gl = p.new_zeros((e,), dtype=torch.int64)
             metadata = metadata_values([0] * e).npu()
-            routing = metadata if args.metadata else gl
+            routing = metadata
             # Invalid weight/scale pairs must fail at bind, before any launch.
             from deepseek_v4_1_kernels.ops.quant_grouped_gemm import (
                 mxfp4_fp16_scales_enabled,
@@ -204,6 +203,20 @@ def run(args):
             first = op.bind(xx, p, s, routing, out=yy, **hints)
             again = op.bind(xx, p, s, routing, out=yy, **hints)
             assert first.workspace.data_ptr() == again.workspace.data_ptr()
+            # A cumulative GroupList is no longer a native routing input.
+            for invoke in (
+                lambda: op.bind(xx, p, s, gl, out=yy, **hints),
+                lambda: torch.ops.dsv41.quant_gmm(
+                    xx, p, s, gl, yy, first.workspace,
+                    first.block_m, args.weight_format == "int4",
+                ),
+            ):
+                try:
+                    invoke()
+                except (ValueError, RuntimeError) as error:
+                    assert "compact metadata capacity" in str(error), str(error)
+                else:
+                    raise AssertionError("native GEMM accepted a GroupList")
             other_stream = torch.npu.Stream()
             with torch.npu.stream(other_stream):
                 other = op.bind(xx, p, s, routing, out=yy, **hints)
@@ -381,7 +394,10 @@ def main():
     )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--build", action="store_true")
-    parser.add_argument("--metadata", action="store_true")
+    parser.add_argument(
+        "--metadata", action="store_true",
+        help="use compact metadata in the AscendFlow reference (native always uses it)",
+    )
     parser.add_argument(
         "--gemv", action="store_true", help="qualify per-expert M=0..16"
     )

@@ -113,7 +113,6 @@ def workload(args):
                     experts=args.experts,
                     block_m=args.block_m,
                     weight_format=fmt,
-                    metadata=not args.grouplist,
                 )
                 for fmt in ("mxfp4", "int4")
             }
@@ -133,7 +132,7 @@ def workload(args):
                     logical_k=k,
                     logical_n=n,
                     experts=args.experts,
-                    metadata=not args.grouplist,
+                    metadata=True,
                     panel_k=params["PANEL_K"],
                 )
                 for fmt, cls in (("mxfp4", MXFP4GroupedGemm), ("int4", Int4GroupedGemm))
@@ -166,7 +165,7 @@ def workload(args):
                     begin += int(count)
                 entries += [-1] * (4 * (args.experts + 1) - len(entries))
                 routing = torch.tensor(
-                    np.cumsum(counts).tolist() if args.grouplist else entries,
+                    entries,
                     dtype=torch.int64,
                     device="npu:0",
                 )
@@ -282,7 +281,7 @@ def workload(args):
                             rows=rows,
                             active=active,
                             distribution=args.distribution,
-                            routing="grouplist" if args.grouplist else "metadata",
+                            routing="metadata",
                             expert_rows=counts[counts > 0].tolist(),
                             active_expert_ids=np.flatnonzero(counts).tolist(),
                             sample=sample,
@@ -327,6 +326,37 @@ def summarize(args):
         samples.append((int(file.parent.name), file, row))
     samples.sort(key=lambda item: item[0])
 
+    # Each tile/encoding symbol numbers profiler samples independently.
+    # ABI 11 symbols shared both formats; those use the recorded launch order.
+    runtime_groups = {}
+    for sample in samples:
+        tile = re.search(r"quant_grouped_gemm_bm(\d+)_bn(\d+)", sample[2]["Op Name"])
+        if tile:
+            encoding = re.search(
+                r"WeightEncodingE([0-3])E|WeightEncoding::(Int4Fp16|Mxfp4\w+)",
+                sample[2]["Op Name"],
+            )
+            fmt = None
+            if encoding:
+                value, word = encoding.groups()
+                fmt = "int4" if value == "0" or word == "Int4Fp16" else "mxfp4"
+            runtime_groups.setdefault((*map(int, tile.groups()), fmt), []).append(sample)
+    assigned, runtime_ids = {}, set()
+    for (bm, bn, fmt), values in runtime_groups.items():
+        records = [
+            r for r in report["records"]
+            if r["backend"] == "native" and r["bm"] == bm and r["bn"] == bn
+            and (fmt is None or r["format"] == fmt)
+        ]
+        if len(values) != len(records):
+            raise ValueError(
+                f"unmatched runtime samples for BM{bm}/BN{bn}: {len(values)} vs {len(records)}"
+            )
+        for record, sample in zip(records, values):
+            assigned[id(record)] = sample
+            runtime_ids.add(id(sample))
+    samples = [s for s in samples if id(s) not in runtime_ids]
+
     def classify(sample):
         name = sample[2]["Op Name"]
         if "quant_grouped_gemm" in name:
@@ -353,7 +383,10 @@ def summarize(args):
         for f in ("mxfp4", "int4")
     }
     for key, values in groups.items():
-        expected = sum((r["backend"], r["format"]) == key for r in report["records"])
+        expected = sum(
+            (r["backend"], r["format"]) == key and id(r) not in assigned
+            for r in report["records"]
+        )
         if len(values) != expected:
             raise ValueError(
                 f"unmatched profiler samples for {key}: {len(values)} vs {expected}"
@@ -362,12 +395,15 @@ def summarize(args):
     for record in report["records"]:
         backend = record["backend"]
         key = backend, record["format"]
-        _, file, row = groups[key][offsets[key]]
-        offsets[key] += 1
+        if id(record) in assigned:
+            _, file, row = assigned[id(record)]
+        else:
+            _, file, row = groups[key][offsets[key]]
+            offsets[key] += 1
         us = float(row["Task Duration(us)"])
         duration_metrics(record, us, report)
         record.update(basic_csv=str(file.resolve()), kernel=row["Op Name"])
-    if len(samples) != len(report["records"]):
+    if len(samples) + len(assigned) != len(report["records"]):
         raise ValueError("unmatched device tasks")
     report["summary"] = compare_records(report["records"])
     if any(args.profile.rglob("Memory*.csv")):
@@ -442,7 +478,6 @@ def main():
         default=[(6, 1), (36, 6), (36, 36), (96, 6)],
     )
     parser.add_argument("--experts", type=int, default=384)
-    parser.add_argument("--grouplist", action="store_true")
     parser.add_argument(
         "--placement", choices=("prefix", "spread", "tail"), default="prefix"
     )

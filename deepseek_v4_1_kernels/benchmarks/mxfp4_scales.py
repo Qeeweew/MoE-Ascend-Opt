@@ -53,7 +53,7 @@ def main():
     exponent = np.broadcast_to(np.arange(104, 144, dtype=np.uint8), (n, 40)).copy()
     codes = np.full((n, k // 2), 0x11, dtype=np.uint8)
     for bm in (16, 128, 256):
-        op = NativeGroupedGemm(k, n, experts=1, block_m=bm, metadata=False)
+        op = NativeGroupedGemm(k, n, experts=1, block_m=bm)
         pk = op.params["PANEL_K"]
         p, s = pack_experts(
             [(codes, exponent)], n=n, k=k, count=1, panel_k=pk, compact_scales=True
@@ -61,8 +61,10 @@ def main():
         xh = np.zeros((40, k), dtype=np.float16)
         xh[np.arange(40), np.arange(40) * 32] = 1
         x, p, s = (torch.from_numpy(v).npu() for v in (xh, p, s))
-        end = torch.tensor([40], dtype=torch.int64, device="npu:0")
-        actual = op(x, p, s, end).cpu().numpy()
+        metadata = torch.tensor(
+            [1, 40, 0, 1, 0, 0, 40, 0], dtype=torch.int64, device="npu:0"
+        )
+        actual = op(x, p, s, metadata).cpu().numpy()
         expected = np.broadcast_to(
             np.ldexp(np.ones((40, 1)), np.arange(104, 144)[:, None] - 128), (40, n)
         ).astype(np.float16)
@@ -71,7 +73,7 @@ def main():
 
     for k, n in ((5120, 4608), (2304, 5120), (5120, 576), (288, 5120)):
         e = args.experts
-        op = NativeGroupedGemm(k, n, experts=e, metadata=False)
+        op = NativeGroupedGemm(k, n, experts=e)
         c, ex = fixture(1, n, k)
         ph, sh = pack_experts(
             zip(c, ex),
@@ -94,14 +96,17 @@ def main():
         ]
         for m in (1, 6, 16, 64, 512):
             x = torch.randn((e * m, k), dtype=torch.float16, device="npu:0") * 0.125
-            ends = torch.arange(1, e + 1, device="npu:0", dtype=torch.int64) * m
+            entries = [e, e * m, 0, 1]
+            for expert in range(e):
+                entries.extend([expert, expert * m, m, 0])
+            metadata = torch.tensor(entries, device="npu:0", dtype=torch.int64)
             outputs = [x.new_empty((len(x), n)) for _ in range(2)]
             stream.wait_stream(torch.npu.current_stream())
             calls, graphs = [], []
             for s, out in zip((s16, s8), outputs):
                 with torch.npu.stream(stream):
                     call = op.bind(
-                        x, p, s, ends, out=out, max_expert_rows=m, mean_expert_rows=m
+                        x, p, s, metadata, out=out, max_expert_rows=m, mean_expert_rows=m
                     )
                     call()
                 stream.synchronize()

@@ -32,52 +32,49 @@ def run(args):
     x = torch.from_numpy(source).npu()
     records = []
     for bm in (16, 128, 256):
-        for metadata in (False, True):
-            op = NativeGroupedGemm(k, n, experts=experts, block_m=bm, metadata=metadata)
+        op = NativeGroupedGemm(k, n, experts=experts, block_m=bm)
 
-            def pack(exponent):
-                return pack_experts(
-                    [(codes, exponent)] * experts,
-                    k=k, n=n, count=experts,
-                    panel_k=op.params["PANEL_K"], compact_scales=True,
-                )
-
-            ph, sh = pack(exponents)
-            packed, scales = (torch.from_numpy(v).npu() for v in (ph, sh))
-            entries = [40, 80, 120]
-            if metadata:
-                entries = [3, 120, 0, 1, 0, 0, 40, 0, 1, 40, 40, 0, 2, 80, 40, 0]
-            routing = torch.tensor(entries, dtype=torch.int64, device="npu:0")
-            storage = torch.full(
-                (capacity * n + 512,), 123, dtype=torch.float16, device="npu:0"
+        def pack(exponent):
+            return pack_experts(
+                [(codes, exponent)] * experts,
+                k=k, n=n, count=experts,
+                panel_k=op.params["PANEL_K"], compact_scales=True,
             )
-            out = storage[256:-256].view(capacity, n)
-            bound = op.bind(x, packed, scales, routing, out=out)
+
+        ph, sh = pack(exponents)
+        packed, scales = (torch.from_numpy(v).npu() for v in (ph, sh))
+        entries = [3, 120, 0, 1, 0, 0, 40, 0, 1, 40, 40, 0, 2, 80, 40, 0]
+        routing = torch.tensor(entries, dtype=torch.int64, device="npu:0")
+        storage = torch.full(
+            (capacity * n + 512,), 123, dtype=torch.float16, device="npu:0"
+        )
+        out = storage[256:-256].view(capacity, n)
+        bound = op.bind(x, packed, scales, routing, out=out)
+        bound()
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
             bound()
-            torch.npu.synchronize()
-            graph = torch.npu.NPUGraph()
-            with torch.npu.graph(graph):
-                bound()
-            for update in range(3):
-                exponent = exponents if update % 2 == 0 else exponents[:, ::-1].copy()
-                _, updated_scales = pack(exponent)
-                scales.copy_(torch.from_numpy(updated_scales))
-                sign = -1 if update == 2 else 1
-                x.copy_(torch.from_numpy(source * sign))
-                expected = np.full((capacity, n), 123, dtype=np.float16)
-                values = np.ldexp(np.ones(40), exponent[0].astype(np.int16) - 128)
-                expected[:120] = np.tile(values * sign, experts)[:, None]
-                for invoke in (bound, graph.replay):
-                    out.fill_(123)
-                    invoke()
-                    torch.npu.synchronize()
-                    np.testing.assert_array_equal(
-                        out.cpu().numpy().view(np.uint16), expected.view(np.uint16)
-                    )
-                    assert bool((storage[:256] == 123).all())
-                    assert bool((storage[-256:] == 123).all())
-                records.append(dict(bm=bm, metadata=metadata, update=update))
-            del graph, bound, op
+        for update in range(3):
+            exponent = exponents if update % 2 == 0 else exponents[:, ::-1].copy()
+            _, updated_scales = pack(exponent)
+            scales.copy_(torch.from_numpy(updated_scales))
+            sign = -1 if update == 2 else 1
+            x.copy_(torch.from_numpy(source * sign))
+            expected = np.full((capacity, n), 123, dtype=np.float16)
+            values = np.ldexp(np.ones(40), exponent[0].astype(np.int16) - 128)
+            expected[:120] = np.tile(values * sign, experts)[:, None]
+            for invoke in (bound, graph.replay):
+                out.fill_(123)
+                invoke()
+                torch.npu.synchronize()
+                np.testing.assert_array_equal(
+                    out.cpu().numpy().view(np.uint16), expected.view(np.uint16)
+                )
+                assert bool((storage[:256] == 123).all())
+                assert bool((storage[-256:] == 123).all())
+            records.append(dict(bm=bm, update=update))
+        del graph, bound, op
     report = dict(status="passed", health=health, records=records, checks=len(records) * 2)
     (args.output / "device.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(dict(status="passed", checks=report["checks"])))

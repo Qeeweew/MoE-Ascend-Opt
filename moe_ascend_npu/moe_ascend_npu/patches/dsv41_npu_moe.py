@@ -38,7 +38,6 @@ def _projections(experts, hidden, width, device):
                 k,
                 n,
                 experts=experts,
-                metadata=True,
                 device=torch.device("npu", device),
                 runtime=runtime,
             )

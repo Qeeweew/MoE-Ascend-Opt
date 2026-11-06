@@ -3,8 +3,6 @@
 import argparse
 import json
 import math
-import subprocess
-from pathlib import Path
 
 import pytest
 from deepseek_v4_1_kernels.benchmarks.quant_grouped_gemm import (
@@ -18,118 +16,8 @@ from deepseek_v4_1_kernels.ops.quant_grouped_gemm import (
 )
 
 
-def test_runtime_task_division_covers_32_bit_boundary_and_64_bit_fallback(tmp_path):
-    header = Path(__file__).resolve().parents[2] / "native/quant_grouped_gemm/tiling.h"
-    source = tmp_path / "division.cpp"
-    source.write_text(
-        f'#include "{header}"\n'
-        + r"""
-int main() {
-    uint64_t state = 17;
-    for (uint32_t d : {1u, 2u, 3u, 5u, 7u, 11u, 20u, 31u, 32u, 33u, 64u,
-                       257u, 65535u, 1048573u, 2147483647u, 4294967295u}) {
-        auto fast = dsv41::gmm::make_divisor(d);
-        for (uint64_t n : {0ull, 1ull, 4294967294ull, 4294967295ull, 4294967296ull,
-                           4294967297ull, 9223372036854775807ull})
-            if (fast.divide(n) != n / d) return 1;
-        for (int i = 0; i < 10000; ++i) {
-            state = state * 6364136223846793005ull + 1;
-            uint64_t n = i & 1 ? uint32_t(state) : state;
-            if (fast.divide(n) != n / d) return 2;
-        }
-    }
-}
-"""
-    )
-    # std::initializer_list is only used by this independent test driver.
-    source.write_text("#include <initializer_list>\n" + source.read_text())
-    binary = tmp_path / "division"
-    subprocess.run(
-        ["g++", "-std=c++17", "-O2", str(source), "-o", str(binary)], check=True
-    )
-    subprocess.run([str(binary)], check=True)
-
-
-def test_pruned_variants_cover_unchanged_tiling_and_have_reachable_witnesses(tmp_path):
-    header = Path(__file__).resolve().parents[2] / "native/quant_grouped_gemm/tiling.h"
-    source = tmp_path / "reachability.cpp"
-    source.write_text(
-        f'#include "{header}"\n'
-        + r"""
-#include <climits>
-#include <set>
-#include <tuple>
-#include <vector>
-using namespace dsv41::gmm;
-
-// Frozen pre-pruning host policy, independent of the reachability proof.
-Geometry previous(int k, int n, int bm) {
-    Geometry best{};
-    int width = n % 128 == 0 ? 128 : 64;
-    int pk = k <= 320 ? k : gcd(k, width == 64 ? 512 : 256);
-    int bn = width == 128 && n % 256 == 0 ? 256 : width;
-    if (bm >= 128) {
-        bn = width;
-        for (int v = width; v <= 256; v += width)
-            if (n % v == 0 && bm * v <= 32768) bn = v;
-    }
-    bool split_n = (bn / width) % 2 == 0;
-    for (int sk = 32; sk <= 1024; sk += 32) {
-        if (k % sk || !(pk % sk == 0 || (bm == 16 && !split_n && sk == 2 * pk)))
-            continue;
-        auto g = tile_geometry(bm, bn, width, sk, k > sk);
-        if (!g[STEP_K]) continue;
-        g[K] = k; g[N] = n; g[PANEL_K] = pk;
-        best = g;
-    }
-    return best;
-}
-
-static_assert(reachable_variant(16, 64, 64, 1024, true));
-static_assert(!reachable_variant(16, 64, 64, 96, true));
-static_assert(!reachable_variant(256, 256, 128, 32, false));
-int main() {
-    using Key = std::tuple<int,int,int,int,bool>;
-    std::set<Key> compiled, observed;
-    for (int bm : {16,128,256})
-        for (int bn : {64,128,192,256}) for (int width : {64,128})
-            for (int sk = 32; sk <= 1024; sk += 32) for (bool long_k : {false,true})
-                if (reachable_variant(bm,bn,width,sk,long_k))
-                    compiled.emplace(bm,bn,width,sk,long_k);
-    std::vector<int> ks, ns;
-    // Exhaustive small dimensions cross all panel/step choices and N residues.
-    for (int k = 32; k <= 8192; k += 32) ks.push_back(k);
-    for (int n = 64; n <= 768; n += 64) ns.push_back(n);
-    // Include the full INT32 boundary and random dimensions far beyond the
-    // finite witness range; pruning must never become a matrix-size limit.
-    for (int i = 0; i < 32; ++i) ks.push_back(INT_MAX / 32 * 32 - i * 32);
-    for (int i = 0; i < 12; ++i) ns.push_back(INT_MAX / 64 * 64 - i * 64);
-    uint64_t state = 29;
-    for (int i = 0; i < 256; ++i) {
-        state = state * 6364136223846793005ull + 1;
-        ks.push_back(int(state % (INT_MAX / 32) + 1) * 32);
-    }
-    for (int bm : {16,128,256}) for (int k : ks) for (int n : ns) {
-        auto g = geometry(k,n,bm), old = previous(k,n,bm);
-        for (int i = 0; i < Fields; ++i)
-            if (g.values[i] != old.values[i]) return 1;
-        Key key{bm,int(g[BN]),int(g[PACK_N]),int(g[STEP_K]),k > g[STEP_K]};
-        if (!g[STEP_K] || !compiled.count(key)) return 2;
-        observed.insert(key);
-    }
-    return compiled == observed ? 0 : 3;
-}
-"""
-    )
-    binary = tmp_path / "reachability"
-    subprocess.run(
-        ["g++", "-std=c++17", "-O2", str(source), "-o", str(binary)], check=True
-    )
-    subprocess.run([str(binary)], check=True)
-
-
 @pytest.mark.parametrize(
-    "k,n", [(5120, 4608), (2304, 5120), (5120, 576), (288, 5120), (512, 256)]
+    "k,n", [(5120, 4608), (2304, 5120), (5120, 576), (288, 5120), (320, 256), (512, 256)]
 )
 def test_native_geometries_fit_real_arch22_budgets(k, n):
     previous_pack = None
@@ -145,15 +33,14 @@ def test_native_geometries_fit_real_arch22_budgets(k, n):
         parts = bn // width
         rows = sk // 2 if parts % 2 else sk
         parts = parts if parts % 2 else parts // 2
-        for key, correction_vectors in (("MICRO_K", 1), ("MICRO_K_MXFP4", 3)):
-            mk = p[key]
-            base = parts * (rows * width + 4 * math.ceil(rows / 32) * width) + 1536
-            assert (
-                base + 2 * correction_vectors * mk * width + 2 * parts * rows * width
-                <= 192 * 1024
-            )
-            decode_rows = rows * parts if rows % 32 == 0 else rows
-            assert decode_rows % mk == 0 and (mk == 16 or mk % 32 == 0)
+        mk = p["MICRO_K"]
+        code_bytes = parts * rows * width // 2
+        scale_bytes = parts * math.ceil(rows / 32) * width * 2
+        # Minimum live output is one microtile or the whole short panel.
+        # The full fixed address map is also checked by device static_assert.
+        decoded = min(parts * rows * width * 2, 2 * mk * width)
+        assert 2 * code_bytes + 3 * scale_bytes + 2 * decoded + 2 * mk * width + 512 <= 192 * 1024
+        assert mk >= 32 and mk % 32 == 0
 
 
 def test_joined_compute_panel_preserves_storage_and_fits_l1():
@@ -261,7 +148,7 @@ def test_low_expert_occupancy_reuses_panels_without_changing_storage(k):
     )
 
 
-@pytest.mark.parametrize("encoding", ["legacy", "e8m0", "fp16_high", "fp16", "demangled"])
+@pytest.mark.parametrize("encoding", ["legacy", "e8m0", "fp16_high", "fp16", "demangled", "runtime", "encoding_template"])
 def test_profiler_local_indices_cannot_mix_weight_formats(tmp_path, encoding):
     # Each kernel numbers its own samples from zero. Deliberately interleave
     # formats in the application and give their device durations distinct values.
@@ -270,14 +157,20 @@ def test_profiler_local_indices_cannot_mix_weight_formats(tmp_path, encoding):
     records = []
     mx_name = "quant_grouped_gemmILi128ELi256ELi128ELi256ELb1ELb0ELi1EE"
     int_name = "quant_grouped_gemmILi128ELi128ELi128ELi128ELb0ELb1ELi0EE"
-    if encoding == "demangled":
+    if encoding == "runtime":
+        mx_name = int_name = "quant_grouped_gemm_bm128_bn128"
+    elif encoding == "encoding_template":
+        mx_name = "quant_grouped_gemm_bm128_bn128ILN5dsv413gmm14WeightEncodingE1EE"
+        int_name = "quant_grouped_gemm_bm128_bn128ILN5dsv413gmm14WeightEncodingE0EE"
+    elif encoding == "demangled":
         mx_name = "quant_grouped_gemm<128, 256, 128, 256, false, dsv41::gmm::WeightEncoding::Mxfp4E8M0, 1>"
         int_name = "quant_grouped_gemm<128, 256, 128, 256, true, dsv41::gmm::WeightEncoding::Int4Fp16, 1>"
     elif encoding != "legacy":
         value = {"e8m0": 1, "fp16_high": 2, "fp16": 3}[encoding]
         mx_name = f"quant_grouped_gemmILi128ELi256ELi128ELi256ELb0ELN5dsv413gmm14WeightEncodingE{value}ELi1EE"
         int_name = "quant_grouped_gemmILi128ELi128ELi128ELi128ELb1ELN5dsv413gmm14WeightEncodingE0ELi0EE"
-    for backend, fmt, us, name in [
+    counters = {}
+    sequence = [
         (
             "native",
             "mxfp4",
@@ -292,8 +185,19 @@ def test_profiler_local_indices_cannot_mix_weight_formats(tmp_path, encoding):
             int_name,
         ),
         ("ascendflow", "mxfp4", 30, "mxfp4_grouped_gemm"),
-    ]:
-        path = profile / name / "0" / "OpBasicInfo.csv"
+    ]
+    expected = [10, 40, 20, 30]
+    if encoding in ("runtime", "encoding_template"):
+        sequence += [
+            ("native", "mxfp4", 70, mx_name),
+            ("native", "mxfp4", 50, mx_name.replace("_bm128", "_bm16")),
+            ("native", "int4", 60, int_name.replace("_bm128", "_bm16")),
+        ]
+        expected += [70, 50, 60]
+    for backend, fmt, us, name in sequence:
+        index = counters.get(name, 0)
+        counters[name] = index + 1
+        path = profile / name / str(index) / "OpBasicInfo.csv"
         path.parent.mkdir(parents=True)
         import csv
 
@@ -309,6 +213,7 @@ def test_profiler_local_indices_cannot_mix_weight_formats(tmp_path, encoding):
                 n=128,
                 rows=6,
                 active=6,
+                bm=16 if "_bm16_" in name else 128, bn=128,
                 unique_weight_bytes=27648,
                 issued_weight_bytes=27648,
                 useful_flops=98304,
@@ -319,7 +224,7 @@ def test_profiler_local_indices_cannot_mix_weight_formats(tmp_path, encoding):
     )
     summarize(argparse.Namespace(output=workload, profile=profile))
     result = json.loads((workload / "profile.json").read_text())
-    assert [r["task_us"] for r in result["records"]] == [10, 40, 20, 30]
+    assert [r["task_us"] for r in result["records"]] == expected
 
 
 @pytest.mark.parametrize("samples", [7, 8])

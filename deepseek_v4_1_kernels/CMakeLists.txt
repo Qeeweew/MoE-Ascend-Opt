@@ -62,17 +62,24 @@ foreach(op IN LISTS DSV41_COMPONENTS)
     target_link_libraries(dsv41_kernels PRIVATE dsv41_grouped_gemm_metadata_launch dsv41_grouped_gemm_metadata_cpu
       ascendc_runtime profapi ascend_dump unified_dlog mmpa c_sec)
   elseif(op STREQUAL "quant_grouped_gemm")
-    # Compile the one source in parallel for fixed M tiles. K/N remain runtime data.
+    # One compilation unit per reachable M/N tile; problem dimensions stay runtime.
     foreach(bm 16 128 256)
-      set(target dsv41_quant_gmm_bm${bm})
-      ascendc_library(${target} STATIC native/quant_grouped_gemm/grouped_gemm.asc)
-      target_compile_definitions(${target} PRIVATE
-        DSV41_GMM_BM=${bm} DSV41_GMM_ENTRY=dsv41_quant_gmm_bm${bm}
-        DSV41_MXFP4_FP16_SCALES=$<BOOL:${DSV41_MXFP4_FP16_SCALES}>)
-      target_compile_options(${target} PRIVATE -O2 --cce-auto-sync=off
-        -mllvm -cce-aicore-dcpreload-args=false)
-      target_include_directories(${target} PRIVATE "${CANN_ROOT}/include")
-      target_link_libraries(dsv41_kernels PRIVATE ${target})
+      foreach(bn 64 128 192 256)
+        if((bm EQUAL 16 AND bn EQUAL 192) OR (bm EQUAL 256 AND bn GREATER 128))
+          continue()
+        endif()
+        set(target dsv41_quant_gmm_bm${bm}_bn${bn})
+        ascendc_library(${target} STATIC native/quant_grouped_gemm/grouped_gemm.asc)
+        target_compile_definitions(${target} PRIVATE
+          DSV41_GMM_BM=${bm} DSV41_GMM_BN=${bn}
+          DSV41_MXFP4_FP16_SCALES=$<BOOL:${DSV41_MXFP4_FP16_SCALES}>
+          DSV41_GMM_ENTRY=dsv41_quant_gmm_bm${bm}_bn${bn}
+          DSV41_GMM_KERNEL=quant_grouped_gemm_bm${bm}_bn${bn})
+        target_compile_options(${target} PRIVATE -O2 --cce-auto-sync=off
+          -mllvm -cce-aicore-dcpreload-args=false)
+        target_include_directories(${target} PRIVATE "${CANN_ROOT}/include")
+        target_link_libraries(dsv41_kernels PRIVATE ${target})
+      endforeach()
     endforeach()
   else()
     ascendc_library(dsv41_${op}_device STATIC "native/${op}/${op}.asc")

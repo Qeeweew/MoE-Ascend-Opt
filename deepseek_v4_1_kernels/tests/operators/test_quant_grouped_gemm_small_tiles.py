@@ -40,6 +40,8 @@ def run(args):
             (96, 64),
             (96, 128),
             (96, 192),
+            (288, 256),
+            (320, 256),
             (512, 256),
             (224, 320),
             (736, 704),
@@ -68,89 +70,86 @@ def run(args):
                         torch.from_numpy(values).npu().expand(experts, -1).contiguous()
                     )
                 scales = torch.empty_like(scale_values[0])
-                for metadata in (False, True):
-                    routing = torch.zeros(
-                        4 + 4 * experts if metadata else experts,
-                        dtype=torch.int64,
-                        device="npu:0",
+                routing = torch.zeros(
+                    4 + 4 * experts,
+                    dtype=torch.int64,
+                    device="npu:0",
+                )
+                for bm in (16, 128, 256):
+                    op = NativeGroupedGemm(
+                        k,
+                        n,
+                        experts=experts,
+                        weight_format=fmt,
+                        block_m=bm,
                     )
-                    for bm in (16, 128, 256):
-                        op = NativeGroupedGemm(
-                            k,
-                            n,
-                            experts=experts,
-                            weight_format=fmt,
-                            metadata=metadata,
-                            block_m=bm,
-                        )
-                        call = op.bind(x, p, scales, routing, out=out)
-                        x.zero_()
-                        routing.zero_()
+                    assert op.geometry_for_rows(capacity, experts) == op.params
+                    assert op.geometry_for_counts([1, 6, 17]) == op.params
+                    call = op.bind(x, p, scales, routing, out=out)
+                    x.zero_()
+                    routing.zero_()
+                    call()
+                    stream.synchronize()
+                    graph = torch.npu.NPUGraph()
+                    with torch.npu.graph(graph, stream=stream):
                         call()
-                        stream.synchronize()
-                        graph = torch.npu.NPUGraph()
-                        with torch.npu.graph(graph, stream=stream):
-                            call()
-                        checked = 0
-                        for index, counts in enumerate(distributions):
-                            ends = np.cumsum(counts)
-                            host_route = ends
-                            if metadata:
-                                host_route = np.full(
-                                    4 + 4 * experts, -1, dtype=np.int64
-                                )
-                                host_route[:4] = [
-                                    sum(v > 0 for v in counts),
-                                    ends[-1],
-                                    0,
-                                    1,
-                                ]
-                                begin, offset = 0, 4
-                                for expert, count in enumerate(counts):
-                                    if count:
-                                        host_route[offset : offset + 4] = [
-                                            expert,
-                                            begin,
-                                            count,
-                                            0,
-                                        ]
-                                        offset += 4
-                                    begin += count
-                            routing.copy_(torch.from_numpy(host_route))
-                            factor = 0.5 if index % 2 else 1.0
-                            scales.copy_(scale_values[index % 2])
-                            for invoke in (call, graph.replay):
-                                source = (
-                                    rng.standard_normal((capacity, k)) / 8
-                                ).astype(np.float16)
-                                x.copy_(torch.from_numpy(source))
-                                out.fill_(123)
-                                invoke()
-                                stream.synchronize()
-                                valid = int(ends[-1])
-                                expected = np.full((capacity, n), 123, dtype=np.float16)
-                                expected[:valid] = (
-                                    source[:valid].astype(np.float64)
-                                    @ (weights[fmt].astype(np.float64) * factor).T
-                                ).astype(np.float16)
-                                np.testing.assert_allclose(
-                                    out.cpu(), expected, rtol=0.002, atol=0.002
-                                )
-                                np.testing.assert_array_equal(out[valid:].cpu(), 123)
-                                assert bool((storage[:256] == 123).all())
-                                assert bool((storage[-256:] == 123).all())
-                                checked += 1
-                        records.append(
-                            dict(
-                                k=k,
-                                n=n,
-                                format=fmt,
-                                metadata=metadata,
-                                bm=bm,
-                                checks=checked,
-                            )
+                    checked = 0
+                    for index, counts in enumerate(distributions):
+                        ends = np.cumsum(counts)
+                        host_route = np.full(
+                            4 + 4 * experts, -1, dtype=np.int64
                         )
-                        del graph, call, op
+                        host_route[:4] = [
+                            sum(v > 0 for v in counts),
+                            ends[-1],
+                            0,
+                            1,
+                        ]
+                        begin, offset = 0, 4
+                        for expert, count in enumerate(counts):
+                            if count:
+                                host_route[offset : offset + 4] = [
+                                    expert,
+                                    begin,
+                                    count,
+                                    0,
+                                ]
+                                offset += 4
+                            begin += count
+                        routing.copy_(torch.from_numpy(host_route))
+                        factor = 0.5 if index % 2 else 1.0
+                        scales.copy_(scale_values[index % 2])
+                        for invoke in (call, graph.replay):
+                            source = (
+                                rng.standard_normal((capacity, k)) / 8
+                            ).astype(np.float16)
+                            x.copy_(torch.from_numpy(source))
+                            out.fill_(123)
+                            invoke()
+                            stream.synchronize()
+                            valid = int(ends[-1])
+                            expected = np.full((capacity, n), 123, dtype=np.float16)
+                            expected[:valid] = (
+                                source[:valid].astype(np.float64)
+                                @ (weights[fmt].astype(np.float64) * factor).T
+                            ).astype(np.float16)
+                            np.testing.assert_allclose(
+                                out.cpu(), expected, rtol=0.002, atol=0.002
+                            )
+                            np.testing.assert_array_equal(out[valid:].cpu(), 123)
+                            assert bool((storage[:256] == 123).all())
+                            assert bool((storage[-256:] == 123).all())
+                            checked += 1
+                    records.append(
+                        dict(
+                            k=k,
+                            n=n,
+                            format=fmt,
+                            bm=bm,
+                            checks=checked,
+                        )
+                    )
+                    del graph, call, op
     result = dict(
         status="passed",
         health=health,

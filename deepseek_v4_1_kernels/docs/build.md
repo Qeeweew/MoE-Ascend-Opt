@@ -40,7 +40,7 @@ cmake --build deepseek_v4_1_kernels/build/cmake --parallel 2
 Router、CED、FP8 解码、DSpark schedule 与 MXFP4 prefill。
 MoE 的 gather/GEMM/activate/GEMM/scatter 整专家提交也在扩展内部，直接调用链接的 kernel。
 draft attention 直接读取分页 KV；已移除独立 GM draft-window gather。
-统一 native ABI 为 7，Engram history 使用紧凑 `[slots,3]` INT32；
+统一 native ABI 为 12，Engram history 使用紧凑 `[slots,3]` INT32；
 旧库须重新构建，不能与新 Python 接口混用。
 通用路由组件为 `moe_routes`，Python 接口为 `MoERoutes`；GroupList 转紧凑表的
 组件与 Torch 算子统一名为 `grouped_gemm_metadata`，两者都不限定权重量化格式。
@@ -50,11 +50,17 @@ draft attention 直接读取分页 KV；已移除独立 GM draft-window gather�
 C++ 从 Tensor 提取 shape、dtype、stride，执行校验和 launch 选择。
 Python 保留调用适配、checkpoint/CPU 元数据加载和显式输出容器；不传裸地址或 tiling 结构。
 
-量化 grouped GEMM 的 BM 选择、按 stream 的 workspace、L2 bypass 和预绑定执行
-均由 C++ `QuantGemm` / `BoundQuantGemm` 管理。K/N、专家数与路由是运行时数据，
-仅有限的 tile 资源配置使用模板；一次离线构建支持所有合法 K/N，无 shape 列表或 JIT。
-同一个 `grouped_gemm.asc` 按五种 BM 并行编译，再静态链接进统一扩展。
-host/device 共用 C++ 资源计算；没有逐几何插件或 family。
+量化 grouped GEMM 使用普通 `torch.ops.dsv41.quant_gmm`，不注册配置或预绑定类。
+Python 复用 stream/BM 对应的 workspace，PyTorch 负责 Graph 捕获/replay。
+BM/BN 均由 CMake 宏固定，共9个编译单元；UB/L1/L0 地址图由这两个参数编译期确定。
+设备模板只保留 `WeightEncoding`，默认共18个 mixed kernel，分别裁剪 INT4+FP16 scale
+与 MXFP4+UINT8 scale 的解码分支。K/N、存储/发布 K panel 使用运行时标量；
+路由只接受紧凑 metadata。Cube K 与解码块容量由 BM/BN 编译期确定，
+两格式共用，最后不足一块的 K/行数单独处理。UB 解码始终双缓冲，
+输出容量按 BM/BN 编译期固定；超出容量的 panel 分块输出，不运行时切成单槽。
+循环计数与调度下标使用32位整数和普通除法/取余，GM 地址偏移使用64位。
+同一个 `grouped_gemm.asc` 按9个合法 BM/BN 组合并行编译，再静态链接进统一扩展。
+一次离线构建支持所有合法 K/N，无 shape 白名单、逐几何插件或 JIT。
 `--cce-auto-sync=off` 只用于该 kernel，流水同步在源文件显式维护。
 
 ## AscendFlow
@@ -142,19 +148,7 @@ bash scripts/serve_dsv41_cpu_offload.sh --check-only
 设备数值与 eager/Graph 验证见[测试入口](../tests/README.md)。原始日志与产物保留在忽略的
 `runs/`、`build/` 中，不提交；HTTP 性能验收范围见[算子状态](../OPERATOR_STATUS.md)。
 
-本轮目录与 binding 重构在 910B3 上通过 518 项 CPU 测试、9 项 resident scratch 测试，
-以及 CED、position/quant/cache、Router/plan/grouped、compressor、Engram、FP8、QLI、
-DSpark、MXFP4 pack/prefill/metadata 与 routes 串联的数值和 Graph 回归。
-MXFP4/INT4 × GroupList/metadata 共 116 项 grouped GEMM 数值/canary/Graph 用例通过，
-另检查真实 C++ 绑定的 workspace 按 stream 隔离、复用与 A/C 别名拒绝。
-14 个 device 源文件与重构前逐字节相同。
-
-同卡交错 Graph A/B 覆盖四组 K/N、48 专家、每专家 M=1/16/64/512 和两种权重格式，
-32 点输出逐位一致；原裸 launcher / C++ binding 的耗时比为 0.9899–1.0047，中位 1.0003。
-这是本次 binding 迁移的对照；完整模型 HTTP 与原 AscendFlow 全性能矩阵本轮未重跑。
-原始结果保存在本地忽略的 `runs/native-reorg/`。
-
-量化 GEMM 后续已改为运行时 K/N、静态 tile 直接链接，统一 ABI 升至7，
-移除独立 family builder / manifest / dlopen。526项CPU/arena检查及1920项
-小尺寸数值、canary和Graph检查通过。短M的既有L0C冲突已按CANN的MMAD
-`PIPE_M` barrier合同修复；模型尺寸和性能结论见[量化 GEMM 合同](quant_grouped_gemm.md)。
+当前数值与 Graph 验收结论见[算子状态](../OPERATOR_STATUS.md)，量化 grouped GEMM
+的固定双缓冲、编译实例数与性能口径见[原生合同](quant_grouped_gemm.md)。
+原生 GEMM 只接受紧凑 metadata；GroupList 仍由独立 AscendFlow 参考接口及
+`grouped_gemm_metadata` 转换组件验收，不是原生 GEMM 的可选路由格式。
