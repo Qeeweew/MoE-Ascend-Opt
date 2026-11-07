@@ -35,6 +35,7 @@ COMPONENTS = (
     "mxfp4_weight",
     "grouped_gemm_metadata",
     "quant_grouped_gemm",
+    "page_metadata",
 )
 
 

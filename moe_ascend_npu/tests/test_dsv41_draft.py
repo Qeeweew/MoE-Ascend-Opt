@@ -116,6 +116,7 @@ class DSparkDraftTest(unittest.TestCase):
             req[i].copy_(torch.arange(1024, device="npu", dtype=torch.int32) + (1 + (i - 1) * 8) * 128)
         pool = SimpleNamespace(get_swa_buffer=lambda layer: caches[layer],
             translate_loc_from_full_to_swa=lambda loc: loc,
+            full_to_swa_index_mapping=torch.arange(65 * 128, dtype=torch.int64, device="npu"),
             caches=caches)
         return SimpleNamespace(token_to_kv_pool=pool,
             server_args=SimpleNamespace(max_running_requests=8),

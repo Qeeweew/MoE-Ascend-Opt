@@ -28,7 +28,8 @@ find_library(TORCH_NPU_LIBRARY torch_npu PATHS "${torch_npu_root}/lib" REQUIRED 
 find_library(NUMA_LIBRARY numa REQUIRED)
 
 set(DSV41_ALL_COMPONENTS engram qli engram_ops position_quant compressor router ced fp8_weight
-  dspark_schedule mxfp4_prefill moe_routes mxfp4_weight grouped_gemm_metadata quant_grouped_gemm)
+  dspark_schedule mxfp4_prefill moe_routes mxfp4_weight grouped_gemm_metadata quant_grouped_gemm
+  page_metadata)
 set(DSV41_COMPONENTS "${DSV41_ALL_COMPONENTS}" CACHE STRING "Native operators to link")
 option(DSV41_MXFP4_FP16_SCALES "Build MXFP4 with FP16 scales for reference comparisons" OFF)
 add_library(dsv41_kernels SHARED native/common/library.cpp native/host_memory/binding.cpp)

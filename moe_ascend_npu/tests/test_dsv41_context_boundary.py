@@ -29,6 +29,7 @@ def main():
         num_req_slots=2, request_window=None,
         register_request_state_owner=lambda owner: None,
         translate_loc_from_full_to_swa=lambda value: value,
+        full_to_swa_index_mapping=torch.arange(pages * 128, dtype=torch.int64, device='npu'),
         index_pools={r: SimpleNamespace(index_k_buffer=[torch.empty(
             (pages,128//r,128), dtype=torch.int8, device='npu')]) for r in (1,2)},
     )

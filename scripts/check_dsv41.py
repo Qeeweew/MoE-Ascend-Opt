@@ -105,10 +105,16 @@ def main():
             flush=True,
         )
     w8a8 = os.environ["MOE_DSV41_W8A8"] == "1"
+    try:
+        if os.environ.get("DSV41_DRAFT_PAGE_METADATA_NATIVE") == "1":
+            getattr(library, "draft_page_metadata")
+    except AttributeError as error:
+        raise SystemExit(f"{error}\nRebuild the selected native library with page_metadata") from error
     print(
         f"Physical NPUs: {','.join(physical)}; W8A8 G256: target={int(w8a8)} "
         f"draft={int(w8a8 and os.environ.get('MOE_DSV41_DRAFT_W8A8', '1') == '1')} "
-        f"shared={int(w8a8 and os.environ.get('MOE_DSV41_SHARED_W8A8', '1') == '1')}",
+        f"shared={int(w8a8 and os.environ.get('MOE_DSV41_SHARED_W8A8', '1') == '1')}; "
+        f"quantization={'ascendflow' if w8a8 else 'disabled'}",
         flush=True,
     )
     print(f"Native kernels: {native_library_path()}", flush=True)

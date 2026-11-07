@@ -25,6 +25,7 @@ class DSV41DraftBackend(AttentionBackend):
     attn_backend_list = None
     forward_metadata = None
     kv_index_translator = None
+    page_metadata = None
 
     def __init__(self, runner):
         from ascendflow.runtime.torch import default_runtime
@@ -38,6 +39,22 @@ class DSV41DraftBackend(AttentionBackend):
         self.device = torch.device("npu", torch.npu.current_device())
         self.runtime = default_runtime()
         self.position = PositionQuant(device=self.device)
+        # Old immutable extensions remain usable. Explicit 0 supports matched
+        # A/B runs; auto adopts the fused operator only after it was built.
+        native_metadata = os.environ.get("DSV41_DRAFT_PAGE_METADATA_NATIVE", "auto")
+        if native_metadata not in ("auto", "0", "1"):
+            raise ValueError("DSV41_DRAFT_PAGE_METADATA_NATIVE requires auto, 0 or 1")
+        has_native_metadata = (
+            hasattr(torch.ops.dsv41, "draft_page_metadata")
+            and isinstance(getattr(self.pool, "full_to_swa_index_mapping", None), torch.Tensor)
+        )
+        if native_metadata == "1" and not has_native_metadata:
+            raise RuntimeError("native draft metadata requires page_metadata and a full-to-SWA mapping")
+        self.page_metadata = None
+        if native_metadata != "0" and has_native_metadata:
+            from deepseek_v4_1_kernels.ops.page_metadata import DraftPageMetadata
+
+            self.page_metadata = DraftPageMetadata(device=self.device)
         heads = int(getattr(runner.model_config.hf_config, "num_attention_heads", 64))
         args = runner.server_args
         attn_tp = getattr(args, "tp_size", 1) // getattr(args, "attn_dp_size", 1)
@@ -80,6 +97,15 @@ class DSV41DraftBackend(AttentionBackend):
         meta = self.forward_metadata
         batch, block = meta.batch, meta.block
         requests = meta.requests[:batch]
+        if self.page_metadata is not None:
+            self.page_metadata(
+                self.req_pool.req_to_token,
+                self.pool.full_to_swa_index_mapping,
+                requests, meta.prefix, meta.full_slots,
+                cu=meta.cu, lengths=meta.lengths, table=meta.table,
+                slots=meta.slots, routed_rows=meta.routed_rows, block=block,
+            )
+            return
         live = requests > 0
         cu = torch.arange(batch + 1, device=self.device, dtype=torch.int32) * block
         meta.cu.copy_(cu)

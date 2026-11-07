@@ -34,6 +34,7 @@ _EXPORTS = {
     "TailMetadata": "ced",
     "tail_capacity": "ced",
     "DSparkSchedule": "dspark_schedule",
+    "DraftPageMetadata": "page_metadata",
     "MXFP4GroupedGemm": "mxfp4_grouped_gemm",
     "MXFP4LocalExperts": "mxfp4_grouped_gemm",
     "MoERoutes": "moe_routes",
