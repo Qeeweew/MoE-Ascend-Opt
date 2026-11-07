@@ -32,23 +32,31 @@ def _quantize_group(
 ):
     assert K > 0 and K % GROUP_SIZE == 0, "positive M and group-aligned K required"
     assert GROUP_SIZE == 128 or GROUP_SIZE == 256, "group128/256 required"
-    assert ROWS % 16 == 0 and ROWS * GROUP_SIZE <= 8192, (
+    assert ROWS % 8 == 0 and ROWS * GROUP_SIZE <= 8192, (
         "rows need bounded complete Vector groups"
     )
     raw = T.alloc_ub((ROWS, GROUP_SIZE), T.bf16, slots=2)
     x = T.alloc_ub((ROWS, GROUP_SIZE), T.f32)
-    temp = T.alloc_ub((ROWS, GROUP_SIZE), T.f32)
-    normalized = T.alloc_ub((ROWS, GROUP_SIZE), T.f16)
-    quant = T.alloc_ub((ROWS, GROUP_SIZE), T.i8, slots=2)
-    integers = T.alloc_ub((ROWS, GROUP_SIZE), T.i32)
-    partial = T.alloc_ub((ROWS * (GROUP_SIZE // 8),), T.f32)
+    # Separate hot Vector operand bank phases using existing scalar storage.
+    # G256 ROWS32: x/integers and temp/normalized differ by 256 bytes.
+    # No extra allocation, arithmetic or synchronization is introduced.
     statistic = T.alloc_ub((ROWS,), T.f32)
     minimum = T.alloc_ub((ROWS,), T.f32)
+    temp = T.alloc_ub((ROWS, GROUP_SIZE), T.f32)
+    normalized = T.alloc_ub((ROWS, GROUP_SIZE), T.f16)
     scale32 = T.alloc_ub((ROWS,), T.f32)
-    scale16 = T.alloc_ub((ROWS,), T.f16, slots=2)
+    quant = T.alloc_ub((ROWS, GROUP_SIZE), T.i8, slots=2)
+    # Eight FP16 scales occupy 16 B, but DMA reads a complete 32-B UB block.
+    # Keep the enclosing block explicitly initialized; GM writes remain valid-only.
+    SCALE_ROWS = 16 if ROWS == 8 else ROWS
+    scale16 = T.alloc_ub((SCALE_ROWS,), T.f16, slots=2)
+    integers = T.alloc_ub((ROWS, GROUP_SIZE), T.i32)
+    partial = T.alloc_ub((ROWS * (GROUP_SIZE // 8),), T.f32)
     broadcast = T.alloc_ub((ROWS, 8), T.f32)
     for slot in T.unroll(2):
         T.fill(raw.at(slot), 0)
+        if ROWS == 8:
+            T.fill(scale16.at(slot), 0)
     T.fill(minimum, 0.000000059604644775390625)
     SPAN = T.min(BATCHES, GROUPS)
     for wave in T.serial(T.ceildiv(BATCHES, GROUPS)):
@@ -92,12 +100,15 @@ def _quantize_group(
                     )
                     initial = T.mul(maxima, 0.007874015748031496, out=scale32)
                     bounded = T.maximum(initial, minimum, out=scale32)
-                    stored = T.cast(bounded, out=scale16.at(tile))
+                    stored = T.cast(bounded, out=scale16.at(tile)[:ROWS])
                     rounded = T.cast(stored, out=scale32)
                     divided = T.div(x, rounded[:, None], out=temp, scratch=broadcast)
                     rounded_int = T.cast(divided, out=integers)
                     rounded_float = T.cast(rounded_int, out=temp)
                     half = T.cast(rounded_float, out=normalized)
+                    # Preserve the original saturated signed INT8 conversion.
+                    # Stored subnormal scales can yield |x/scale|>127.5;
+                    # -128 is valid for the downstream INT8 Cube GEMM.
                     q = T.cast(half, out=quant.at(tile))
                 with T.Stage(2, name="store"):
                     T.copy(
@@ -107,7 +118,7 @@ def _quantize_group(
                         ],
                         valid_rows=mvalid,
                     )
-                    T.copy(stored, scales[kg, row : row + ROWS], valid=mvalid)
+                    T.copy(scale16.at(tile), scales[kg, row : row + SCALE_ROWS], valid=mvalid)
 
 
 @jit(disjoint_external=True)

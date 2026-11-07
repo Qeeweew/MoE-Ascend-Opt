@@ -9,7 +9,7 @@ FIX_SCALE = 2.0**-6
 
 
 def quantize_group(x, group_size=128):
-    """Symmetric absmax, FP16 stored scales, then direct FP32→INT8 RNE.
+    """Absmax, FP16 stored scales, then FP32 RNE saturated to [-128,127].
 
     Scale is clamped to the minimum positive FP16 subnormal. Finite source
     groups must have absmax/127 <= 65504 so the requested FP16 scale is finite.
@@ -20,7 +20,7 @@ def quantize_group(x, group_size=128):
     scale = (values.abs().amax(-1) / 127.0).clamp(min=2.0**-24).half()
     if not torch.isfinite(values).all() or not torch.isfinite(scale).all():
         raise ValueError("group scale must be finite and representable in FP16")
-    quant = (values / scale.float()[..., None]).round().clamp(-127, 127).to(torch.int8)
+    quant = (values / scale.float()[..., None]).round().clamp(-128, 127).to(torch.int8)
     return quant.reshape(x.shape).contiguous(), scale.T.contiguous()
 
 

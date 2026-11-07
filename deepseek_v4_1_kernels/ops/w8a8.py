@@ -81,8 +81,15 @@ class PreparedW8A8:
         return self.output
 
 
+def w8a8_quant_rows(m, group_size=256):
+    """Bound Vector padding without limiting the runtime M or batch count."""
+    if m < 1 or group_size not in {128, 256}:
+        raise ValueError("positive M and group128/256 required")
+    return 8 if m <= 8 else 16 if m <= 16 else 8192 // group_size
+
+
 class W8A8Group:
-    """Bind raw activation scales and weight scales pre-folded by G/2."""
+    """AF quantization and GEMM with raw A scales and W scales folded by G/2."""
 
     def __init__(
         self,
@@ -137,7 +144,7 @@ class W8A8Group:
         gemm_entry = w8a8_batched if batched else w8a8_group
         quant_parameters = dict(
             K=k,
-            ROWS=8192 // self.group_size,
+            ROWS=w8a8_quant_rows(m, self.group_size),
             GROUP_SIZE=self.group_size,
         )
         if batched:
@@ -191,7 +198,7 @@ def fold_weight_scales_(scales, group_size=128):
 
 
 def quantize_weight_group(weight, group_size=128):
-    """Offline symmetric quantization; preserve FP16 scale before INT8 RNE.
+    """Offline absmax quantization; preserve FP16 scale before saturated INT8 RNE.
 
     Quantize using the raw FP16 scale, then fold G/2 into the returned weight
     scales. Returns INT8 [N,K] and folded FP16 scales [K/group_size,N].
@@ -209,7 +216,7 @@ def quantize_weight_group(weight, group_size=128):
         or not torch.isfinite(scale).all().item()
     ):
         raise ValueError("finite weights and representable FP16 scales required")
-    q = (values / scale.float()[..., None]).round().clamp(-127, 127).to(torch.int8)
+    q = (values / scale.float()[..., None]).round().clamp(-128, 127).to(torch.int8)
     return q.reshape(n, k).contiguous(), fold_weight_scales_(
         scale.T.contiguous(), group_size
     )

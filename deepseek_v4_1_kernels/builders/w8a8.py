@@ -7,7 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from deepseek_v4_1_kernels.ops.w8a8 import w8a8_policy
+from deepseek_v4_1_kernels.ops.w8a8 import w8a8_policy, w8a8_quant_rows
 from deepseek_v4_1_kernels.paths import ROOT
 
 
@@ -22,7 +22,7 @@ def build_w8a8(output, *, m, n, k, **policy):
         raise FileExistsError("use a new immutable output directory")
     source = quant_source = ROOT / "ascendflow_ops/w8a8.py"
     group_size = gemm_parameters["GROUP_SIZE"]
-    quant_rows = 8192 // group_size
+    quant_rows = w8a8_quant_rows(m, group_size)
     source_identity = hashlib.sha256(source.read_bytes()).hexdigest()
     build_file(
         quant_source,

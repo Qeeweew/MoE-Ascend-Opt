@@ -111,14 +111,15 @@ class W8A8LinearMethod(UnquantizedLinearMethod):
                     raise ValueError(f"unknown W8A8 merged checkpoint shard: {shard}")
                 self.loaded.add(shard)
             if len(self.loaded) == len(self.parts):
-                from deepseek_v4_1_kernels.ascendflow_ops.w8a8 import (
-                    quantize_bf16_group,
+                from deepseek_v4_1_kernels.ascendflow_ops.w8a8 import quantize_bf16_group
+                from deepseek_v4_1_kernels.ops.w8a8 import (
+                    fold_weight_scales_,
+                    w8a8_quant_rows,
                 )
-                from deepseek_v4_1_kernels.ops.w8a8 import fold_weight_scales_
 
                 quantize_bf16_group(
                     self.pending, param, layer.w8a8_scale,
-                    K=self.k, ROWS=32, GROUP_SIZE=256,
+                    K=self.k, ROWS=w8a8_quant_rows(self.n), GROUP_SIZE=256,
                 )
                 fold_weight_scales_(layer.w8a8_scale, group_size=256)
                 self.pending = None
