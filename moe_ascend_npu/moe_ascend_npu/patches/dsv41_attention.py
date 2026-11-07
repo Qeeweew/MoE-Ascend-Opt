@@ -264,9 +264,11 @@ class DSV41AttentionBackend(AttentionBackend):
         pages = (full_pages // 128).int()
         # FULL and compressed pools share page IDs. SWA pages have a separate
         # allocator, so translate the first token of every FULL page.
-        swa_pages = (
-            self.pool.translate_loc_from_full_to_swa(full_pages.long()) // 128
-        ).int()
+        swa_pages = None
+        if self.request_window is None:
+            swa_pages = (
+                self.pool.translate_loc_from_full_to_swa(full_pages.long()) // 128
+            ).int()
 
         if padding:
             # MLP sync aligns token rows to attention TP (or the MAX_LEN DP
@@ -277,7 +279,8 @@ class DSV41AttentionBackend(AttentionBackend):
             lengths = torch.cat((lengths, lengths.new_zeros(1)))
             requests = torch.cat((requests, requests.new_zeros(1)))
             pages = torch.cat((pages, torch.zeros_like(pages[:1])))
-            swa_pages = torch.cat((swa_pages, torch.zeros_like(swa_pages[:1])))
+            if swa_pages is not None:
+                swa_pages = torch.cat((swa_pages, torch.zeros_like(swa_pages[:1])))
             batch += 1
         meta = self._bucket(batch, rows, False)
         cu = torch.tensor([0] + counts, dtype=torch.int32, device="cpu").cumsum(0).int()
@@ -316,7 +319,8 @@ class DSV41AttentionBackend(AttentionBackend):
                 lengths.long() - torch.tensor(counts, dtype=torch.int64, device="cpu"),
             )
         )
-        meta.table.copy_(swa_pages)
+        if swa_pages is not None:
+            meta.table.copy_(swa_pages)
         meta.compressed_table.copy_(pages)
         # Replay views use captured query buffers but retain the runtime's
         # unpadded cache locations. An idle DP rank therefore has no locations.
@@ -332,8 +336,9 @@ class DSV41AttentionBackend(AttentionBackend):
                 ~dummy, torch.tensor(counts, dtype=torch.int64, device="cpu")
             )[:slot_rows].to(self.device)
             meta.full_slots[:slot_rows].copy_(torch.where(live, slots, -1))
-            translated = self.pool.translate_loc_from_full_to_swa(slots)
-            meta.swa_slots[:slot_rows].copy_(torch.where(live, translated, -1))
+            if self.request_window is None:
+                translated = self.pool.translate_loc_from_full_to_swa(slots)
+                meta.swa_slots[:slot_rows].copy_(torch.where(live, translated, -1))
         for r in (1, 2):
             meta.cmp_lengths[r].copy_(lengths // r)
             meta.residual[r].copy_(lengths % r)
@@ -466,12 +471,14 @@ class DSV41AttentionBackend(AttentionBackend):
             token_table.view(-1).index_select(0, indices.flatten()).view(batch, -1)
         )
         meta.compressed_table.copy_((full_pages // 128).int())
-        meta.table.copy_(
-            (self.pool.translate_loc_from_full_to_swa(full_pages.long()) // 128).int()
-        )
+        if self.request_window is None:
+            meta.table.copy_(
+                (self.pool.translate_loc_from_full_to_swa(full_pages.long()) // 128).int()
+            )
         meta.full_slots.masked_fill_(~live, -1)
-        translated = self.pool.translate_loc_from_full_to_swa(meta.full_slots)
-        meta.swa_slots.copy_(torch.where(live, translated, -1))
+        if self.request_window is None:
+            translated = self.pool.translate_loc_from_full_to_swa(meta.full_slots)
+            meta.swa_slots.copy_(torch.where(live, translated, -1))
         for ratio in (1, 2):
             meta.cmp_lengths[ratio].copy_(total // ratio)
             meta.residual[ratio].copy_(total % ratio)

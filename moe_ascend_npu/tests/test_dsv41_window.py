@@ -5,6 +5,7 @@ Bind one physical NPU and set MOE_DSV41_TEST_NPU=1 to run device tests.
 
 import os
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -374,7 +375,12 @@ class WindowTests(unittest.TestCase):
         )
         fb._dsv41_main_prefix, fb._dsv41_swa_floor = [128], [0]
         fb._dsv41_prompt_lengths = [192]
-        backend.init_forward_metadata(fb)
+        with patch.object(
+            pool,
+            "translate_loc_from_full_to_swa",
+            side_effect=AssertionError("private-window prefill must not translate paged SWA"),
+        ):
+            backend.init_forward_metadata(fb)
         self.assertEqual(backend.forward_metadata.source_rows.numel(), 64)
         observed = []
 

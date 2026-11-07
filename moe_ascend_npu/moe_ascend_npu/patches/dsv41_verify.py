@@ -80,9 +80,6 @@ def _metadata_in_graph(self, fb):
         token_table.view(-1).index_select(0, page_indices.flatten()).view(batch, -1)
     )
     pages = (full_pages // 128).int()
-    swa_pages = (
-        self.pool.translate_loc_from_full_to_swa(full_pages.long()) // 128
-    ).int()
 
     meta.cu.copy_(cu)
     meta.lengths.copy_(total)
@@ -94,9 +91,16 @@ def _metadata_in_graph(self, fb):
     meta.requests.copy_(state_ids.int())
     meta.accepted.copy_(live.int() * width)
     meta.starts.copy_(prefix)
-    meta.table.copy_(swa_pages)
     meta.compressed_table.copy_(pages)
-    meta.swa_slots.copy_(self.pool.translate_loc_from_full_to_swa(meta.full_slots))
+    if self.request_window is None:
+        # Private request windows populate both outputs below. Translating the
+        # full context table first would read the paged-SWA mapping only to
+        # overwrite it, even though target attention never consumes it.
+        swa_pages = (
+            self.pool.translate_loc_from_full_to_swa(full_pages.long()) // 128
+        ).int()
+        meta.table.copy_(swa_pages)
+        meta.swa_slots.copy_(self.pool.translate_loc_from_full_to_swa(meta.full_slots))
     meta.verify_token_mask.copy_(live.repeat_interleave(width))
     for ratio in (1, 2):
         meta.cmp_lengths[ratio].copy_(total // ratio)
