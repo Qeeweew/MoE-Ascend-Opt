@@ -1,6 +1,9 @@
 """Fixed-length, distinct chat prompts shared by serving benchmarks."""
 
+import json
+import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 
 def flush_cache(url):
@@ -14,7 +17,31 @@ def flush_cache(url):
         return response.read().decode()
 
 
-def fixed_length_prompts(model_path, length, count):
+def prime_cache(url, prompts, dp_size):
+    """Populate each rank's exact prefix with one output token per request.
+
+    This is an explicit decode measurement condition: it avoids long cold
+    prefill admission gaps but retains the full requested context in KV.
+    """
+    def generate(index):
+        body = dict(input_ids=prompts[index], routed_dp_rank=index % dp_size,
+                    sampling_params=dict(temperature=0, max_new_tokens=1, ignore_eos=True))
+        req = urllib.request.Request(url + "/generate", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=600) as response:
+            result = json.load(response)
+        meta = result["meta_info"]
+        assert meta["completion_tokens"] == 1 and meta["dp_rank"] == index % dp_size, result
+        assert meta["prompt_tokens"] == len(prompts[index]) and meta["cached_tokens"] == 0, result
+        return result
+
+    start = time.monotonic()
+    with ThreadPoolExecutor(len(prompts)) as pool:
+        responses = list(pool.map(generate, range(len(prompts))))
+    return dict(seconds=time.monotonic() - start, requests=responses)
+
+
+def fixed_length_prompts(model_path, length, count, *, task=None):
     from sglang.srt.entrypoints.openai.encoding_dsv41 import encode_messages
     from transformers import AutoTokenizer
 
@@ -38,7 +65,7 @@ def fixed_length_prompts(model_path, length, count):
                         "role": "user",
                         "content": (
                             f"Request identifier: {index}.\n{content}\n"
-                            "Compute 17 + 25. Answer with the number only."
+                            + (task or "Compute 17 + 25. Answer with the number only.")
                         ),
                     }
                 ],

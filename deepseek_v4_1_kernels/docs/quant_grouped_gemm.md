@@ -227,6 +227,79 @@ EP8 INT4 down K2304/N5120、4096 token另有同卡各20次采样：前一验证�
 
 原生 ABI 为15；新接口需要重建扩展并重启进程，UINT8 scale 存储合同保持一致。
 
+### 2026-11-06：16K decode 后续算子分析
+
+在物理 NPU7 上，以不可变 `e38703ce` 库为基线补采 `msprof op --aic-metrics=Roofline`，
+并实现 `benchmarks.routed_gemm_roofline` 和 `benchmarks.analyze_routed_roofline`。
+前者使用独立 FP64 参考、完整输出 canary、Graph replay 和逐次512 MiB驱逐，记录压缩权重、
+重复 M tile、A/C、GM panel 的字节账，以及有效/16行对齐的 Cube FLOPs。
+耗时包括解码、panel交接与Cube，排除路由、SwiGLU、通信和加载期repack。
+原始 CSV、二进制 PMU、候选库和测量数据均保存在忽略的 `runs/decode-opt-20261106/routed/`。
+
+checkpoint 主模型384个专家，EP8每rank48个。基线覆盖真实 gate/up K5120/N4608、
+down K2304/N5120；本地路由行/活跃专家分别为6/6、36/26、288/48、288/6、
+288/48热点、3072/48、12288/48，后两点分别平均64/256行/专家。
+每点15次独立Graph replay；不能把这些均衡/热点合成路由当成实际模型路由分布。
+`--capacity-factor 8`模拟EP8 Graph保守global route容量，此时小M通常选择BM128/BN256；
+精确每专家上界的默认factor1可能选择BM16。两者分开报告，不能用BM16结果代替真实调用路径。
+
+gate/up的两项完整PMU如下。利用率/冲突为全部20个AIC或40个AIV的均值；
+PMU device task和独立Graph events分别计时，不拼接成一个指标。
+
+| 本地行/专家分布 | 288/48 balanced（decode） | 3072/48 balanced（prefill） |
+|---|---:|---:|
+| BM/BN | 128/256 | 128/256 |
+| device task | 1149.30 µs | 1099.66 µs |
+| 有效 / padded Cube FLOPs | 13.590 / 36.239 GFLOPs | 144.955 / 144.955 GFLOPs |
+| 有效 / padded TFLOPS | 11.82 / 31.53 | 131.82 / 131.82 |
+| 294.912 TFLOPS compute roof下限（padded） | 122.88 µs | 491.52 µs |
+| AIV vector / AIC Cube活跃占比 | 87.63% / 17.88% | 91.16% / 48.93% |
+| AIV bank + bankgroup冲突占比 | 18.87% | 19.75% |
+
+decode每专家6行仍执行16行Cube，只有37.5%的Cube FLOPs对应有效行。
+其唯一压缩权重为601.620 MB（包含byte scales），issued GM总量5.187 GB，
+其中4.530 GB是每核有界FP16 panel的写入和读取。PMU GM数据总量与字节账相差0.132%。
+但是AIC的L2读命中99.872%、AIV panel写命中99.768%，AIV压缩输入读命中0.0237%。
+因此约4.52 TB/s是**L2前端GM流量**，不能称为HBM带宽，也不能把5.187 GB除以HBM规格
+得到roofline下限。此导出没有直接HBM读/写回字节，HBM带宽roof暂不作数值断言。
+arch22的`ArithmeticUtilization.aiv_vec_fops`在本次导出为UINT64_MAX，不能用于FLOPs或MFU。
+有效FLOPs来自合法路由，padded FLOPs来自真实16行Cube范围，均与PMU计数区分。
+
+另在无模型进程的物理NPU7上，用两个各1 GiB、超过L2容量的ND缓冲区测得Graph
+连续copy的payload读写吞吐1268.62 GB/s，逐元素加标量1251.03 GB/s；预热2轮、
+计时5轮、每Graph连续8次。以1.25 TB/s作实测流式参考，601.620 MB唯一压缩权重
+的理想读取预算约481 µs；decode的padded计算预算约123 µs，实际1149 µs。
+prefill的计算预算约492 µs，与相同唯一权重的481 µs相近，且尚需A/C及其他流量。
+这只是weight-only近似参考，不是本算子的直接HBM计数或硬件严格下界；不能将含L2
+命中的5.187 GB issued GM流量代入该HBM参考。原始记录见本地
+`runs/decode-opt-20261106/streaming-bandwidth.json`。
+
+这些数据支持优先缩短向量解码与panel交接的关键路径；它们不足以断言纯HBM瓶颈。
+裸Ascend C也不能直接将GM panel改成AIV→L1：asc-devkit的
+`impl/basic_api/dav_c220/kernel_operator_data_copy_impl.h::DataCopyUB2L1Impl`
+明确将910B AIV→L1实现为经GM的软件模拟，不能由公开接口存在就推断硬件支持。
+
+本轮已实现并测试四个候选，均未保留到runtime：交换broadcast threshold/mask地址使
+exact-count B64延迟基本不变、AIV冲突20.62%升至24.59%；BM16的均衡128行输出packet
+使balanced点回退约3–6%；BM128增大decode microtile至192行虽然小路由改善约5–7%，
+但production-capacity B64 balanced从1144.14增至1155.68 µs、prefill3072从1176.56增至
+1185.40 µs；强制BM256/BN128在小M也回退约39–81%。
+这些是顺序单卡候选筛选，未通过稳定收益门槛，不用单次profiler加速比替代泛化验收。
+`native/quant_grouped_gemm/`最终恢复原实现，prefill和INT4路径均未引入这些试验变更。
+
+```bash
+# 输入容量与合法路由行数分开；保守EP8容量仍只计算288条合法本地路由。
+ASCEND_RT_VISIBLE_DEVICES=7 ASCEND_DEVICE_ID=0 OPENBLAS_NUM_THREADS=4 \
+DSV41_NATIVE_DIR=/absolute/path/to/immutable/native/version \
+msprof op --aic-metrics=Roofline --kernel-name='*quant_grouped_gemm*' \
+  --launch-count=1 --warm-up=1 --output=runs/example/pmu \
+  --application='deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.benchmarks.routed_gemm_roofline --physical 7 --capacity-factor 8 --cases 288:48:balanced --samples 3 --output runs/example/workload'
+
+python -m deepseek_v4_1_kernels.benchmarks.analyze_routed_roofline \
+  --profile runs/example/pmu/OPPROF_TIMESTAMP \
+  --workload runs/example/workload/workload.json --output runs/example/roofline.json
+```
+
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=5 ASCEND_DEVICE_ID=0 OPENBLAS_NUM_THREADS=4 \
 deepseek_v4_1_kernels/.venv/bin/python -m \

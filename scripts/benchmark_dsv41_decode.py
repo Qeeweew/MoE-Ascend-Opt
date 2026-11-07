@@ -20,7 +20,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from dsv41_benchmark_utils import fixed_length_prompts, flush_cache
+from dsv41_benchmark_utils import fixed_length_prompts, flush_cache, prime_cache
 
 PROMPTS = [
     "The capital of France is",
@@ -85,7 +85,7 @@ def request(url, path, body=None):
             return raw
 
 
-def generate(url, text, tokens, barrier=None, dp_rank=None):
+def generate(url, text, tokens, barrier=None, dp_rank=None, *, on_event=None):
     body = {
         "input_ids" if isinstance(text, list) else "text": text,
         "stream": True,
@@ -118,6 +118,8 @@ def generate(url, text, tokens, barrier=None, dp_rank=None):
             count = final.get("meta_info", {}).get("completion_tokens", 0)
             if count and (not events or count > events[-1][1]):
                 events.append([time.monotonic_ns(), count])
+                if on_event is not None:
+                    on_event(events[-1], final)
     assert final is not None and events, final
     assert final["meta_info"]["completion_tokens"] == tokens, final
     if dp_rank is not None:
@@ -205,6 +207,8 @@ def main():
     parser.add_argument("--warmup-rounds", type=int, choices=(0, 1), default=1)
     parser.add_argument("--prompt-offset", type=int, default=0)
     parser.add_argument("--input-tokens", type=int, help="Exact cold prompt length")
+    parser.add_argument("--prompt-task", help="Final instruction for fixed-length prompts")
+    parser.add_argument("--prime-cache", action="store_true", help="Prime each fixed-length prefix before decode; requires --input-tokens and --balance-dp")
     parser.add_argument("--model-path", default="/mnt/models/DeepSeek-V4.1-Flash-1017")
     parser.add_argument(
         "--prompt-file", type=Path,
@@ -240,6 +244,8 @@ def main():
         parser.error("input-tokens must be at least 128")
     if args.prompt_file is not None and args.input_tokens is not None:
         parser.error("prompt-file and input-tokens are mutually exclusive")
+    if args.prime_cache and not (args.input_tokens and args.balance_dp):
+        parser.error("prime-cache requires input-tokens and balance-dp")
     report = {
         "server_info": request(args.url, "/server_info"),
         "prompt_offset": args.prompt_offset,
@@ -249,6 +255,8 @@ def main():
         "warmup_rounds": args.warmup_rounds,
         "input_tokens": args.input_tokens,
         "balance_dp": args.balance_dp,
+        "prompt_task": args.prompt_task,
+        "prime_cache": args.prime_cache,
         "prompt_file": str(args.prompt_file) if args.prompt_file else None,
         "cases": [],
     }
@@ -272,8 +280,9 @@ def main():
     report["prompt_texts"] = prompts
     if args.input_tokens:
         prompts = fixed_length_prompts(
-            args.model_path, args.input_tokens, max(args.concurrency)
+            args.model_path, args.input_tokens, max(args.concurrency), task=args.prompt_task
         )
+        report["input_ids"] = prompts
     elif args.chat:
         from sglang.srt.entrypoints.openai.encoding_dsv41 import encode_messages
 
@@ -288,13 +297,15 @@ def main():
                 request(args.url, "/set_internal_state", {"server_args": {"dspark_clear_info_records": 1}})
             if args.input_tokens:
                 flush_cache(args.url)
+            case_prompts = [prompts[(i + args.prompt_offset) % len(prompts)] for i in range(concurrency)]
+            priming = prime_cache(args.url, case_prompts, report["server_info"]["attn_dp_size"]) if args.prime_cache else None
             barrier = threading.Barrier(concurrency)
             with ThreadPoolExecutor(max_workers=concurrency) as pool:
                 futures = [
                     pool.submit(
                         generate,
                         args.url,
-                        prompts[(i + args.prompt_offset) % len(prompts)],
+                        case_prompts[i],
                         args.tokens,
                         barrier,
                         i % report["server_info"]["attn_dp_size"]
@@ -310,7 +321,8 @@ def main():
                     for r in requests
                 )
                 assert all(
-                    r["response"]["meta_info"]["cached_tokens"] == 0 for r in requests
+                    (r["response"]["meta_info"]["cached_tokens"] > 0 if args.prime_cache
+                     else r["response"]["meta_info"]["cached_tokens"] == 0) for r in requests
                 )
             begin = max(row["events"][0][0] for row in requests)
             end = min(row["events"][-1][0] for row in requests)
@@ -335,12 +347,20 @@ def main():
                 "concurrency": concurrency,
                 "iteration": iteration,
                 "warmup": iteration == 0,
+                "priming": priming,
+                "output_tokens": args.tokens,
                 "steady_start_ns": begin,
                 "steady_end_ns": end,
                 "aggregate_decode_tokens_per_second": aggregate,
                 "steady_tokens_per_request": steady_tokens,
                 "steady_mean_per_request_tokens_per_second": aggregate / concurrency,
                 "steady_mean_tpot_ms": 1000 * concurrency / aggregate,
+                "steady_stream_gap_ms": distribution(
+                    (b[0] - a[0]) / 1e6
+                    for row in requests
+                    for a, b in zip(row["events"], row["events"][1:])
+                    if begin <= a[0] < b[0] <= end
+                ),
                 "per_request_decode_tokens_per_second": statistics.mean(
                     row["decode_tokens_per_second"] for row in requests
                 ),
@@ -371,7 +391,8 @@ def main():
             report["cases"].append(case)
             save()
             print(
-                json.dumps({k: v for k, v in case.items() if k not in ("requests", "cpu_moe")} | {
+                json.dumps({k: v for k, v in case.items() if k not in ("requests", "cpu_moe", "priming")} | {
+                    "priming_seconds": None if priming is None else priming["seconds"],
                     "cpu_moe": {k: {f: v for f, v in group.items() if f != "by_engine"}
                                 for k, group in case.get("cpu_moe", {}).items()}
                 }),
