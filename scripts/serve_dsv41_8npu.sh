@@ -73,6 +73,8 @@ DSV41_GRAPH_BATCHES=()
 for ((batch=DSV41_ATTN_TP_SIZE; batch<=DSV41_GRAPH_MAX; batch+=DSV41_ATTN_TP_SIZE)); do
     DSV41_GRAPH_BATCHES+=("${batch}")
 done
+# DSpark inherits refill batching: at local capacity 8 it otherwise waits for
+# two free slots and can strand the eighth request. Trailing user args win.
 "${DSV41_PYTHON}" scripts/check_dsv41.py --mode 8npu
 if [[ "${DSV41_CHECK_ONLY}" == 1 ]]; then exit 0; fi
 exec "${DSV41_PYTHON}" -m sglang.launch_server \
@@ -82,6 +84,7 @@ exec "${DSV41_PYTHON}" -m sglang.launch_server \
     "${DSV41_PREFILL_FEATURE_ARGS[@]}" \
     --cuda-graph-bs-decode "${DSV41_GRAPH_BATCHES[@]}" \
     --max-running-requests "${DSV41_REQUESTS}" \
+    --min-free-slots-delay 1 \
     --chunked-prefill-size "${DSV41_PREFILL_CHUNK_SIZE:-$((DSV41_LOCAL_PREFILL * DSV41_ATTN_DP_SIZE))}" \
     "${DSV41_KV_CAP_ARGS[@]}" \
     --context-length "${DSV41_CONTEXT_LENGTH:-1048576}" \
