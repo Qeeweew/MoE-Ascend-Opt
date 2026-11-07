@@ -39,6 +39,23 @@ Torch-NPU 扩展默认位于 `build/native/`，默认 AF 算子位于 `build/af/
 额外 shape fixture 位于 `build/tests/<功能>/`；测试的 `--build` 仅在显式传入时构建。
 性能脚本全部位于 `benchmarks/`，Graph event 区间与 msprof device task 分别记录。
 
+`operators:w8a8_quantize`验证统一AF量化的普通/batched输入、G128/G256、
+短行和大M、subnormal/RNE ties、B3/41/65、完整Q/scale、双端canary及非默认stream
+更新Graph；`--full`加入M2048/4096/8192。`--prepared-only`检查量化→GEMM与独立参考，
+覆盖实际−128输入、更新激活/weight scale后的Graph和稳定地址。仅需`--physical`和`--output`。
+饱和边界采用`[-128,127]`，变更输入必须重新求参考，不能将旧INT8输出取负当作参考。
+`benchmarks.w8a8_quantize`对冻结AF库和当前AF做同卡交错AB/BA；`--cold`每次512MiB驱逐后
+仅测一个Graph节点，事件不含驱逐；默认resident多节点Graph可能复用L2。
+`--baseline-map`提供不可变基线库及SHA256，`--profile baseline|optimized`供msprof op使用。
+原生G256量化试验已从生产API、构建组件与测试入口撤回，原始代码和结果保留于忽略的runs。
+合同见[W8A8](../docs/w8a8.md)。
+
+`operators:page_metadata` 检查纯 Ascend C draft 页表融合的独立CPU参考、
+未访问表项保持原值、dummy/负slot、跨页/近1M和更新映射的Graph；需要 native
+`page_metadata` 组件并显式传 `--library` 与 `--report`。加 `--attention-only`
+检查实际DraftAttention使用稀疏更新页表与原完整表的输出逐位一致。
+性能和 msprof op 入口为 `benchmarks.page_metadata`，见[合同与PMU](../docs/page_metadata.md)。
+
 `operators:mxfp4_prefill` 需要显式使用新 CPU 扩展目录：
 
 ```bash
@@ -127,6 +144,11 @@ K/N、存储/发布 K步长是运行时参数，Cube/解码块容量由 BM/BN �
 writer、饱和输入、BF16 post、无batch上限的行循环与改输入Graph，不依赖native库。
 性能入口`benchmarks.mhc`支持`--weight-copies 80 --calls 80`，循环独立Fn地址，
 结果记录实际JIT库身份。
+
+`operators:mhc_geometry` 验证可选 BM64 几何的 workspace 校验、M6/9/48/64/65/96/128/257
+及同一非默认 stream 上 BM64/BM128 Graph 交替 replay，覆盖变更输入与 ring 地址稳定。
+测试内部在构造前设置 `DSV41_MHC_PROJECT_BM64=1`，无需 native mHC 组件。
+CPU `unit/test_mhc_geometry.py` 另检查默认策略与全部 K split 转折保持原值。
 
 `operators:w8a8_tails`使用JIT验证G128/G256、ND/NZ、1/3/5/9组K、M尾行、
 M32769及B1/3/8/21，包含非默认stream和更新输入/权重/scale后的Graph。

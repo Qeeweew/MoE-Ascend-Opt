@@ -8,13 +8,18 @@ SGLang，不修改 SGLang 或 sgl-kernel-npu 源码。
 | `scripts/serve_dsv41_cpu_offload.sh` | 单 NPU，模型 TP/EP=1，CPU NUMA TP4×20 | 31086 |
 | `scripts/serve_dsv41_8npu.sh` | Attention DP8/TP1，MoE EP8，DSpark，1M KV 容量 | 31088 |
 
-八卡参数及通信合同见[八卡部署](deepseek_v41_dp8_tp8.md)。以下为单卡 CPU 卸载配置。
+八卡参数及通信合同见[八卡部署](deepseek_v41_dp8_tp8.md)。八卡入口显式使用
+`--min-free-slots-delay 1`，关闭 DSpark 默认的 refill 合批等待，避免本地8槽时
+第八个请求等待其他请求完成；仍可在命令末尾覆盖该选项。
+以下为单卡 CPU 卸载配置。
 
 ## 精度与计算路径
 
 - 主模型和 draft 的原 FP8 dense 投影、shared experts 默认使用 INT8 W8A8 G256，
   加载时量化并预折叠权重 scale。普通投影使用 NZ，batched `wo_a` 保留 ND；
-  算子输入/输出为 BF16。
+  算子输入/输出为 BF16。G256量化和GEMM统一使用AF，权重加载、prefill/decode、
+  eager/Graph使用同一量化实现，无量化后端选择开关。
+  量化保留FP16 scale和FP32 RNE，按INT8硬件饱和到`[-128,127]`，不额外排除−128。
 - 主 attention、SWA、C1/C2 KV 为 BF16；Indexer K cache 为 INT8。
 - Engram 主机表保持 FP8/E8M0 压缩，命中行解码为 BF16。
 - routed experts 在主机保持压缩 MXFP4。decode/verify 与小行数 prefill 使用
@@ -28,7 +33,10 @@ SGLang，不修改 SGLang 或 sgl-kernel-npu 源码。
   更早的 chunk 只留一个占位 query，不写 target SWA ring。
 - Target SWA 使用请求私有的 BF16 ring。命中主 KV 后，将前缀末尾128个 token 与未命中
   后缀合并 prefill；replay 部分只恢复 SWA，不投影或覆盖已缓存的主 KV / Indexer。
-  Decoder SWA 不参与前缀缓存准入；DSpark 只有接受的输入 token 才提交到 ring。
+  Decoder SWA 不参与前缀缓存准入；DSpark 按接受的输入 token 发布可见前缀。
+  默认 staged 路径只将接受行写入 ring。实验开关 `DSV41_DIRECT_REQUEST_WINDOW=1`
+  允许固定宽度 decode/verify 直接读写 ring，未接受的未来行保持不可见，下一轮先覆盖
+  当前查询行；长 prefill 和显式 floor 仍使用 staged 路径。该开关默认关闭。
 - Bounded replay 采用官方的近似恢复语义，不要求与全长 prefill 逐位一致。前缀命中为
   decoder/draft 留出140个 token，再按128-token页对齐。图像请求支持主 KV 前缀复用，
   replay 窗口可以穿过部分或多个图像区间；图像内容变化仍按上游媒体 hash 隔离缓存。
