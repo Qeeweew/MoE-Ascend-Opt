@@ -67,8 +67,7 @@ def run(args):
             cpu = data(m, generator)
             r, fn, scale, base, previous, weight, x = cpu
             nr, nf, ns, nb, np, nw, nx = [value.npu() for value in cpu]
-            rows = (m + op.BM - 1) // op.BM * op.BM
-            splits = op.k_splits(m)
+            _, rows, splits = op.project_geometry(m)
             projection, projection_storage = guarded((splits, rows, 32), torch.float32)
             square_sum, square_storage = guarded((splits, rows), torch.float32)
             pre, pre_storage = guarded((m, 4), torch.float32)

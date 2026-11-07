@@ -61,8 +61,13 @@ comb 的 source/destination 方向是 `[j,i]`。主模型最后的 V4.1 head 是
 
 投影 M≤8 选择向量路径，其余使用 Cube。两者均完整覆写 partial、平方和及 padding，
 不需要独立清零任务。按行块选择 `splits=min(10,max(1,20//ceildiv(M,128)))`，
-输出为 FP32 `[splits,padded_M,32]` 和 `[splits,padded_M]`，行补齐到 BM128。
+输出为 FP32 `[splits,padded_M,32]` 和 `[splits,padded_M]`，默认行补齐到 BM128。
 每个 K 分片有唯一 producer；投影结束后通过 kernel 边界保证归并输入已完成。
+
+可选 `DSV41_MHC_PROJECT_BM64=1` 在 M9..64 使用现有 JIT kernel 的 BM64 几何；
+M≤8 的向量路径与 M≥65 的 BM128 路径保持原策略，不设接口 batch 上限。
+必须在创建 MHC 和 workspace 前设置；`project_geometry(m)` 统一决定分配、校验
+与调用的行补齐，K split 仍使用上面的 BM128 公式，保持 FP32 累加顺序。
 
 Sinkhorn 在 UB 中使用 8×8 物理 tile，只有前 4 行/列参与模型计算。
 稳定 softmax 的 padding 为负无穷，exp 后为零；只给有效四列加 eps。
@@ -80,8 +85,25 @@ residual、post state 和 collapsed handoff 保持 BF16；Fn/scale/base、统计
 RMS 使用 FP32 `sqrt`、`div(1,sqrt)`。当前投影仍使用 FP32，未启用 HF32。
 Cube 的 BM128/PK2048/BK256/CK64 几何使用 20 AIC + 40 AIV；
 向量投影使用 30 AIV。两者均按行循环，不将核数或调度阈值作为 batch 上限。
-Cube 输入/产品 ring 共 40.625 MiB，由 MHC 实例按 stream 持有并跨层、跨长度复用；
+BM128 Cube 输入/产品 ring 共 40.625 MiB，BM64 为 20.3125 MiB；
+由 MHC 实例按 `(stream,BM)` 持有并跨层、跨长度复用；
 向量投影无此 ring。Graph 捕获前预热，replay 时地址保持稳定。
+
+物理 NPU2 对 M9..64 每个行数及 M65/96 的独立投影验证通过，live partial 与平方和
+相对 BM128 逐位一致，覆盖 FP64 参考、padding/canary、更新输入 Graph。
+主代理另在物理 NPU0 通过 M6/9/48/64/65/96/128/257、caller workspace 拒绝检查和
+BM64/BM128 交替 Graph replay，输入、输出与 ring 地址稳定。
+实际 M48、80 个 Fn 地址轮换的 Graph 延迟为 24.173→18.930 µs；
+独立 `msprof op` 为 23.66→17.90 µs。有效投影 FP32 FLOPs 保持 47.186M，
+padding Cube FLOPs 从 167.772M 降至 83.886M，issued GM 字节从 31.299MB 降至
+20.564MB，投影算术强度从 1.508 升至 2.295 FLOP/issued byte。
+另有约1.966M有效向量平方/求和FLOPs；投影加平方和共49.152M，对应算术强度
+1.570→2.390 FLOP/issued byte。补齐行的向量平方/求和工作约5.243M→2.621M，
+不把这些AIV工作量计入Cube利用率。
+PMU 的 AIC MTE2 最长时间 14.037→11.134 µs、AIV vector 最长时间 5.724→2.877 µs。
+GM 统计含 L2 命中，不能作为实际 HBM 流量或由此推算 HBM 带宽。
+该结果说明收益来自减少补齐计算及中间搬运，不能将单算子改善外推为整模型收益。
+完整多卡结果见[decode 优化验收](../../docs/deepseek_v41_decode_optimization.md)。
 
 ## Python 接口
 

@@ -6,6 +6,7 @@ Prepare JIT kernels before capture.
 
 from __future__ import annotations
 
+import os
 from typing import NamedTuple
 
 import torch
@@ -76,6 +77,11 @@ class MHC:
             raise ValueError("mHC RMS epsilon must be positive")
         self.project_kernel = mhc_project.compile(runtime=runtime, D=V41.hidden)
         self.runtime = self.project_kernel.runtime
+        self.compact_project_kernel = (
+            mhc_project.compile(runtime=self.runtime, D=V41.hidden, BM=64)
+            if self.project_geometry(9)[0] == 64
+            else None
+        )
         self.vector_project_kernel = mhc_project_vector.compile(
             runtime=self.runtime, D=V41.hidden
         )
@@ -105,10 +111,22 @@ class MHC:
         return min(V41.mhc_width // MHC.PK, max(1, MHC.GROUPS // tiles))
 
     @staticmethod
+    def project_geometry(m):
+        """Return the row tile, padded rows and original FP32 K partition.
+
+        Set DSV41_MHC_PROJECT_BM64=1 before constructing the operator or its
+        workspaces. The opt-in changes only M9..64; all other shapes retain
+        BM128. K splits stay independent of the selected row tile so FP32
+        accumulation order is unchanged.
+        """
+        compact = os.environ.get("DSV41_MHC_PROJECT_BM64", "0") == "1"
+        bm = 64 if compact and 9 <= m <= 64 else MHC.BM
+        return bm, (m + bm - 1) // bm * bm, MHC.k_splits(m)
+
+    @staticmethod
     def workspace(residual):
         m, device = _residual(residual)
-        rows = (m + MHC.BM - 1) // MHC.BM * MHC.BM
-        splits = MHC.k_splits(m)
+        _, rows, splits = MHC.project_geometry(m)
         return Workspace(
             torch.empty(
                 (splits, rows, 32),
@@ -131,8 +149,7 @@ class MHC:
         check_tensor(base, torch.float32, (24,), device, "base")
         workspace = self.workspace(residual) if workspace is None else workspace
         projection, triplet, squares = workspace
-        rows = (m + self.BM - 1) // self.BM * self.BM
-        splits = self.k_splits(m)
+        _, rows, splits = self.project_geometry(m)
         check_tensor(
             projection,
             torch.float32,
@@ -217,10 +234,14 @@ class MHC:
             return
         # The generic runtime binds scalars per shape. Own the static rings
         # here so changing M does not retain another 40 MiB arena each time.
+        bm, _, _ = self.project_geometry(residual.shape[0])
+        kernel = self.compact_project_kernel if bm == 64 else self.project_kernel
+        if kernel is None:
+            raise RuntimeError("set DSV41_MHC_PROJECT_BM64 before constructing MHC")
         stream = torch.npu.current_stream(residual.device)
-        key = int(stream.npu_stream)
+        key = (int(stream.npu_stream), bm)
         if key not in self._rings:
-            shape = (self.GROUPS, self.SLOTS, self.BM)
+            shape = (self.GROUPS, self.SLOTS, bm)
             self._rings[key] = (
                 torch.empty(
                     (*shape, self.PK),
@@ -230,7 +251,7 @@ class MHC:
                 torch.empty((*shape, 32), dtype=torch.float32, device=residual.device),
             )
         inputs, products = self._rings[key]
-        self.project_kernel(
+        kernel(
             Residual=residual.view(residual.shape[0], V41.mhc_width),
             Fn=fn,
             Projection=projection,
