@@ -1,10 +1,12 @@
-"""Request-private BF16 SWA, staged through the existing paged attention ABI.
+"""Request-private BF16 SWA through the existing paged attention ABI.
 
-The ring and attention workspace are allocated before Graph capture. Each
-layer loads its history before writing queries. Verify keeps tentative rows
-in a separate bucket-owned tensor; only accepted rows enter the ring.
+The ring and attention workspace are allocated before Graph capture. The
+staged path loads history before writing queries. Optional direct attention
+reads the ring itself: tentative rows remain outside the accepted prefix and
+each verify rewrites its live queries before attention.
 """
 
+import os
 from types import SimpleNamespace
 
 import torch
@@ -20,11 +22,18 @@ class BF16RequestWindow:
         page_size,
         capacity,
         workspace_rows=None,
+        direct_ring=None,
     ):
         from deepseek_v4_1_kernels.ops import CED
 
         self.page_size = page_size
         self.capacity = ((capacity + page_size - 1) // page_size) * page_size
+        if direct_ring is None:
+            mode = os.environ.get("DSV41_DIRECT_REQUEST_WINDOW", "0")
+            if mode not in ("0", "1"):
+                raise ValueError("DSV41_DIRECT_REQUEST_WINDOW requires 0 or 1")
+            direct_ring = mode == "1"
+        self.direct_ring = bool(direct_ring)
         self.num_slots = num_slots
         self.rows = num_slots * self.capacity
         self.device = torch.device("npu", torch.npu.current_device())
@@ -37,6 +46,9 @@ class BF16RequestWindow:
             kv_buffer=list(self.ring.unbind()),
             dtype=torch.bfloat16,
         )
+        self.ring_views = [
+            value.view(-1, page_size, 1, 512) for value in self.state.kv_buffer
+        ]
         # One alignment page per request, in addition to its 128 history rows.
         size = int(workspace_rows or 0) + (num_slots + 1) * page_size
         size = ((size + page_size - 1) // page_size) * page_size
@@ -88,6 +100,15 @@ class BF16RequestWindow:
                 positions=empty(n, torch.int64),
             )
         plan = meta.ring_plan
+        plan.direct_ring = False
+        if (
+            getattr(self, "direct_ring", False)
+            and counts is None
+            and floors is None
+            and width is not None
+            and 0 < width <= self.capacity - 128
+        ):
+            return self._prepare_direct(meta, width, plan)
         if counts is not None:
             starts = meta.starts.cpu()
             first = ((starts - 128).clamp_min(0) // p) * p
@@ -166,9 +187,57 @@ class BF16RequestWindow:
         self.activate(plan)
         return plan
 
+    def _prepare_direct(self, meta, width, plan):
+        """Read each query's causal window directly from the request ring.
+
+        The 128 historical rows and the entire tentative query block fit
+        without overlap. Rejected future rows may remain physically present,
+        but cannot be visible before the scheduler advances the accepted
+        prefix; each next verify rewrites every live query before attention.
+        Prefill retains the staged path because its query span can exceed the
+        ring. No change to compressed-KV or accepted-prefix publication.
+        """
+        batch, p = meta.batch, self.page_size
+        group = torch.arange(batch, device=self.device).repeat_interleave(width)
+        positions = meta.starts[group] + torch.arange(width, device=self.device).repeat(batch)
+        live = meta.accepted[group] > 0
+        destinations = meta.requests.long()[group] * self.capacity + positions % self.capacity
+        slots = torch.where(live, destinations, -1)
+        meta.swa_slots.copy_(slots)
+        plan.ring_dst.copy_(slots.int())
+        plan.commit_dst.copy_(slots.int())
+        plan.group.copy_(group)
+        plan.positions.copy_(positions)
+        if hasattr(plan, "commit_rows"):
+            plan.commit_rows = None
+
+        columns = torch.arange(meta.table.shape[1], device=self.device)
+        first = (meta.starts - 128).clamp_min(0) // p
+        pages = (
+            meta.requests.long()[:, None] * (self.capacity // p)
+            + columns[None, :] % (self.capacity // p)
+        )
+        visible = (
+            (columns[None, :] >= first[:, None])
+            & (columns[None, :] * p < meta.lengths[:, None])
+            & (meta.accepted[:, None] > 0)
+        )
+        meta.table.copy_(torch.where(visible, pages, 0).int())
+        if width > 1 and not hasattr(plan, "pending"):
+            plan.pending = torch.empty(
+                (self.ring.shape[0], meta.rows, 512),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+        plan.direct_ring = True
+        self.activate(plan)
+        return plan
+
     def buffer(self, layer):
         if self.plan is None:
             raise RuntimeError("request SWA metadata was not prepared")
+        if getattr(self.plan, "direct_ring", False):
+            return self.ring_views[layer]
         if self.prepared != layer:
             history = self.movement.gather(self.ring[layer], self.plan.history_src)
             self.movement.scatter(
