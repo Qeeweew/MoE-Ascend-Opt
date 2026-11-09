@@ -93,8 +93,13 @@ def workspace_case(config):
     with torch.inference_mode():
         pinned = metadata(6, "verify")
         forward(6)
+        stream = torch.npu.Stream()
+        stream.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(stream):
+            forward(6)
+        stream.synchronize()
         graph = torch.npu.NPUGraph()
-        with torch.npu.graph(graph):
+        with torch.npu.graph(graph, stream=stream):
             graph_output = forward(6)
         assert set(pinned.plans) == set(config.index_source_layer_ids)
         pinned_address = pinned.cu.data_ptr()
@@ -112,8 +117,13 @@ def workspace_case(config):
             assert meta.cu.numel() == 2
             assert meta.table.shape[0] == 1
             assert sum(key[2] is False for key in backend.buckets) == 1
-            current_arenas = sum(
-                len(c.allocations) for c in backend.runtime._streams.values()
+            current_arenas = tuple(
+                sorted(
+                    (id(op.kernel), str(key), value.data_ptr(), value.numel())
+                    for family in backend.operators.values()
+                    for op in (family.swa, *family.sparse.values())
+                    for key, value in op.kernel._workspaces.items()
+                )
             )
             if arenas is None:
                 arenas = current_arenas
@@ -138,13 +148,13 @@ def workspace_case(config):
                     "prefill_chunk": 8192,
                     "eager_buckets": 1,
                     "live_memory_mib": [round(n / 2**20, 2) for n in samples],
-                    "runtime_arenas": arenas,
+                    "native_workspace_count": len(arenas),
+                    "native_workspace_bytes": sum(item[3] for item in arenas),
                     "verify_graph_addresses_stable": True,
                 }
             ),
             flush=True,
         )
-    backend.runtime.close()
 
 
 def main():

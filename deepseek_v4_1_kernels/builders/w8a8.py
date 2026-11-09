@@ -1,68 +1,32 @@
-"""Explicit immutable AscendFlow builds for group128/256 W8A8."""
+"""Build the W8A8 host extension and record one shape's launch policy.
+
+Device entries are prepared separately by bind() or explicit precompilation.
+"""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 
 from deepseek_v4_1_kernels.ops.w8a8 import w8a8_policy, w8a8_quant_rows
-from deepseek_v4_1_kernels.paths import ROOT
 
 
 def build_w8a8(output, *, m, n, k, **policy):
-    from ascendflow.build import build_file
+    from deepseek_v4_1_kernels.builders.native import build_native
 
-    gemm_parameters = w8a8_policy(m=m, n=n, k=k, **policy)
-    gemm_parameters.pop("M")
-    implementation = gemm_parameters["IMPLEMENTATION"]
-    output = Path(output)
-    if output.exists() and any(output.iterdir()):
-        raise FileExistsError("use a new immutable output directory")
-    source = quant_source = ROOT / "ascendflow_ops/w8a8.py"
-    group_size = gemm_parameters["GROUP_SIZE"]
-    quant_rows = w8a8_quant_rows(m, group_size)
-    source_identity = hashlib.sha256(source.read_bytes()).hexdigest()
-    build_file(
-        quant_source,
-        output / "quantize",
-        entry="quantize_bf16_group",
-        parameters=dict(
-            K=k,
-            ROWS=quant_rows,
-            GROUP_SIZE=group_size,
-        ),
-        shared=True,
-        timeout_s=300,
-    )
-    build_file(
-        source,
-        output / "gemm",
-        entry="w8a8_group",
-        parameters=gemm_parameters,
-        shared=True,
-        timeout_s=300,
-    )
+    parameters = w8a8_policy(m=m, n=n, k=k, **policy)
+    parameters.pop("M")
+    output = build_native(output, components=["w8a8"])
     (output / "identity.json").write_text(
         json.dumps(
             dict(
-                source=str(source),
-                source_sha256=source_identity,
-                quantize_source=str(quant_source),
-                quantize_source_sha256=hashlib.sha256(
-                    quant_source.read_bytes()
-                ).hexdigest(),
-                implementation=implementation,
+                implementation=parameters["IMPLEMENTATION"],
                 m=m,
-                group_size=group_size,
-                parameters=gemm_parameters,
-                libraries={
-                    str(p.relative_to(output)): hashlib.sha256(
-                        p.read_bytes()
-                    ).hexdigest()
-                    for p in output.rglob("*.so")
-                },
+                group_size=parameters["GROUP_SIZE"],
+                parameters=parameters,
+                quant_rows=w8a8_quant_rows(m, parameters["GROUP_SIZE"]),
+                native_manifest="manifest.json",
             ),
             indent=2,
         )

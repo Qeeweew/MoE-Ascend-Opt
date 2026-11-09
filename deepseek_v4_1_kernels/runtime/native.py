@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import os
 from threading import Lock
 
 import torch
 import torch_npu
 
 from deepseek_v4_1_kernels.paths import native_library_path
+from deepseek_v4_1_kernels.runtime.toolchain import validate_jit_toolchain
 
 
 def npu_device(device):
@@ -56,11 +59,11 @@ def require_disjoint(outputs, inputs=()):
 
 def record_inputs(owner, args, stream, *, attribute="_last"):
     """Retain capture-time tensors; the extension records eager stream use."""
-    tensors = tuple(value for value in args if isinstance(value, torch.Tensor))
-
-    setattr(
-        owner, attribute, tensors if torch.npu.is_current_stream_capturing() else ()
-    )
+    if torch.npu.is_current_stream_capturing():
+        tensors = tuple(value for value in args if isinstance(value, torch.Tensor))
+        setattr(owner, attribute, tensors)
+    else:
+        setattr(owner, attribute, ())
 
 
 _loaded_path = None
@@ -79,9 +82,16 @@ def load_library(path=None):
             return torch.ops.dsv41
         path = native_library_path(path)
         if _loaded_path is None:
+            publication = json.loads((path.parent / "manifest.json").read_text())
+            validate_jit_toolchain(publication)
             torch.ops.load_library(str(path))
-            if torch.ops.dsv41.abi() != 15:
+            if torch.ops.dsv41.abi() != 17:
                 raise RuntimeError(f"incompatible Torch-NPU extension: {path}; rebuild")
+            torch.ops.dsv41.configure_jit(
+                publication["kernel_source_root"],
+                publication["kernel_signature"],
+                os.environ.get("DSV41_JIT_CACHE_DIR", str(path.parents[2] / "jit-cache")),
+            )
             _loaded_path = path
         elif path != _loaded_path:
             raise RuntimeError(

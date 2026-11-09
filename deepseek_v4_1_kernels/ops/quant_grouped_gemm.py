@@ -57,7 +57,6 @@ class NativeGroupedGemm:
         experts,
         weight_format="mxfp4",
         device=None,
-        runtime=None,
         block_m=0,
     ):
         import torch
@@ -70,7 +69,7 @@ class NativeGroupedGemm:
         self.device = npu_device(device or f"npu:{torch.npu.current_device()}")
         self.k, self.n, self.experts = k, n, experts
         self.weight_format = weight_format
-        self.runtime, self.adaptive = runtime, block_m == 0
+        self.adaptive = block_m == 0
         self.block_m, self._workspaces = block_m, {}
         self.params = geometry(k, n, block_m=block_m or 16)
         self.cores = library.quant_gmm_cores(self.device.index)
@@ -161,6 +160,8 @@ class NativeGroupedGemm:
         require_disjoint((out, workspace), (x, packed, scales, routing))
         op = load_library().quant_gmm
         int4 = self.weight_format == "int4"
+        with torch.npu.device(self.device):
+            load_library().prepare_quant_gmm(x, packed, scales, routing, out, workspace, bm, int4)
 
         def invoke():
             op(x, packed, scales, routing, out, workspace, bm, int4)
@@ -173,3 +174,129 @@ class NativeGroupedGemm:
         out = x.new_empty((x.shape[0], self.n)) if out is None else out
         self.bind(x, packed, scales, routing, out=out, **bounds)()
         return out
+
+
+class MXFP4LocalExperts:
+    """Two prepared GMMs and the DSv4.1 clipped SiLU, in sorted local row order.
+
+    The two weight pairs are (P,S2). GMM1 columns are [gate_local,up_local];
+    GMM2 returns this rank's down-projection contribution. EP combine and TP
+    all-reduce belong to the caller. All expert arithmetic uses FP16 operands,
+    FP32 GEMM accumulation, and FP32 activation statistics.
+    """
+
+    def __init__(
+        self,
+        gate_up,
+        down,
+        gate_up_weight,
+        down_weight,
+        *,
+        limit=10.0,
+        activation_op=None,
+    ):
+        if (
+            gate_up.experts != down.experts
+            or gate_up.k != down.n
+            or gate_up.n != 2 * down.k
+            or limit <= 0
+        ):
+            raise ValueError(
+                "inconsistent local gate/up/down geometry or activation limit"
+            )
+        self.gate_up, self.down = gate_up, down
+        self.gate_up_weight, self.down_weight = gate_up_weight, down_weight
+        self.limit = float(limit)
+        if activation_op is None:
+            from deepseek_v4_1_kernels.ops.elementwise import PackedClippedSwiGLU
+
+            activation_op = PackedClippedSwiGLU(
+                dimension=down.k,
+                dtype="f16",
+                limit=self.limit,
+                prefix=True,
+            )
+        if (
+            activation_op.d != down.k
+            or activation_op.limit != self.limit
+            or not activation_op.prefix
+            or activation_op.dtype != "f16"
+        ):
+            raise ValueError(
+                "activation geometry/clamp/FP16 dtype differs from the local experts"
+            )
+        self.activation_op = activation_op
+
+    def bind(
+        self,
+        x,
+        routing,
+        *,
+        gate_up,
+        activation,
+        out,
+        max_expert_rows=None,
+        mean_expert_rows=None,
+        tiling_rows=None,
+    ):
+        """Bind two GEMMs and one activation to caller-owned stable buffers."""
+        hints = {} if tiling_rows is None else {"tiling_rows": tiling_rows}
+        gate = self.gate_up.bind(
+            x,
+            *self.gate_up_weight,
+            routing,
+            out=gate_up,
+            max_expert_rows=max_expert_rows,
+            mean_expert_rows=mean_expert_rows,
+            **hints,
+        )
+        rows = routing[1:2]
+        activate = self.activation_op.bind(gate_up, out=activation, rows=rows)
+        down = self.down.bind(
+            activation,
+            *self.down_weight,
+            routing,
+            out=out,
+            max_expert_rows=max_expert_rows,
+            mean_expert_rows=mean_expert_rows,
+            **hints,
+        )
+
+        def invoke():
+            gate()
+            activate()
+            down()
+            return out
+
+        invoke.projections = (gate, down)
+        return invoke
+
+    def __call__(
+        self,
+        x,
+        routing,
+        *,
+        gate_up=None,
+        activation=None,
+        out=None,
+        max_expert_rows=None,
+        mean_expert_rows=None,
+        tiling_rows=None,
+    ):
+        gate_up = (
+            x.new_empty((x.shape[0], self.gate_up.n)) if gate_up is None else gate_up
+        )
+        activation = (
+            x.new_empty((x.shape[0], self.down.k)) if activation is None else activation
+        )
+        out = x.new_empty((x.shape[0], self.down.n)) if out is None else out
+        return self.bind(
+            x,
+            routing,
+            gate_up=gate_up,
+            activation=activation,
+            out=out,
+            max_expert_rows=max_expert_rows,
+            mean_expert_rows=mean_expert_rows,
+            tiling_rows=tiling_rows,
+        )()

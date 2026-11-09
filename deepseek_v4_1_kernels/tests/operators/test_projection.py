@@ -11,8 +11,7 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from ascendflow import TorchRuntime
-from deepseek_v4_1_kernels.builders.ascendflow import build_operator
+from deepseek_v4_1_kernels.builders.native import build_native
 from deepseek_v4_1_kernels.ops.elementwise import ClippedSwiGLU
 from deepseek_v4_1_kernels.ops.projection import (
     DenseProjection,
@@ -41,13 +40,11 @@ CASES = {
 }
 
 
-def dense(runtime, base, records):
+def dense(base, records):
     for case in ("dense-small", "dense-c2", "dense-up", "dense-down"):
         _, params = CASES[case]
         k, n = params["K"], params["COLUMNS"]
-        op = DenseProjection(
-            runtime, k=k, columns=n, out_dtype=params.get("OUT_DTYPE", "bf16")
-        )
+        op = DenseProjection(k=k, columns=n, out_dtype=params.get("OUT_DTYPE", "bf16"))
         fp32 = params.get("OUT_DTYPE") == "f32"
         weight = (torch.randn(n, k) * 0.1).bfloat16()
         packed = repack_linear(weight).npu()
@@ -86,11 +83,11 @@ def dense(runtime, base, records):
         print("PASS", case, flush=True)
 
 
-def wo_a(runtime, base, records):
+def wo_a(base, records):
     for case in ("wo-a-small", "wo-a-real"):
         _, params = CASES[case]
         g, k, n = params["GROUP_COUNT"], params["K"], params["RANK"]
-        op = WoAProjection(runtime, k=k, groups=g, rank=n)
+        op = WoAProjection(k=k, groups=g, rank=n)
         weight = (torch.randn(g, n, k) * 0.1).bfloat16()
         viewed = repack_wo_a(weight)
         assert (
@@ -175,11 +172,11 @@ def wo_a(runtime, base, records):
         print("PASS", case, flush=True)
 
 
-def shared_mlp(runtime, base, swiglu_library, records):
-    gate_op = DenseProjection(runtime, k=5120, columns=2304)
-    up_op = DenseProjection(runtime, k=5120, columns=2304)
-    down_op = DenseProjection(runtime, k=2304, columns=5120)
-    swiglu = ClippedSwiGLU(runtime)
+def shared_mlp(base, records):
+    gate_op = DenseProjection(k=5120, columns=2304)
+    up_op = DenseProjection(k=5120, columns=2304)
+    down_op = DenseProjection(k=2304, columns=5120)
+    swiglu = ClippedSwiGLU()
     wg = (torch.randn(2304, 5120) * 0.03).bfloat16()
     wu = (torch.randn(2304, 5120) * 0.03).bfloat16()
     wd = (torch.randn(5120, 2304) * 0.03).bfloat16()
@@ -237,25 +234,11 @@ def main():
         "--report", type=Path, default=ROOT / "runs/projection-agent/validation.json"
     )
     parser.add_argument("--output", type=Path, default=ROOT / "build/tests/projection")
-    parser.add_argument(
-        "--swiglu-library",
-        type=Path,
-        default=ROOT / "build/af/clipped_swiglu/clipped_swiglu.so",
-    )
     args = parser.parse_args()
     assert os.environ.get("ASCEND_RT_VISIBLE_DEVICES") == str(args.physical)
-    selected = {
-        case: value
-        for case, value in CASES.items()
-        if args.only == "all"
-        or (args.only == "wo-a" and case.startswith("wo-a"))
-        or (args.only == "dense" and case.startswith("dense"))
-        or (args.only == "shared" and case in ("dense-up", "dense-down"))
-    }
     if args.build:
-        for case, (entry, params) in selected.items():
-            print("BUILD", case, flush=True)
-            build_operator(entry, args.output / case, **params)
+        build_native(args.output, components=["projection", "elementwise"])
+    os.environ["DSV41_NATIVE_DIR"] = str(args.output)
     health = subprocess.check_output(["npu-smi", "info"], text=True)
     assert health.count("OK") >= 8
     assert f"No running processes found in NPU {args.physical}" in health
@@ -264,34 +247,27 @@ def main():
     torch.manual_seed(4325)
     torch.npu.config.allow_internal_format = False
     records = []
-    with TorchRuntime() as runtime:
-        if args.only in ("all", "dense"):
-            dense(runtime, args.output, records)
-        if args.only in ("all", "wo-a"):
-            wo_a(runtime, args.output, records)
-        if args.only in ("all", "shared"):
-            for seed in (4325, 7193, 15401):
-                torch.manual_seed(seed)
-                first = len(records)
-                shared_mlp(runtime, args.output, args.swiglu_library, records)
-                for record in records[first:]:
-                    record["seed"] = seed
-    artifact = {}
-    for case, (entry, _) in selected.items():
-        path = args.output / case / (entry + ".so")
-        artifact[case] = {
-            "library": str(path.resolve()),
-            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-        }
+    if args.only in ("all", "dense"):
+        dense(args.output, records)
+    if args.only in ("all", "wo-a"):
+        wo_a(args.output, records)
+    if args.only in ("all", "shared"):
+        for seed in (4325, 7193, 15401):
+            torch.manual_seed(seed)
+            first = len(records)
+            shared_mlp(args.output, records)
+            for record in records[first:]:
+                record["seed"] = seed
+    from deepseek_v4_1_kernels.paths import native_library_path
+
+    path = native_library_path(directory=args.output)
     report = {
         "status": "passed",
         "physical": args.physical,
         "cases": records,
-        "artifacts": artifact,
+        "library": str(path),
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         "health": health,
-        "source_sha256": hashlib.sha256(
-            (ROOT / "ascendflow_ops/projection.py").read_bytes()
-        ).hexdigest(),
     }
     target = args.report
     target.parent.mkdir(parents=True, exist_ok=True)

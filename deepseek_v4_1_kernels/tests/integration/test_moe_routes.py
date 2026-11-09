@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 def main(args):
-    from ascendflow.device import health_snapshot
+    from deepseek_v4_1_kernels.runtime.health import health_snapshot
 
     visible = os.environ["ASCEND_RT_VISIBLE_DEVICES"]
     assert visible.split(",")[args.logical] == str(args.physical)

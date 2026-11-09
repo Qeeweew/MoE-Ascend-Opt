@@ -1,4 +1,4 @@
-"""Offline kernel builds: --backend native (default) or ascendflow.
+"""CMake host/AICPU builds and explicit DeepJIT preparation.
 
 Importing this CLI never imports Torch, initializes NPU, or compiles a kernel.
 """
@@ -10,12 +10,10 @@ import argparse
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, add_help=False)
-    parser.add_argument("--backend", choices=("native", "ascendflow"), default="native")
+    parser.add_argument("--backend", choices=("native",), default="native")
     args, remaining = parser.parse_known_args(argv)
-    if args.backend == "native":
-        from .builders.native import main as build
-    else:
-        from .builders.ascendflow import main as build
+    from .builders.native import main as build
+
     build(remaining)
 
 

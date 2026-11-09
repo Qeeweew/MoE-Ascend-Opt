@@ -77,10 +77,25 @@ def scratch(x):
 class W8A8LinearMethod(UnquantizedLinearMethod):
     """Keep SGLang's checkpoint sharding and collectives around the new GEMM."""
 
-    def create_weights(self, layer, input_size_per_partition, output_partition_sizes,
-                       input_size, output_size, params_dtype, **attrs):
-        super().create_weights(layer, input_size_per_partition, output_partition_sizes,
-                               input_size, output_size, torch.int8, **attrs)
+    def create_weights(
+        self,
+        layer,
+        input_size_per_partition,
+        output_partition_sizes,
+        input_size,
+        output_size,
+        params_dtype,
+        **attrs,
+    ):
+        super().create_weights(
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            torch.int8,
+            **attrs,
+        )
         self.setup(layer, output_partition_sizes)
 
     def setup(self, layer, partitions):
@@ -91,16 +106,23 @@ class W8A8LinearMethod(UnquantizedLinearMethod):
         self.loaded, self.pending = set(), None
         self.batches = 1
         self.layout = "NZ"
-        layer.register_buffer("w8a8_scale", torch.empty(
-            (self.k // 256, self.n), dtype=torch.float16, device=layer.weight.device
-        ), persistent=False)
+        layer.register_buffer(
+            "w8a8_scale",
+            torch.empty(
+                (self.k // 256, self.n), dtype=torch.float16, device=layer.weight.device
+            ),
+            persistent=False,
+        )
         original = layer.weight.weight_loader
 
         def load(param, value, *args, **kwargs):
             if self.pending is None:
-                self.pending = torch.nn.Parameter(torch.empty(
-                    (self.n, self.k), device=param.device, dtype=torch.bfloat16
-                ), requires_grad=False)
+                self.pending = torch.nn.Parameter(
+                    torch.empty(
+                        (self.n, self.k), device=param.device, dtype=torch.bfloat16
+                    ),
+                    requires_grad=False,
+                )
                 self.pending.__dict__.update(param.__dict__)
             result = original(self.pending, value, *args, **kwargs)
             shard = args[0] if args else kwargs.get("loaded_shard_id")
@@ -111,15 +133,19 @@ class W8A8LinearMethod(UnquantizedLinearMethod):
                     raise ValueError(f"unknown W8A8 merged checkpoint shard: {shard}")
                 self.loaded.add(shard)
             if len(self.loaded) == len(self.parts):
-                from deepseek_v4_1_kernels.ascendflow_ops.w8a8 import quantize_bf16_group
                 from deepseek_v4_1_kernels.ops.w8a8 import (
                     fold_weight_scales_,
+                    quantize_bf16_group,
                     w8a8_quant_rows,
                 )
 
                 quantize_bf16_group(
-                    self.pending, param, layer.w8a8_scale,
-                    K=self.k, ROWS=w8a8_quant_rows(self.n), GROUP_SIZE=256,
+                    self.pending,
+                    param,
+                    layer.w8a8_scale,
+                    K=self.k,
+                    ROWS=w8a8_quant_rows(self.n),
+                    GROUP_SIZE=256,
                 )
                 fold_weight_scales_(layer.w8a8_scale, group_size=256)
                 self.pending = None
@@ -153,8 +179,13 @@ class W8A8LinearMethod(UnquantizedLinearMethod):
         if x.numel() == 0:
             return output
         flat = x.reshape(-1, self.k)
-        call = self.op.bind(flat, layer.weight, layer.w8a8_scale,
-                            out=output.view(-1, self.n), scratch=scratch(flat))
+        call = self.op.bind(
+            flat,
+            layer.weight,
+            layer.w8a8_scale,
+            out=output.view(-1, self.n),
+            scratch=scratch(flat),
+        )
         call()
         if bias is not None:
             output.add_(bias)
@@ -166,15 +197,15 @@ class W8A8LinearMethod(UnquantizedLinearMethod):
     def batched(self, layer, x):
         if x.shape[0] == 0:
             return x.new_empty((0, self.batches, self.n // self.batches))
-        return self.op.bind(
-            x, layer.weight, layer.w8a8_scale, scratch=scratch(x)
-        )()
+        return self.op.bind(x, layer.weight, layer.w8a8_scale, scratch=scratch(x))()
 
 
 def project_wo_a(x, weight):
     layer = _WO_A.get(weight.data_ptr())
     if layer is None:
-        raise RuntimeError("W8A8 wo_a weight was not finalized after checkpoint loading")
+        raise RuntimeError(
+            "W8A8 wo_a weight was not finalized after checkpoint loading"
+        )
     return layer.quant_method.batched(layer, x)
 
 
@@ -219,15 +250,23 @@ def apply():
                 continue
             seen.add(storage.data_ptr())
             category = (
-                "routed_mxfp4" if ".experts.af_" in name else
-                "g256_scales" if name.endswith("w8a8_scale") else
-                "dense_int8" if tensor.dtype == torch.int8 else str(tensor.dtype)
+                "routed_mxfp4"
+                if any(f".experts.{field}" in name for field in
+                       ("gate_up_packed", "gate_up_scales", "down_packed", "down_scales"))
+                else "g256_scales"
+                if name.endswith("w8a8_scale")
+                else "dense_int8"
+                if tensor.dtype == torch.int8
+                else str(tensor.dtype)
             )
             totals[category] += storage.nbytes()
-        logger.info("W8A8 resident weights GiB by storage: %s; total=%.3f; allocated=%.3f reserved=%.3f",
-                    {k: round(v / 2**30, 4) for k, v in totals.items()},
-                    sum(totals.values()) / 2**30, torch.npu.memory_allocated() / 2**30,
-                    torch.npu.memory_reserved() / 2**30)
+        logger.info(
+            "W8A8 resident weights GiB by storage: %s; total=%.3f; allocated=%.3f reserved=%.3f",
+            {k: round(v / 2**30, 4) for k, v in totals.items()},
+            sum(totals.values()) / 2**30,
+            torch.npu.memory_allocated() / 2**30,
+            torch.npu.memory_reserved() / 2**30,
+        )
         return result
 
     DeepseekV4ForCausalLM.post_load_weights = post_load

@@ -137,12 +137,6 @@ logits/bias、全部行有效，包含eager分配、top-k、统计/分桶、coun
 同组主模型8K为0.606→0.191 ms，32K为2.382→0.732 ms；draft8K为0.328→0.095 ms，
 32K为1.289→0.334 ms。复测入口支持显式baseline库和Graph节点数：
 
-```bash
-ASCEND_RT_VISIBLE_DEVICES=0 PYTHONPATH=.:"${PYTHONPATH:-}" \
-  deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.benchmarks.router \
-  --physical 0 --baseline-dir /path/to/old/library-directory \
-  --tokens 1 6 8 8192 32768 --kernels-per-graph 64 --replays 3 --rounds 9
-```
 
 decode退化曾来自冗余准备：M1的draft仍在40个AIV上各复制8行bias，共320次小DMA；
 旧版每核复制1行。修复后只有实际工作的核搬运所需行。msprof另测draft M1，
@@ -222,3 +216,5 @@ M0/1/6/8/9/33/129/8K/32K；旧route130项、普通top-k60项及原Graph/视觉bi
 旧本地EP/TP调用加融合激活另23项通过；没有由此推断真实EP通信验收完成。
 最终native、raw task CSV和全部event样本在
 `build/tests/router_grouped/native-final/`与`runs/mxfp4_grouped/router-metadata-perf-final/`。
+
+性能采集与逐组件 fixture 使用[统一 benchmark 合同](../benchmarks/README.md)；旧计时驱动不再提供。

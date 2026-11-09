@@ -1,7 +1,8 @@
 #include "torch.h"
-#include "grouped_gemm_metadata.h"
+#include <grouped_gemm_metadata/grouped_gemm_metadata.h>
+#include <common/grouped_metadata.h>
 
-namespace dsv41 {
+namespace native_host {
 namespace {
 void grouped_gemm_metadata(const at::Tensor &ends, const at::Tensor &metadata, int64_t capacity) {
     TORCH_CHECK(ends.device().type() == c10::DeviceType::PrivateUse1 &&
@@ -10,7 +11,8 @@ void grouped_gemm_metadata(const at::Tensor &ends, const at::Tensor &metadata, i
                 "GroupList requires contiguous NPU int64 [E], E > 0");
     TORCH_CHECK(metadata.device() == ends.device() && metadata.scalar_type() == at::kLong &&
                     metadata.dim() == 1 && metadata.is_contiguous() &&
-                    metadata.numel() == 4 * (ends.numel() + 1) && capacity >= 0,
+                    metadata.numel() == grouped_metadata::kWords * (ends.numel() + 1) &&
+                    capacity >= 0,
                 "metadata requires disjoint NPU int64 [4*(E+1)], capacity >= 0");
     const auto eb = reinterpret_cast<uintptr_t>(ends.data_ptr());
     const auto mb = reinterpret_cast<uintptr_t>(metadata.data_ptr());
@@ -28,4 +30,4 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.def("grouped_gemm_metadata(Tensor ends, Tensor(a!) metadata, int capacity) -> ()",
           &grouped_gemm_metadata);
 }
-} // namespace dsv41
+} // namespace native_host

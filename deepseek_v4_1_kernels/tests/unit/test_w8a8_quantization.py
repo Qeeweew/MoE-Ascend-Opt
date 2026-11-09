@@ -1,12 +1,11 @@
-"""Unified AF binding and saturated signed INT8 quantization boundaries."""
-
-import sys
-from types import SimpleNamespace
+"""Prepared launch ordering and saturated signed INT8 quantization boundaries."""
 
 import pytest
 import torch
-
-from deepseek_v4_1_kernels.ops.w8a8 import W8A8Group, quantize_weight_group, w8a8_quant_rows
+from deepseek_v4_1_kernels.ops.w8a8 import (
+    quantize_weight_group,
+    w8a8_quant_rows,
+)
 from deepseek_v4_1_kernels.tests.references.w8a8 import quantize_group
 
 
@@ -17,34 +16,70 @@ def test_quant_geometry_preserves_prefill_and_has_no_batch_limit(group_size):
         assert rows == (8 if m <= 8 else 16 if m <= 16 else 8192 // group_size)
 
 
-@pytest.mark.parametrize("m,batches", [(1, 1), (6, 1), (9, 1), (17, 1), (512, 1), (6, 8), (128, 3)])
-def test_prepared_uses_af_for_both_kernels(monkeypatch, m, batches):
-    owner, events, compiled = object(), [], []
+def test_prepared_quantizes_before_gemm_and_preserves_output():
+    from deepseek_v4_1_kernels.ops.w8a8 import PreparedW8A8
 
-    class Entry:
-        def __init__(self, name):
-            self.name = name
-
-        def compile(self, *, runtime, **parameters):
-            assert runtime is owner
-            compiled.append((self.name, parameters))
-            return SimpleNamespace(runtime=owner,
-                bind=lambda *args: lambda: events.append(self.name))
-
-    monkeypatch.setitem(sys.modules, "deepseek_v4_1_kernels.ascendflow_ops.w8a8",
-        SimpleNamespace(w8a8_group=Entry("gemm"), w8a8_batched=Entry("gemm"),
-                        quantize_bf16_group=Entry("quant"), quantize_bf16_batched=Entry("quant")))
-    op = W8A8Group(runtime=owner, group_size=256)
-    shape = (m, batches, 256) if batches > 1 else (m, 256)
-    x = torch.empty(shape, dtype=torch.bfloat16)
-    w = torch.empty((batches * 128, 256), dtype=torch.int8)
-    scales = torch.empty((1, batches * 128), dtype=torch.float16)
-    first, second = op.bind(x, w, scales), op.bind(x, w, scales)
-    for call in (first, second, first):
-        assert call() is call.output
+    events = []
+    output = object()
+    call = PreparedW8A8(
+        None,
+        None,
+        None,
+        output,
+        lambda: events.append("quant"),
+        lambda: events.append("gemm"),
+    )
+    for _ in range(3):
+        assert call() is output
     assert events == ["quant", "gemm"] * 3
-    assert compiled[0][1]["ROWS"] == w8a8_quant_rows(m)
-    assert compiled[0][1].get("BATCHES", 1) == batches
+
+
+def test_binding_owns_eager_tensors_until_released(monkeypatch):
+    """A long-lived layer must not pin its last prefill input and output."""
+    import gc
+    import weakref
+    from types import SimpleNamespace
+
+    import torch_npu
+    from deepseek_v4_1_kernels.ops import w8a8
+    from deepseek_v4_1_kernels.runtime import native
+
+    events = []
+    library = SimpleNamespace(
+        prepare_w8a8_quantize=lambda *args: None,
+        prepare_w8a8=lambda *args: None,
+        w8a8_quantize=lambda *args: events.append("quant"),
+        w8a8=lambda *args: events.append("gemm"),
+    )
+    monkeypatch.setattr(native, "load_library", lambda: library)
+    monkeypatch.setattr(
+        torch.npu, "get_device_properties",
+        lambda device: SimpleNamespace(cube_core_num=20),
+    )
+    monkeypatch.setattr(
+        torch.npu, "current_stream", lambda device: SimpleNamespace(npu_stream=1)
+    )
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch_npu, "get_npu_format", lambda tensor: 2)
+    monkeypatch.setattr(w8a8, "_WORKSPACES", {})
+    operator = w8a8.W8A8Group(group_size=256)
+    weight = torch.empty((128, 256), dtype=torch.int8)
+    scales = torch.empty((1, 128), dtype=torch.float16)
+    for rows in (6, 4096):
+        x = torch.empty((rows, 256), dtype=torch.bfloat16)
+        output = torch.empty((rows, 128), dtype=torch.bfloat16)
+        call = operator.bind(x, weight, scales, out=output)
+        refs = [weakref.ref(tensor) for tensor in (
+            x, output, call.quantized_input, call.input_scales
+        )]
+        del x, output
+        gc.collect()
+        assert all(ref() is not None for ref in refs)
+        call()
+        del call
+        gc.collect()
+        assert all(ref() is None for ref in refs)
+    assert events == ["quant", "gemm"] * 2
 
 
 @pytest.mark.parametrize("group_size", [128, 256])

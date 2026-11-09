@@ -1,16 +1,9 @@
 """Native geometry budgets and per-kernel profiler sequence accounting."""
 
-import argparse
-import json
 import math
 
 import pytest
-
-from deepseek_v4_1_kernels.benchmarks.quant_grouped_gemm import (
-    compare_records,
-    panel_weight_traffic,
-    summarize,
-)
+from deepseek_v4_1_kernels.benchmarks.traffic import panel_weight_traffic
 from deepseek_v4_1_kernels.ops.quant_grouped_gemm import (
     geometry,
     select_geometry,
@@ -40,7 +33,7 @@ def test_native_geometries_fit_real_arch22_budgets(k, n):
         # Minimum live output is one microtile or the whole short panel.
         # The full fixed address map is also checked by device static_assert.
         decoded = min(parts * rows * width * 2, 2 * mk * width)
-        assert 2 * code_bytes + 3 * scale_bytes + 2 * decoded + 2 * mk * width + 512 <= 192 * 1024
+        assert 2 * code_bytes + 2 * scale_bytes + 2 * decoded + 2 * mk * width + 512 <= 192 * 1024 - 256
         assert mk >= 32 and mk % 32 == 0
 
 
@@ -110,11 +103,11 @@ def test_row_bounds_select_fixed_gemv_or_compact_m_without_route_scan():
 
 
 def test_compact_allocation_keeps_tiling_budget_separate(monkeypatch):
+    from contextlib import nullcontext
     from types import SimpleNamespace
     from unittest.mock import Mock
 
     import torch
-
     from deepseek_v4_1_kernels.ops import quant_grouped_gemm as gmm
     from deepseek_v4_1_kernels.runtime import native
 
@@ -122,6 +115,11 @@ def test_compact_allocation_keeps_tiling_budget_separate(monkeypatch):
     op.k, op.n, op.experts, op.cores = 32, 64, 2, 20
     op.device, op.weight_format, op.adaptive = torch.device("cpu"), "int4", True
     params = geometry(32, 64)
+    dispatcher, prepare = Mock(), Mock()
+    monkeypatch.setattr(native, "load_library", lambda: SimpleNamespace(
+        quant_gmm=dispatcher, prepare_quant_gmm=prepare,
+    ))
+    monkeypatch.setattr(torch.npu, "device", lambda device: nullcontext())
     select = Mock(return_value=params)
     monkeypatch.setattr(gmm, "select_geometry", select)
     checked = {}
@@ -139,7 +137,7 @@ def test_compact_allocation_keeps_tiling_budget_separate(monkeypatch):
     packed, scales = torch.empty(2, 256, dtype=torch.int32), torch.empty(2, 64).half()
     routes = torch.zeros(12, dtype=torch.int64)
     workspace = torch.empty(op.cores * 2 * params["BN"] * params["STEP_K"]).half()
-    op.bind(
+    invoke = op.bind(
         x,
         packed,
         scales,
@@ -152,6 +150,11 @@ def test_compact_allocation_keeps_tiling_budget_separate(monkeypatch):
     )
     select.assert_called_once_with(32, 64, rows=32, mean=16, bound=3, cores=20)
     assert checked["input"] == (3, 32) and checked["output"] == (3, 64)
+    prepare.assert_called_once()
+    dispatcher.assert_not_called()
+    invoke()
+    dispatcher.assert_called_once()
+    assert prepare.call_count == 1
     with pytest.raises(ValueError, match="row bounds"):
         op.bind(x, packed, scales, routes, out=out, tiling_rows=2, workspace=workspace)
 
@@ -194,112 +197,3 @@ def test_low_expert_occupancy_reuses_panels_without_changing_storage(k):
         steady["PACK_N"],
         steady["PANEL_K"],
     )
-
-
-@pytest.mark.parametrize("encoding", ["legacy", "e8m0", "fp16_high", "fp16", "demangled", "runtime", "encoding_template"])
-def test_profiler_local_indices_cannot_mix_weight_formats(tmp_path, encoding):
-    # Each kernel numbers its own samples from zero. Deliberately interleave
-    # formats in the application and give their device durations distinct values.
-    workload, profile = tmp_path / "workload", tmp_path / "profile"
-    workload.mkdir()
-    records = []
-    mx_name = "quant_grouped_gemmILi128ELi256ELi128ELi256ELb1ELb0ELi1EE"
-    int_name = "quant_grouped_gemmILi128ELi128ELi128ELi128ELb0ELb1ELi0EE"
-    if encoding == "runtime":
-        mx_name = int_name = "quant_grouped_gemm_bm128_bn128"
-    elif encoding == "encoding_template":
-        mx_name = "quant_grouped_gemm_bm128_bn128ILN5dsv413gmm14WeightEncodingE1EE"
-        int_name = "quant_grouped_gemm_bm128_bn128ILN5dsv413gmm14WeightEncodingE0EE"
-    elif encoding == "demangled":
-        mx_name = "quant_grouped_gemm<128, 256, 128, 256, false, dsv41::gmm::WeightEncoding::Mxfp4E8M0, 1>"
-        int_name = "quant_grouped_gemm<128, 256, 128, 256, true, dsv41::gmm::WeightEncoding::Int4Fp16, 1>"
-    elif encoding != "legacy":
-        value = {"e8m0": 1, "fp16_high": 2, "fp16": 3}[encoding]
-        mx_name = f"quant_grouped_gemmILi128ELi256ELi128ELi256ELb0ELN5dsv413gmm14WeightEncodingE{value}ELi1EE"
-        int_name = "quant_grouped_gemmILi128ELi128ELi128ELi128ELb1ELN5dsv413gmm14WeightEncodingE0ELi0EE"
-    counters = {}
-    sequence = [
-        (
-            "native",
-            "mxfp4",
-            10,
-            mx_name,
-        ),
-        ("ascendflow", "int4", 40, "int4_grouped_gemm"),
-        (
-            "native",
-            "int4",
-            20,
-            int_name,
-        ),
-        ("ascendflow", "mxfp4", 30, "mxfp4_grouped_gemm"),
-    ]
-    expected = [10, 40, 20, 30]
-    if encoding in ("runtime", "encoding_template"):
-        sequence += [
-            ("native", "mxfp4", 70, mx_name),
-            ("native", "mxfp4", 50, mx_name.replace("_bm128", "_bm16")),
-            ("native", "int4", 60, int_name.replace("_bm128", "_bm16")),
-        ]
-        expected += [70, 50, 60]
-    for backend, fmt, us, name in sequence:
-        index = counters.get(name, 0)
-        counters[name] = index + 1
-        path = profile / name / str(index) / "OpBasicInfo.csv"
-        path.parent.mkdir(parents=True)
-        import csv
-
-        with path.open("w") as file:
-            writer = csv.writer(file)
-            writer.writerow(["Op Name", "Task Duration(us)"])
-            writer.writerow([name, us])
-        records.append(
-            dict(
-                backend=backend,
-                format=fmt,
-                k=64,
-                n=128,
-                rows=6,
-                active=6,
-                bm=16 if "_bm16_" in name else 128, bn=128,
-                unique_weight_bytes=27648,
-                issued_weight_bytes=27648,
-                useful_flops=98304,
-            )
-        )
-    (workload / "workload.json").write_text(
-        json.dumps(dict(status="passed", records=records, peak_fp16_TFLOPS=294.912))
-    )
-    summarize(argparse.Namespace(output=workload, profile=profile))
-    result = json.loads((workload / "profile.json").read_text())
-    assert [r["task_us"] for r in result["records"]] == expected
-
-
-@pytest.mark.parametrize("samples", [7, 8])
-def test_comparison_cannot_report_launch_order_penalty_as_a_kernel_regression(samples):
-    records = []
-    for sample in range(samples):
-        for backend in ("native", "ascendflow"):
-            # Identical kernels, but whichever runs first pays the same cold-start cost.
-            first = (backend == "native") == (sample % 2 == 0)
-            us = 100 + 20 * first
-            records.append(
-                dict(
-                    k=32,
-                    n=64,
-                    rows=48,
-                    active=48,
-                    format="int4",
-                    backend=backend,
-                    sample=sample,
-                    task_us=us,
-                    unique_weight_GB_s=1000 / us,
-                    issued_weight_GB_s=1000 / us,
-                    useful_MFU=10 / us,
-                )
-            )
-    if samples % 2:
-        with pytest.raises(ValueError, match="both launch orders"):
-            compare_records(records)
-    else:
-        assert compare_records(records)[0]["speedup"] == 1.0

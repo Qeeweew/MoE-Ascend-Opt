@@ -8,7 +8,7 @@ deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests --suite un
 
 # 列出全部设备用例；case 可写成 suite:case 消除同名歧义
 deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests \
-  --list --suite operators integration compiler upstream checkpoint
+  --list --suite operators integration upstream checkpoint
 
 # 使用已构建的库，在物理 NPU6 上依次执行；每项独立 log，summary.json 保存结果
 deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests \
@@ -21,40 +21,47 @@ deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests \
 
 | 目录 | 职责 |
 |---|---|
-| `unit/` | CPU pytest：CMake增量构建/失败保留/固定版本、DSL传递依赖、导入与层次隔离 |
+| `unit/` | CPU pytest：CMake增量构建/失败保留/固定版本、导入与层次隔离 |
 | `operators/` | 单算子数值、边界、canary、非默认 stream、更新输入 Graph；不计时 |
 | `integration/` | compressor→Indexer→attention、mHC/Engram、QLI→attention 等串联 |
-| `compiler/` | 通用 DMA 和嵌套 UB 生命周期的 NPU 回归 |
 | `upstream/` | 官方 SGLang/Torch-NPU DSpark、sampler 与映射原语的独立资格 |
 | `checkpoint/` | 读取真实模型投影/Norm 权重的验证，显式依赖模型目录 |
 | `references/` | 独立公式、误差预算与上游数值参考，共享时不导入其他 test 脚本 |
 | `support/` | 输入fixture、canary、压缩MoE与独立CPU参考支持 |
-| `probes/` | 编译器回归所需 DSL，不能作为生产算子调用 |
 
 pytest 默认只收集 `unit/`，避免把设备资格脚本的参数误认成 fixture。
 设备脚本仍可通过完整模块名独立运行，参数见各模块 `--help`。
 `--` 后的参数原样传入选中脚本，只有单个用例接受的参数不要用于整组。
 
-Torch-NPU 扩展默认位于 `build/native/`，默认 AF 算子位于 `build/af/`。
+生产 Torch-NPU 扩展默认位于 `build/native/`；device 由 DeepJIT 提前准备或在构造/bind时准备，
+Graph捕获与热路径不编译。显式准备使用build的`--precompile-device --physical <卡号>`；
+需要实际几何/worker计划的组件同时传`--precompile-config <JSON>`，字段遵循该版本
+Torch schema，不能调用无参入口猜测模型尺寸。参见[构建合同](../docs/build.md)。
+旧AF设备测试/DSL probe已移除；冻结历史实现仅由显式benchmark adapter加载。
 额外 shape fixture 位于 `build/tests/<功能>/`；测试的 `--build` 仅在显式传入时构建。
-性能脚本全部位于 `benchmarks/`，Graph event 区间与 msprof device task 分别记录。
+性能脚本位于 `benchmarks/`。本轮按 [Ascend C 标准](../native/CONVENTIONS.md) 执行：
+性能统一普通 msprof 的设备
+`Task Duration(us)`，Graph 仅做正确性/稳定地址验证。下文旧 `msprof op`、Event/Graph
+计时用法保留为历史线索，不作为本轮性能入口；benchmark 重构范围见
+[采集合同](../benchmarks/README.md)。
 
-`operators:w8a8_quantize`验证统一AF量化的普通/batched输入、G128/G256、
-短行和大M、subnormal/RNE ties、B3/41/65、完整Q/scale、双端canary及非默认stream
-更新Graph；`--full`加入M2048/4096/8192。`--prepared-only`检查量化→GEMM与独立参考，
-覆盖实际−128输入、更新激活/weight scale后的Graph和稳定地址。仅需`--physical`和`--output`。
-饱和边界采用`[-128,127]`，变更输入必须重新求参考，不能将旧INT8输出取负当作参考。
-`benchmarks.w8a8_quantize`对冻结AF库和当前AF做同卡交错AB/BA；`--cold`每次512MiB驱逐后
-仅测一个Graph节点，事件不含驱逐；默认resident多节点Graph可能复用L2。
-`--baseline-map`提供不可变基线库及SHA256，`--profile baseline|optimized`供msprof op使用。
-原生G256量化试验已从生产API、构建组件与测试入口撤回，原始代码和结果保留于忽略的runs。
-合同见[W8A8](../docs/w8a8.md)。
+
+`operators:mhc_state_tiles` 验证 mean/post 的 M1/6/33/128/257/2048/8192/32768，
+包含独立 FP64/FP32 参考、非默认 stream、改变幅度后的 Graph、完整零输出覆盖、
+未写 packed 列与 canary、地址稳定；大 M 数值参考抽样 129 行。
+使用已发布的库，并传 `--report runs/<独立目录>/state_tiles.json`；不在测试中重新编译。
+
+`operators:attention_native_state` 验证每个 AIC 的 full/narrow 窗口交替，及
+Graph replay 中请求边界、长度、sink、压缩页表和索引的原地变更；覆盖空请求、
+INT32 极值索引和列数 1/8/257/513/1024/1025 的快路径/通用路径边界。
+90 个案例使用明确记录的查询行做独立 FP64 参考，并检查全输出有限和 NaN 写覆盖、
+canary、输入/输出及 workspace 地址稳定。传 `--physical` 与唯一 `--report` 路径，
+使用预编译的不可覆盖库，不在测试中编译。
 
 `operators:page_metadata` 检查纯 Ascend C draft 页表融合的独立CPU参考、
 未访问表项保持原值、dummy/负slot、跨页/近1M和更新映射的Graph；需要 native
 `page_metadata` 组件并显式传 `--library` 与 `--report`。加 `--attention-only`
 检查实际DraftAttention使用稀疏更新页表与原完整表的输出逐位一致。
-性能和 msprof op 入口为 `benchmarks.page_metadata`，见[合同与PMU](../docs/page_metadata.md)。
 
 `operators:mxfp4_prefill` 需要显式使用新 CPU 扩展目录：
 
@@ -84,91 +91,54 @@ PYTHONPATH=Int8-gemm/build/lib:moe_ascend_npu:.:"${PYTHONPATH:-}" \
 `operators:position_quant`覆盖原RoPE/量化/cache合同；新增 `operators:rope_tiles`
 覆盖非标准head数、8K/32K/32769、全部前缀、输出canary与更新trig的Graph replay。
 后者对大矩阵的旋转区间抽样129个token，单卡临时使用约4GiB输入/输出，不加载模型。
-两项都使用已构建的 `position_quant` 组件，性能对照单独运行 `benchmarks.rope`。
+两项都使用已构建的 `position_quant` 组件，
 
 `operators:grouped_gemm_metadata` 检查真实 AICPU 的 GroupList 读取、AICore 消费、64位行数、
 非法边界、非默认 stream 和更新路由的 Graph replay，需要 native `grouped_gemm_metadata` 组件。
-`operators:mxfp4_grouped_gemm` 使用工具链 JIT 准备 FP16 GMM，检查独立 E2M1
-参考、空组/尾部、输出canary、非默认stream和更新输入/权重/分组的Graph。
-`integration:mxfp4_grouped_parallel` 检查本地EP/TP1/2/4/8组合及实际SGLang runner输入；
-后者需要 `PYTHONPATH=moe_ascend_npu:.`。单算子 `--metadata` 使用独立 host fixture，
-在捕获前上传，核对 GEMM 对表的消费及未使用容量保持不变；串联测试的 AICPU
-路径需要对应 native 组件。生产路径由 Router 直接输出 metadata，不提交 AICPU。
-参数、真实checkpoint开关、性能边界与多卡
-未部署范围见[Grouped GEMM](../docs/mxfp4_grouped_gemm.md)。
+`operators:mxfp4_grouped_gemm` 验证原生Ascend C grouped GEMM，始终使用紧凑metadata，
+覆盖空专家、尾行、canary、非默认stream及改变输入/权重/scale/路由后的Graph。
+`--weight-format mxfp4/int4`选择压缩格式；`--block-m 16/128/256`可固定计算块；
+`--gemv`覆盖每专家0–16行，`--model`可读取真实checkpoint。
+默认MXFP4为UINT8高字节scale，`--fp16-scales`仅用于显式启用该参考格式的库。
+旧AF grouped/plain入口和对应集成测试已删除，不再接收旧backend/metadata开关。
 
-`operators:int4_gemm` 使用独立 signed INT4/group32 参考，覆盖 −8…7、零/次正规/
-非二次幂scale、M0/1/6/17/129/513、输出canary、非默认stream与更新A/P/scale的Graph。
-需要传入唯一 `--output` 目录；`--shapes 5120:576 288:5120` 选择TP8原生尺寸。
-`--decode-slots 1 --micro-k 64` 选择实测小batch配置，`--weight-format mxfp4`
-对同一plain流水做独立E2M1回归。大问题数值检查最多抽17行，小问题检查完整输出；
-canary始终完整检查。性能入口为 `benchmarks.int4_gemm`，见[INT4合同与PMU](../docs/int4_gemm.md)。
-
-`operators:mxfp4_grouped_gemm --weight-format int4` 验证独立INT4 grouped入口，
-默认仍为MXFP4。两格式共用空专家/尾行/canary、非默认stream及更新A/P/scale/路由的
-Graph资格；INT4使用独立signed −8…7及FP16 group32参考。`--metadata`选择紧凑表，
-省略则检查GroupList。性能入口`benchmarks.int4_grouped_gemm`分别记录唯一权重量与
-M tile重读量，并用Default PMU逐次核对AIV实际GM→UB字节；见[权重带宽](../docs/int4_grouped_gemm.md)。
-
-同一资格入口加 `--native` 可验收 Ascend C grouped GEMM，始终使用紧凑 metadata，
-不接受 GroupList，也无需 `--metadata`；检查 Python 与 C++ 入口拒绝旧格式。
-`--weight-format` 选择 MXFP4 或 INT4，`--block-m 16/128/256` 可固定计算块。
-native MXFP4 使用统一的 UINT8 高字节布局，符号标记与精确缩放覆盖全部次正规 scale。
-`--fp16-scales` 仅用于显式启用 `--enable-mxfp4-fp16-scales` 的参考库，
-默认库在绑定时拒绝该组合。INT4 始终用 FP16 scale。
-默认覆盖 decode、medium、prefill；添加 `--gemv` 验收每专家 0–16 行的批量 GEMV：
-空组、稀疏/密集/共享/混合专家、完整输出与 canary，以及更新 A/P/scale/路由的 7 次 Graph replay。
-先显式运行 `build --components quant_grouped_gemm`；统一扩展按 BM/BN 编译9个单元，包含 BM16/128/256；
-每个单元仅按 WeightEncoding 实例化两种默认格式，共18个 mixed kernel。
-K/N、存储/发布 K步长是运行时参数，Cube/解码块容量由 BM/BN 推导，
-新增尺寸无需编译。step和调度下标用32位普通除法/取余，GM地址偏移使用64位。
-`operators.test_quant_grouped_gemm_small_tiles`
-覆盖八组尺寸（含 K288/320 的分块输出和 K 尾块）、全部 BM、两格式及动态 Graph；测试不隐式编译。
-`operators.test_quant_grouped_gemm_scales` 独立检查全部40个合法scale指数、
-混合正规/次正规数、三种BM/紧凑路由、输入符号与scale原地更新、eager/Graph及canary。
-性能脚本 `benchmarks.quant_grouped_gemm --shapes KxN ...`
-分别支持 msprof 主 kernel 与 `--graph` 完整调用计时，详见[原生合同](../docs/quant_grouped_gemm.md)。
-默认路由为 6:1、36:6、36:36、96:6；`--cases` 指定其他行数/活跃专家数，
-`--mean global --row-bound capacity` 验证生产调用方的保守提示，
-`--distribution hot --placement tail` 检查热点与稀疏专家编号。
-
-原 `repros/mhc_nested_raw.py` 已纳入 `probes/mhc_nested_raw.py` 和
-`compiler/test_nested_raw.py`。CPU 反例与同步回归属于 AscendFlow 自身的
-`tests/sync/test_nested_cell_channels.py`；不再保留一个无验收入口的悬置复现。
+`operators:quant_grouped_gemm_small_tiles` 检查八组几何、BM、格式和尾块；
+`operators:quant_grouped_gemm_scales`检查40个合法scale指数与变更路由Graph。
+K/N和worker计划按实际准备配置进入DeepJIT；live路由/行数保留设备数据，
+不预枚举尺寸组合。预编译配置与构建合同见[build](../docs/build.md)。
 
 `operators:mhc`覆盖小M向量投影与较大M的Cube/AIV路径，包括M8/9策略边界、
 向量kernel跨128行tile、每个K分片的独立参考、全部padding/canary、8K/32K采样、
 更新Fn/输入/scale/base的Graph，以及真实层0/20/39权重。另检查融合post→combine/norm
 的两处BF16边界、输出canary、非默认stream和更新输入Graph。
-统计归并与Sinkhorn全部为AscendFlow；`stats_post`额外验证分块重算系数、唯一triplet
-writer、饱和输入、BF16 post、无batch上限的行循环与改输入Graph，不依赖native库。
-性能入口`benchmarks.mhc`支持`--weight-copies 80 --calls 80`，循环独立Fn地址，
-结果记录实际JIT库身份。
+统计归并与Sinkhorn全部为Ascend C；`stats_post`额外验证分块重算系数、唯一triplet
+writer、饱和输入、BF16 post、无batch上限的行循环与改输入Graph，需要 native `mhc` 组件。
 
 `operators:mhc_geometry` 验证可选 BM64 几何的 workspace 校验、M6/9/48/64/65/96/128/257
 及同一非默认 stream 上 BM64/BM128 Graph 交替 replay，覆盖变更输入与 ring 地址稳定。
-测试内部在构造前设置 `DSV41_MHC_PROJECT_BM64=1`，无需 native mHC 组件。
+测试内部在构造前设置 `MHC_PROJECT_BM64=1`，需要 native `mhc` 组件。
 CPU `unit/test_mhc_geometry.py` 另检查默认策略与全部 K split 转折保持原值。
 
-`operators:w8a8_tails`使用JIT验证G128/G256、ND/NZ、1/3/5/9组K、M尾行、
+`integration:native_jit_reuse` 使用独立空 JIT cache，逐项改变请求 batch/M/T，断言同一物理
+计划不增加产物。W8A8 另核对 M40/42/48 的真实 bind 和独立常量矩阵结果；可用
+`--components w8a8` 只复验改动组件。测试要求 `DSV41_NATIVE_DIR` 固定不可覆盖发布，
+`DSV41_JIT_CACHE_DIR` 指向新的任务目录。`unit/test_native_jit_process_lock.py` 在 CPU
+验证共享编译锁的去重、异 key 并行、失败重试与进程退出后的锁释放。
+
+`operators:w8a8_tails`使用预编译扩展验证G128/G256、ND/NZ、1/3/5/9组K、M尾行、
 M32769及B1/3/8/21，包含非默认stream和更新输入/权重/scale后的Graph。
 精确fixture另检查FP32跨组小量累加与INT8 -128极值；性能对照单独保存在`runs/`。
 
 `operators:router_grouped` 验证top-k直接输出GMM metadata、稳定分桶、主/draft形状与Graph；
 `operators:swiglu` 验证独立FP16输入输出、FP32核内计算，含真实TP维度和32K；
 直接模块入口的`--dims`检查原生FP16输入/输出尺寸，并同时验证metadata指定有效
-前缀与未使用尾部canary。EP/TP性能统一使用`benchmarks.mxfp4_decode_sweep`，
-以`msprof op --replay-mode=kernel`采集一次eager调用，扫描batch和激活专家数；
-Graph正确性由独立operator与integration测试验证。
-`integration:router_grouped_moe` 串联router、GMM1、融合激活、GMM2和SGLang BF16边界，
-覆盖TP1/2/4/8本地分片；trace断言零AICPU、两次dtype转换、两阶段GEMM及一次融合激活。
-相应性能入口是 `benchmarks.router_grouped` 和 `benchmarks.swiglu_torch`；
-原始数据保存在本地忽略的 `runs/mxfp4_grouped/`。
+前缀与未使用尾部canary。EP/TP
 
-`operators:attention_elementwise --only elementwise` 另覆盖BF16分离/打包SwiGLU的
-32K行、极端负gate、更新输入Graph和打包输出canary；原有数值容差保持不变。
-`benchmarks.swiglu` 对比独立旧/新库的Graph设备task，或作为`msprof op` eager负载，
-记录库/ASC/编译身份、有效GM带宽及PMU读写量与L2命中率，见[算子合同](../docs/ascendflow_ops.md)。
+`operators.test_native_pipeline_retirement --physical N --library-dir VERSION --output RUN`
+验证 CED、路由转换、FP8 解码的私有缓冲退出合同：20 代独立输入/输出连续发射，
+再做20次包含整个调用批次的 Graph replay；检查每一代结果和输出两侧 canary。
+用于捕获单次同步数值测试看不到的尾部消费者未退休问题。
+
 
 八卡启动链路另有独立入口（先绑定对应物理设备，设置 `DSV41_NATIVE_DIR`，
 完整构建需要 `moe_routes` 和 `mxfp4_weight` 组件）：
@@ -222,36 +192,30 @@ ASCEND_RT_VISIBLE_DEVICES=5 ASCEND_DEVICE_ID=0 python -m \
 输出canary、完整signed INT8负极值；K8192额外检查对应分组的精确FP32累加反例。
 group256使用FIX 2^-7，补偿scale乘128。FP16 coefficient的合法范围、
 舍入与下溢合同见[W8A8](../docs/w8a8.md)。
-性能入口单独为`benchmarks.w8a8`，不在该数值资格中计时。
-构建器自动选择通用、完整tile或四槽macro路径，已删除实验调参开关。
-跨方法扫描使用`benchmarks.torch_npu_dense_int8 --group-builds ...`，
-统一`--weight-copies`、`--calls`和`--samples`，命令见[W8A8](../docs/w8a8.md)。
-`benchmarks.w8a8 --profile`同时记录单权重eager与八权重
-Graph内task；普通event区间与profiling内的event/wall/task必须分别报告。
 
-AscendFlow公共JIT接入验收（同一cache第二次禁止任何编译）：
+原生算子预编译与运行时无代码编译的接入验收（先显式构建包含
+`elementwise mhc projection w8a8 attention` 的扩展，并提前准备所有有限入口；
+`--trace-commands` 需要 strace）：
 
 ```bash
-ASCEND_RT_VISIBLE_DEVICES=5 ASCEND_DEVICE_ID=0 python -m \
-  deepseek_v4_1_kernels.tests.integration.test_ascendflow_jit --physical 5 \
-  --cache runs/jit/cache --output runs/jit/cold.json
-ASCEND_RT_VISIBLE_DEVICES=5 ASCEND_DEVICE_ID=0 python -m \
-  deepseek_v4_1_kernels.tests.integration.test_ascendflow_jit --physical 5 \
-  --cache runs/jit/cache --cache-only --output runs/jit/cached.json
+ASCEND_RT_VISIBLE_DEVICES=3 ASCEND_DEVICE_ID=0 DSV41_NATIVE_DIR=/path/to/native \
+  python -m deepseek_v4_1_kernels.tests.integration.test_native_precompiled \
+  --physical 3 --output runs/native-precompiled --trace-commands
 ```
 
-覆盖构造/绑定时JIT、真实磁盘缓存复用、预绑定调用、非默认stream、更新输入Graph、
-捕获时拒绝新特化，以及prepared MoE的两次GEMM和一次FP32计算SwiGLU。
-Profiler从设备kernel详情检查launch数，不依赖已删除的`dsv41::af_run`封装。
+独立进程禁止导入 AF/xDSL/Z3；Python audit 拒绝 Python 发起的编译，
+`strace -f execve` 另核验包括 DeepJIT C++ 在内的进程创建，没有编译或链接。
+冷进程的 Bisheng/linker 版本探测单独记录，允许 `--version`；这不意味着
+部署可以移除 CANN 编译工具。覆盖当前实际使用的
+RMSNorm、SwiGLU、dense projection、W8A8、mHC 与 SWA/C1/C2/draft attention，
+包括小 batch 6、较大 M、非默认 stream、改输入 Graph 和稳定地址。
+历史 AF grouped GEMM / 单专家验收入口已弃用，不属于本次迁移或生产资格。
 
 8-bit MXFP4 scale 和 DP8 bounded replay 验收：
 
 ```bash
 # 主模型与 draft 共用预处理 FP16 高字节布局，次正规数用符号标记。
 # FP16/byte 对照须先显式构建参考库，并设置 DSV41_NATIVE_DIR。
-ASCEND_RT_VISIBLE_DEVICES=5 ASCEND_DEVICE_ID=0 TASK_QUEUE_ENABLE=0 OPENBLAS_NUM_THREADS=1 \
-  deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.benchmarks.mxfp4_scales \
-  --physical 5 --output runs/mxfp4_scales/check
 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 TASK_QUEUE_ENABLE=0 OPENBLAS_NUM_THREADS=1 \
   deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests.integration.test_dsv41_moe_sp \
   --dp 8 --output runs/dp8_bounded/collectives
@@ -259,3 +223,8 @@ ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 TASK_QUEUE_ENABLE=0 OPENBLAS_NUM_THREA
 deepseek_v4_1_kernels/.venv/bin/python scripts/check_dsv41_bounded_replay.py \
   --dp 8 --output runs/dp8_bounded/http.json
 ```
+
+`operators/test_moe_routes_widths.py`独立验证任意向量尾宽的BF16→FP16 gather与FP32逐slot累加，
+覆盖1/6/33行、H1/17/63/64/65/127/129/513/2049、top-k2/7及三代eager/Graph更新与canary。
+
+性能采集与逐组件 fixture 使用[统一 benchmark 合同](../benchmarks/README.md)；旧计时驱动不再提供。

@@ -326,7 +326,7 @@ def cpu_checks(records):
 class Chain:
     """Caller-owned stable storage. All launch-time outputs are preallocated."""
 
-    def __init__(self, runtime, ratio, args):
+    def __init__(self, ratio, args):
         from deepseek_v4_1_kernels.ops.attention import SparseAttention
         from deepseek_v4_1_kernels.ops.compressor import (
             CompressorState,
@@ -355,12 +355,12 @@ class Chain:
             library=args.native / "libdsv41_kernels.so",
         )
         self.position = PositionQuant(device="npu:0", library_dir=args.native)
-        self.projection = DenseProjection(runtime, k=512, columns=128)
+        self.projection = DenseProjection(k=512, columns=128)
         assert (
             self.projection.columns == 128 and self.projection.dtype == torch.bfloat16
         )
-        self.norm = RMSNorm(runtime, dimension=128)
-        self.attention = SparseAttention(runtime, ratio=ratio, window_reuse=True)
+        self.norm = RMSNorm(dimension=128)
+        self.attention = SparseAttention(ratio=ratio, window_reuse=True)
         self.indexer = QLIPlan(
             [0, T],
             c["cmplen"],
@@ -614,84 +614,82 @@ def check(chain, c, label, records, *, full):
 
 
 def device_checks(args, records):
-    from ascendflow import TorchRuntime
 
     assert os.environ.get("ASCEND_RT_VISIBLE_DEVICES") == str(args.physical)
     torch.npu.set_device(0)
     torch.npu.config.allow_internal_format = False
-    with TorchRuntime() as runtime:
-        for ratio in (1, 2):
-            chain = Chain(runtime, ratio, args)
-            stream = torch.npu.Stream()
+    for ratio in (1, 2):
+        chain = Chain(ratio, args)
+        stream = torch.npu.Stream()
 
-            def launch(c, *, graph=None, full=True):
-                chain.load(c)
-                torch.npu.synchronize()
-                with torch.npu.stream(stream):
-                    if graph is None:
-                        (chain.full if full else chain.publish)()
-                    else:
-                        graph.replay()
-                stream.synchronize()
+        def launch(c, *, graph=None, full=True):
+            chain.load(c)
+            torch.npu.synchronize()
+            with torch.npu.stream(stream):
+                if graph is None:
+                    (chain.full if full else chain.publish)()
+                else:
+                    graph.replay()
+            stream.synchronize()
 
-            warm = scenario(ratio, 127, 8080 + ratio)
-            for _ in range(2):
-                launch(warm)
-            check(chain, warm, f"C{ratio}/start127/eager", records, full=True)
-            # Capture at the largest sequence capacity used by these replays;
-            # device lengths may then shrink and grow within that capacity.
-            # Host launch scalars themselves are fixed by NPU Graph capture.
-            chain.load(scenario(ratio, 258, 8085 + ratio))
-            torch.npu.synchronize()
-            graph = torch.npu.NPUGraph()
-            with torch.npu.graph(graph, stream=stream):
-                chain.full()
-            addresses = chain.addresses()
-            for generation, start in enumerate((258, 127)):
-                c = scenario(ratio, start, 8100 + ratio + generation)
-                launch(c, graph=graph)
-                assert chain.addresses() == addresses, "Graph storage changed"
-                check(
-                    chain,
-                    c,
-                    f"C{ratio}/start{start}/graph{generation}",
-                    records,
-                    full=True,
-                )
-            del graph
-            if ratio != 2:
-                continue
-            # Formal-cache commit/publication only. Provisional verify attention
-            # needs a separate visibility/layout and is deliberately not claimed.
-            first = scenario(2, 126, 9000, accepted=0)
-            for _ in range(2):
-                launch(first, full=False)
-            chain.load(first)
-            torch.npu.synchronize()
-            graph = torch.npu.NPUGraph()
-            with torch.npu.graph(graph, stream=stream):
-                chain.publish()
-            addresses = chain.addresses()
-            history = None
-            start = 126
-            for step, keep in enumerate((0, 1, 1, 3, 1, 6)):
-                c = scenario(2, start, 9000 + step, accepted=keep, baseline=history)
-                launch(c, graph=graph, full=False)
-                assert chain.addresses() == addresses
-                r = check(
-                    chain,
-                    c,
-                    f"C2/accepted-prefix/graph{step}/accept{keep}",
-                    records,
-                    full=False,
-                )
-                # Carry actual device-produced caches forward, while the state
-                # and expected commit remain independently verified above.
-                history = baseline(r)
-                for i, name in enumerate(("swa", "cmp", "ki", "ks"), start=2):
-                    history[i] = chain.d[name].cpu()
-                start += keep
-            del graph
+        warm = scenario(ratio, 127, 8080 + ratio)
+        for _ in range(2):
+            launch(warm)
+        check(chain, warm, f"C{ratio}/start127/eager", records, full=True)
+        # Capture at the largest sequence capacity used by these replays;
+        # device lengths may then shrink and grow within that capacity.
+        # Host launch scalars themselves are fixed by NPU Graph capture.
+        chain.load(scenario(ratio, 258, 8085 + ratio))
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=stream):
+            chain.full()
+        addresses = chain.addresses()
+        for generation, start in enumerate((258, 127)):
+            c = scenario(ratio, start, 8100 + ratio + generation)
+            launch(c, graph=graph)
+            assert chain.addresses() == addresses, "Graph storage changed"
+            check(
+                chain,
+                c,
+                f"C{ratio}/start{start}/graph{generation}",
+                records,
+                full=True,
+            )
+        del graph
+        if ratio != 2:
+            continue
+        # Formal-cache commit/publication only. Provisional verify attention
+        # needs a separate visibility/layout and is deliberately not claimed.
+        first = scenario(2, 126, 9000, accepted=0)
+        for _ in range(2):
+            launch(first, full=False)
+        chain.load(first)
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=stream):
+            chain.publish()
+        addresses = chain.addresses()
+        history = None
+        start = 126
+        for step, keep in enumerate((0, 1, 1, 3, 1, 6)):
+            c = scenario(2, start, 9000 + step, accepted=keep, baseline=history)
+            launch(c, graph=graph, full=False)
+            assert chain.addresses() == addresses
+            r = check(
+                chain,
+                c,
+                f"C2/accepted-prefix/graph{step}/accept{keep}",
+                records,
+                full=False,
+            )
+            # Carry actual device-produced caches forward, while the state
+            # and expected commit remain independently verified above.
+            history = baseline(r)
+            for i, name in enumerate(("swa", "cmp", "ki", "ks"), start=2):
+                history[i] = chain.d[name].cpu()
+            start += keep
+        del graph
 
 
 def main():
@@ -699,17 +697,6 @@ def main():
     parser.add_argument("--cpu-only", action="store_true")
     parser.add_argument("--physical", type=int, default=6)
     parser.add_argument("--native", type=Path, default=ROOT / "build/native")
-    parser.add_argument("--artifacts", type=Path, default=ROOT / "build/af")
-    parser.add_argument(
-        "--index-projection",
-        type=Path,
-        default=ROOT / "build/integration-projection-index/dense_projection.so",
-    )
-    parser.add_argument(
-        "--index-norm",
-        type=Path,
-        default=ROOT / "build/integration-rms-index/rms_norm.so",
-    )
     parser.add_argument(
         "--report",
         type=Path,

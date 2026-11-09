@@ -383,10 +383,14 @@ def graph_stream(op):
 
 def main():
     p = argparse.ArgumentParser()
+    p.add_argument("--physical", type=int, required=True)
     p.add_argument(
         "--library-dir", type=Path, default=Path("deepseek_v4_1_kernels/build/native")
     )
     args = p.parse_args()
+    import os
+    assert os.environ.get("ASCEND_RT_VISIBLE_DEVICES") == str(args.physical)
+    torch.npu.set_device(0)
     torch.set_num_threads(8)
     torch.manual_seed(1103)
     op = PositionQuant(library_dir=args.library_dir.resolve())

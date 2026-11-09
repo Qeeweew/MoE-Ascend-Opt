@@ -26,11 +26,8 @@ def live_dp_counts(device, ranks):
 
 @cache
 def _projections(experts, hidden, width, device):
-    from ascendflow.runtime.torch import default_runtime
-
     from deepseek_v4_1_kernels.ops import NativeGroupedGemm
 
-    runtime = default_runtime(device)
     result, packing = [], []
     for k, n in ((hidden, 2 * width), (width, hidden)):
         result.append(
@@ -39,7 +36,6 @@ def _projections(experts, hidden, width, device):
                 n,
                 experts=experts,
                 device=torch.device("npu", device),
-                runtime=runtime,
             )
         )
         params = result[-1].params
@@ -226,10 +222,10 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
         # Only compressed final payloads persist. The loader consumes one raw
         # expert at a time and never retains an unpacked weight tensor.
         for name, shape, dtype in (
-            ("af_p13", (self.e, self.h * 2 * self.i // 8), torch.int32),
-            ("af_s13", (self.e, self.h * 2 * self.i // 32), torch.uint8),
-            ("af_p2", (self.e, self.h * self.i // 8), torch.int32),
-            ("af_s2", (self.e, self.h * self.i // 32), torch.uint8),
+            ("gate_up_packed", (self.e, self.h * 2 * self.i // 8), torch.int32),
+            ("gate_up_scales", (self.e, self.h * 2 * self.i // 32), torch.uint8),
+            ("down_packed", (self.e, self.h * self.i // 8), torch.int32),
+            ("down_scales", (self.e, self.h * self.i // 32), torch.uint8),
         ):
             layer.register_buffer(
                 name,
@@ -313,14 +309,14 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
                     (c, s),
                     self.h,
                     2 * self.i,
-                    (self.layer.af_p13, self.layer.af_s13),
+                    (self.layer.gate_up_packed, self.layer.gate_up_scales),
                     self.packing[0],
                 ),
                 (
                     (self.pending[4], self.pending[5]),
                     self.i,
                     self.h,
-                    (self.layer.af_p2, self.layer.af_s2),
+                    (self.layer.down_packed, self.layer.down_scales),
                     self.packing[1],
                 ),
             ):
@@ -354,8 +350,8 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
         self.local_experts = MXFP4LocalExperts(
             up,
             down,
-            (layer.af_p13, layer.af_s13),
-            (layer.af_p2, layer.af_s2),
+            (layer.gate_up_packed, layer.gate_up_scales),
+            (layer.down_packed, layer.down_scales),
             limit=self.limit,
             activation_op=activation(self.i),
         )
@@ -369,7 +365,7 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
             self.i,
             sum(
                 getattr(layer, n).numel() * getattr(layer, n).element_size()
-                for n in ("af_p13", "af_s13", "af_p2", "af_s2")
+                for n in ("gate_up_packed", "gate_up_scales", "down_packed", "down_scales")
             )
             / 2**30,
             "uint8 preprocessed FP16",

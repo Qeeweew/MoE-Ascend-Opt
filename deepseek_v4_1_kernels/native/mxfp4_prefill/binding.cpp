@@ -1,44 +1,95 @@
 #include "torch.h"
 #include "launch.h"
+#include "jit.h"
 
-namespace dsv41 {
+namespace native_host {
 namespace {
-void mxfp4_decode(const at::Tensor &packed, const at::Tensor &gateup, const at::Tensor &down,
-                  const at::Tensor &metadata) {
-    const auto device = packed.device();
-    check(packed, at::kByte, device);
-    check(gateup, at::kBFloat16, device);
-    check(down, at::kBFloat16, device);
-    check(metadata, at::kLong, device);
-    TORCH_CHECK_VALUE(packed.dim() == 1 &&
-                          packed.numel() == (gateup.numel() + down.numel()) * 17 / 32 &&
-                          metadata.dim() == 2 && metadata.size(1) == 7 && metadata.size(0) > 0 &&
-                          gateup.dim() == 2 && down.dim() == 2 &&
-                          gateup.size(0) == 2 * down.size(1) && gateup.size(1) == down.size(0),
-                      "invalid packed expert projection layout");
-    disjoint({gateup, down}, {packed, metadata});
+class DecodePlan : public torch::CustomClassHolder {
+    int64_t hidden_, intermediate_, bytes_, segments_;
+    int device_;
+    std::shared_ptr<native_jit::Kernel> kernel_;
 
-    const int64_t blocks = core_count(packed.get_device());
-    const int64_t segments = metadata.size(0);
-
-    c10_npu::NPUGuard guard(packed.device());
-    auto stream = c10_npu::getCurrentNPUStream(packed.get_device());
-    track(packed, stream);
-    track(gateup, stream);
-    track(down, stream);
-    track(metadata, stream);
-    dsv41_mxfp4_decode_launch(stream.stream(), u32(blocks), ptr(packed), ptr(gateup), ptr(down),
-                              ptr(metadata), segments);
-}
+  public:
+    DecodePlan(std::vector<int64_t> layout, int64_t hidden, int64_t intermediate, int64_t device,
+               int64_t workers)
+        : hidden_(hidden), intermediate_(intermediate), bytes_(0), segments_(layout.size() / 7),
+          device_(device) {
+        TORCH_CHECK(hidden > 0 && hidden % 256 == 0 && intermediate > 0 && intermediate % 32 == 0 &&
+                        hidden <= UINT32_MAX / sizeof(uint16_t) &&
+                        intermediate <= UINT32_MAX / sizeof(uint16_t) &&
+                        __int128(3) * hidden * intermediate <= INT64_MAX && device >= 0 &&
+                        device <= INT16_MAX && !layout.empty() && layout.size() % 7 == 0,
+                    "invalid CPU packed projection layout");
+        std::vector<std::pair<int64_t, int64_t>> coverage[2];
+        for (size_t i = 0; i < layout.size(); i += 7) {
+            const auto n = layout[i], k = layout[i + 1], vo = layout[i + 2], so = layout[i + 3];
+            const auto dest = layout[i + 4], base = layout[i + 5], stride = layout[i + 6];
+            TORCH_CHECK(n > 0 && n % 8 == 0 && k > 0 && k % 32 == 0 && vo == bytes_ &&
+                            __int128(vo) + __int128(n) * k / 2 == so && so <= INT64_MAX &&
+                            (dest == 0 || dest == 1) &&
+                            stride == (dest == 0 ? hidden : intermediate),
+                        "invalid compact projection record");
+            const __int128 end = __int128(base) + __int128(n - 1) * stride + k;
+            const __int128 capacity =
+                dest == 0 ? __int128(2) * intermediate * hidden : __int128(hidden) * intermediate;
+            TORCH_CHECK(base >= 0 && end <= capacity &&
+                            __int128(so) + __int128(n) * k / 32 <= INT64_MAX,
+                        "projection output/packed extent overflow");
+            if (dest == 0) {
+                TORCH_CHECK(k == hidden && base % hidden == 0, "gate/up must cover complete rows");
+                coverage[0].emplace_back(base / hidden, base / hidden + n);
+            } else {
+                TORCH_CHECK(n == hidden && base < intermediate,
+                            "down must cover complete column shards");
+                coverage[1].emplace_back(base, base + k);
+            }
+            bytes_ = int64_t(__int128(so) + __int128(n) * k / 32);
+        }
+        for (int dest = 0; dest < 2; ++dest) {
+            std::sort(coverage[dest].begin(), coverage[dest].end());
+            int64_t cursor = 0;
+            for (const auto &[begin, end] : coverage[dest]) {
+                TORCH_CHECK(begin == cursor, "projection shards overlap or leave gaps");
+                cursor = end;
+            }
+            TORCH_CHECK(cursor == (dest == 0 ? 2 * intermediate : intermediate),
+                        "incomplete projection coverage");
+        }
+        c10_npu::NPUGuard guard(c10::Device(c10::DeviceType::PrivateUse1, device_));
+        const auto capacity = core_count(device_);
+        TORCH_CHECK(workers >= 0 && workers <= capacity, "invalid decode worker budget");
+        kernel_ = mxfp4_prefill::make_decode_entry(layout, u32(workers ? workers : capacity));
+        kernel_->prepare();
+    }
+    int64_t byte_size() const {
+        return bytes_;
+    }
+    int64_t segments() const {
+        return segments_;
+    }
+    void decode(const at::Tensor &packed, const at::Tensor &gateup, const at::Tensor &down) {
+        const c10::Device device(c10::DeviceType::PrivateUse1, device_);
+        check(packed, at::kByte, device, {bytes_});
+        check(gateup, at::kBFloat16, device, {2 * intermediate_, hidden_});
+        check(down, at::kBFloat16, device, {hidden_, intermediate_});
+        disjoint({gateup, down}, {packed});
+        c10_npu::NPUGuard guard(device);
+        auto stream = c10_npu::getCurrentNPUStream(device_);
+        for (const auto &tensor : {packed, gateup, down})
+            record(tensor, stream);
+        kernel_->launch_persistent(stream.stream(), ptr(packed), ptr(gateup), ptr(down));
+    }
+};
 void mxfp4_gather(const at::Tensor &x, const at::Tensor &order, const at::Tensor &out,
                   int64_t first) {
     const auto device = x.device();
     check(x, at::kBFloat16, device);
     check(order, at::kLong, device);
     check(out, at::kBFloat16, device);
-    TORCH_CHECK_VALUE(x.dim() == 2 && out.dim() == 2 && out.size(1) == x.size(1) &&
-                          order.dim() == 1 && (!x.size(0) || order.numel() % x.size(0) == 0) &&
-                          first >= 0 && first + out.size(0) <= order.numel(),
+    TORCH_CHECK_VALUE(x.dim() == 2 && out.dim() == 2 && x.size(1) > 0 && x.size(1) % 16 == 0 &&
+                          out.size(1) == x.size(1) && order.dim() == 1 &&
+                          (!x.size(0) || order.numel() % x.size(0) == 0) && first >= 0 &&
+                          first + out.size(0) <= order.numel(),
                       "invalid gather shape or route interval");
     disjoint({out}, {x, order});
     if (!out.size(0))
@@ -62,7 +113,8 @@ void mxfp4_activate(const at::Tensor &gu, const at::Tensor &out, double limit) {
     check(gu, at::kBFloat16, device);
     check(out, at::kBFloat16, device);
     TORCH_CHECK_VALUE(gu.dim() == 2 && out.dim() == 2 && gu.size(0) == out.size(0) &&
-                          gu.size(1) == 2 * out.size(1) && std::isfinite(limit),
+                          gu.size(1) == 2 * out.size(1) && out.size(1) > 0 &&
+                          out.size(1) % 32 == 0 && std::isfinite(limit),
                       "invalid activation shape/clamp");
     disjoint({out}, {gu});
     if (!gu.size(0))
@@ -86,11 +138,12 @@ void mxfp4_scatter(const at::Tensor &x, const at::Tensor &order, const at::Tenso
     check(order, at::kLong, device);
     check(weights, at::kFloat, device);
     check(out, at::kFloat, device);
-    TORCH_CHECK_VALUE(
-        x.dim() == 2 && out.dim() == 2 && weights.dim() == 2 && out.size(1) == x.size(1) &&
-            weights.size(0) == out.size(0) && weights.size(1) > 0 && order.dim() == 1 &&
-            order.numel() == weights.numel() && first >= 0 && first + x.size(0) <= order.numel(),
-        "invalid scatter shape or route interval");
+    TORCH_CHECK_VALUE(x.dim() == 2 && out.dim() == 2 && weights.dim() == 2 && x.size(1) > 0 &&
+                          x.size(1) % 16 == 0 && out.size(1) == x.size(1) &&
+                          weights.size(0) == out.size(0) && weights.size(1) > 0 &&
+                          order.dim() == 1 && order.numel() == weights.numel() && first >= 0 &&
+                          first + x.size(0) <= order.numel(),
+                      "invalid scatter shape or route interval");
     disjoint({out}, {x, order, weights});
     if (!x.size(0))
         return;
@@ -111,21 +164,62 @@ void mxfp4_scatter(const at::Tensor &x, const at::Tensor &order, const at::Tenso
 }
 } // namespace
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
-    m.def("mxfp4_decode(Tensor packed, Tensor(a!) gateup, Tensor(a!) down, Tensor metadata) -> ()",
-          &mxfp4_decode);
+    m.class_<DecodePlan>("Mxfp4DecodePlan")
+        .def(torch::init<std::vector<int64_t>, int64_t, int64_t, int64_t, int64_t>())
+        .def("byte_size", &DecodePlan::byte_size)
+        .def("segments", &DecodePlan::segments)
+        .def("decode", &DecodePlan::decode);
+    m.def("precompile_mxfp4_prefill(str stage, int workers=0, int hidden=0, int intermediate=0, "
+          "int[] layout=[], int width=0, int topk=0) -> ()",
+          [](const std::string &stage, int64_t workers, int64_t hidden, int64_t intermediate,
+             std::vector<int64_t> layout, int64_t width, int64_t topk) {
+              const auto device = c10_npu::current_device();
+              if (stage == "decode") {
+                  DecodePlan plan(std::move(layout), hidden, intermediate, device, workers);
+              } else {
+                  const auto capacity = core_count(device);
+                  TORCH_CHECK(workers >= 0 && workers <= capacity && width > 0 &&
+                                  ((stage == "gather" || stage == "scatter") ? topk > 0
+                                                                             : stage == "activate"),
+                              "invalid actual prefill route geometry");
+                  const auto operation = stage == "gather"    ? mxfp4_prefill::Stage::Gather
+                                         : stage == "scatter" ? mxfp4_prefill::Stage::Scatter
+                                                              : mxfp4_prefill::Stage::Activate;
+                  mxfp4_prefill::route_entry(operation, width, stage == "activate" ? 0 : topk,
+                                             u32(workers ? workers : capacity))
+                      .prepare();
+              }
+          });
+    m.def("prepare_mxfp4_gather(Tensor x, Tensor order, Tensor out, int first) -> ()",
+          [](const at::Tensor &x, const at::Tensor &order, const at::Tensor &out, int64_t first) {
+              native_jit::PrepareOnlyScope prepare;
+              mxfp4_gather(x, order, out, first);
+          });
+    m.def("prepare_mxfp4_activate(Tensor gu, Tensor out, float limit) -> ()",
+          [](const at::Tensor &gu, const at::Tensor &out, double limit) {
+              native_jit::PrepareOnlyScope prepare;
+              mxfp4_activate(gu, out, limit);
+          });
+    m.def("prepare_mxfp4_scatter(Tensor x, Tensor order, Tensor weights, Tensor out, int first) -> "
+          "()",
+          [](const at::Tensor &x, const at::Tensor &order, const at::Tensor &weights,
+             const at::Tensor &out, int64_t first) {
+              native_jit::PrepareOnlyScope prepare;
+              mxfp4_scatter(x, order, weights, out, first);
+          });
     m.def("mxfp4_gather(Tensor x, Tensor order, Tensor(a!) out, int first) -> ()", &mxfp4_gather);
     m.def("mxfp4_activate(Tensor gu, Tensor(a!) out, float limit) -> ()", &mxfp4_activate);
     m.def("mxfp4_scatter(Tensor x, Tensor order, Tensor weights, Tensor(a!) out, int first) -> ()",
           &mxfp4_scatter);
 }
-} // namespace dsv41
+} // namespace native_host
 
 #include "torch.h"
 #include "launch.h"
-namespace dsv41 {
+namespace native_host {
 namespace {
 // Submit one complete expert while the GIL is released by the dispatcher.
-// Ascend C kernels are directly linked; GEMMs dispatch through Torch-NPU.
+// Ascend C kernels use prepared DeepJIT entries; GEMMs dispatch through Torch-NPU.
 void prefill_expert(const at::Tensor &x, const at::Tensor &order, const at::Tensor &routing,
                     at::Tensor &output, const at::Tensor &gu, const at::Tensor &down,
                     at::Tensor &gathered, at::Tensor &gateup, at::Tensor &activated, at::Tensor &y,
@@ -189,4 +283,4 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
           "Tensor(e!) y, int first, int count, float limit) -> ()",
           &prefill_expert);
 }
-} // namespace dsv41
+} // namespace native_host

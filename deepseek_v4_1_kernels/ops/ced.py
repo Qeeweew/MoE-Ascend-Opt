@@ -43,6 +43,22 @@ class CED(NativeOperator):
         super().__init__(device)
         self._library = load_library(native_library_path(directory=library_dir))
 
+    def bind_metadata(self, cu, *, window=128, capacity=None, out):
+        from functools import partial
+        capacity = out.row_map.numel() if capacity is None else capacity
+        self._library.prepare_ced_metadata(cu, window, capacity, list(out))
+        return partial(self.metadata, cu, window=window, capacity=capacity, out=out)
+
+    def bind_gather(self, source, row_map, *, out, fill=0):
+        from functools import partial
+        self._library.prepare_ced_copy(source, row_map, out, False, fill)
+        return partial(self.gather, source, row_map, out=out, fill=fill)
+
+    def bind_scatter(self, updates, row_map, out):
+        from functools import partial
+        self._library.prepare_ced_copy(updates, row_map, out, True, 0)
+        return partial(self.scatter, updates, row_map, out)
+
     def metadata(self, cu, *, window=128, capacity=None, out=None):
         """Build tail maps without reading device counts; spare rows are -1."""
         if out is not None and not isinstance(out, TailMetadata):

@@ -1,7 +1,7 @@
 # DeepSeek V4.1 mHC
 
-V4.1 / 910B 的独立 AscendFlow 算子与 SGLang 状态机接入。
-所有 mHC 计算均使用工具链 JIT；不需要 native mHC 组件。
+V4.1 / 910B 的 DeepJIT Ascend C 算子与 SGLang 状态机接入。
+先显式构建 native `mhc` host 组件，再按实际输入 prepare。流水见 `native/mhc/README.md`。
 
 ## 语义依据
 
@@ -16,7 +16,7 @@ V4.1 / 910B 的独立 AscendFlow 算子与 SGLang 状态机接入。
 不将其移植为 DeepSeek V4.1 实现。vllm-ascend `models/deepseek_v41/model.py` 的
 `hc_pre(..., pre_mix=...)`、`hc_collapse` 与 `hc_post` 作为 lag 和 post 方向的交叉参考。
 
-固定 residual 为 BF16 `[T,4,5120]`，Fn 为 FP32 `[24,20480]`，scale 为 FP32 `[3]`，
+当前 checkpoint 的 residual 为 BF16 `[T,4,5120]`，Fn 为 FP32 `[24,20480]`，scale 为 FP32 `[3]`，
 base 为 FP32 `[24]`。令 `r` 为每 token 展平的 20,480 维向量：
 
 ```text
@@ -28,7 +28,7 @@ L    = reshape(mix[8:24] * scale[2] + base[8:24], [4,4])
 
 `rms_eps=1e-20` 来自当前 checkpoint。`hc_eps=1e-6` 用于 pre 和 Sinkhorn，
 **不能把 `1e-6` 误用于主 layer RMSNorm 或 mixing RMS**。主 layer norm epsilon 是
-AscendFlow artifact 的 `NORM_EPS`（默认 `1e-20`）；mixing RMS epsilon 是 wrapper 的
+原生主 norm 的固定 epsilon `1e-20`；mixing RMS epsilon 是 wrapper 的
 独立 `rms_eps` 参数，二者没有共享一个“通用 eps”。
 
 4×4 Sinkhorn 共 20 轮：首轮为稳定 row softmax **之后加 eps**，再除以 column sum + eps；
@@ -48,7 +48,7 @@ comb 的 source/destination 方向是 `[j,i]`。主模型最后的 V4.1 head 是
 
 ## 实现与调度
 
-| AscendFlow entry | 合同 |
+| 运算 | 合同 |
 |---|---|
 | `mhc_project_vector` | 小 M 的 FP32 向量 GEMV，10 个 K 分片 × 3 组输出列 |
 | `mhc_project` | 较大 M 的 FP32 Cube/AIV 投影和平方和，L1 驻留权重 |
@@ -57,88 +57,88 @@ comb 的 source/destination 方向是 `[j,i]`。主模型最后的 V4.1 head 是
 | `mhc_combine_norm` | previous_pre collapse → BF16 舍入 → 主 RMSNorm |
 | `mhc_post` | 独立 post，保留 BF16 state 边界 |
 | `mhc_post_combine_norm` | post → BF16 state → current_pre collapse → BF16 → 下一主 norm |
-| `mhc_collapse` | 最终 head 的 FP32 展平 state → BF16 collapse，final norm 独立 |
+| `mhc_collapse` | 最终 head 的 BF16 展平 state → BF16 collapse，final norm 独立 |
 
-投影 M≤8 选择向量路径，其余使用 Cube。两者均完整覆写 partial、平方和及 padding，
-不需要独立清零任务。按行块选择 `splits=min(10,max(1,20//ceildiv(M,128)))`，
-输出为 FP32 `[splits,padded_M,32]` 和 `[splits,padded_M]`，默认行补齐到 BM128。
-每个 K 分片有唯一 producer；投影结束后通过 kernel 边界保证归并输入已完成。
+branches、hidden width、tile/panel/split 和 worker 预算进入 JIT，
+请求 rows、由 rows 派生的物理 pitch、epsilon、mean column 和设备数据内容保留运行时输入。branches 为1..8，H 为128的正倍数且不超过8192，
+分别来自统计行和双 r64 归约的资源容量；branches 不是请求 batch，M 没有接口上限。
+host 查询实际核心数，同时按 UB/L1/L0 预算决定 row tile、K panel、split 与并行组，
+不生成尺寸模板积。host/device 参数分类与静态布局见 `native/mhc/README.md`。
 
-可选 `DSV41_MHC_PROJECT_BM64=1` 在 M9..64 使用现有 JIT kernel 的 BM64 几何；
-M≤8 的向量路径与 M≥65 的 BM128 路径保持原策略，不设接口 batch 上限。
-必须在创建 MHC 和 workspace 前设置；`project_geometry(m)` 统一决定分配、校验
-与调用的行补齐，K split 仍使用上面的 BM128 公式，保持 FP32 累加顺序。
+投影 M≤8 使用 Vector，compute row tile 为16；GM split pitch 单独补齐到由 L0A
+容量推导的128行。只有真实行及其 compute tile 内的 padding 被写入，
+compute tile 到 allocation pitch 的间隙不读、不写；该间隙可预填 NaN，
+独立参考和 changed-input Graph 检查仍须通过。projection 列按16对齐，
+真实 tile 内的列 padding 与尾行由唯一 writer 清零，不增加清零 kernel。
+输出连续分配为 FP32 `[splits,padded_M,projection_stride]` 和 `[splits,padded_M]`，
+`padded_M` 表示 GM pitch；统计只读取真实行。
 
-Sinkhorn 在 UB 中使用 8×8 物理 tile，只有前 4 行/列参与模型计算。
-稳定 softmax 的 padding 为负无穷，exp 后为零；只给有效四列加 eps。
-归约与广播使用 AscendFlow 的 `reduce_sum`、`reduce_max`、`brcb`，
-窄 GM 行通过带完整 UB envelope 的精确 tail DMA 写出，不越过 16 字节的 pre/post 行。
+较大 M 使用 IEEE FP32 Cube/AIV 流水。Fn 当前 K panel 驻留 L1，A 的双 L1/L0
+slot、FP32 L0C 和双 GM ring 的生命周期在 `project_pipeline.h` 中独立维护。
+默认 checkpoint 的大尺寸 row tile 为112；单个128行 tile 保留完整128行，
+其 L1 K copy extent 相应缩小。每个 K split 有唯一 producer，
+projection 与 statistics 通过 kernel 边界衔接。未使用 HF32。Cube 与 Vector
+actor 都在本次初始化后显式关闭 FLOAT saturation，保证 IEEE Inf/NaN 和有限值
+overflow 传播，不依赖 arch2201 `InitSocState` 未设置的 CTRL48 状态。
+原 `MHC_PROJECT_BM64` 开关已不参与当前资源规划。
 
-小 batch 的已完成 Tensor sublayer 输出在 M≤10 时使用 `mhc_stats_post`，
-每个 token 划为 4 个 D1280 tile，各 tile 重算小矩阵，tile 0 唯一发布 triplet。
-其他 tile 直接消费自己的 UB 系数；没有跨核 reader、SyncAll 或全局自旋。
-独立接口支持任意 M，阈值只属于 SGLang 性能策略。
-存在 precomputed triplet 或 collective/deferred 输出时，保留对应上游状态机入口。
-M≥16 且下一连接允许融合时，使用 `mhc_post_combine_norm`；其余边界调用独立操作。
+Sinkhorn 使用 source-major `[B,R,8]` UB 布局，只有 live 行列参加归约与输出。
+padding 在 scale 之前为有限零，加 bias 后才变为负无穷，避免负 scale 改变
+padding 符号。窄 GM 系数行通过精确 tail DMA 写出；20轮的归约顺序、
+首轮无 epsilon 的行归一化与 live-column epsilon 保持原语义。
+单行与整 block 统计共享同一主体，按实际绑定几何准备，不预枚举 B/H/M 的组合。
 
-residual、post state 和 collapsed handoff 保持 BF16；Fn/scale/base、统计和 Sinkhorn 为 FP32。
-RMS 使用 FP32 `sqrt`、`div(1,sqrt)`。当前投影仍使用 FP32，未启用 HF32。
-Cube 的 BM128/PK2048/BK256/CK64 几何使用 20 AIC + 40 AIV；
-向量投影使用 30 AIV。两者均按行循环，不将核数或调度阈值作为 batch 上限。
-BM128 Cube 输入/产品 ring 共 40.625 MiB，BM64 为 20.3125 MiB；
-由 MHC 实例按 `(stream,BM)` 持有并跨层、跨长度复用；
-向量投影无此 ring。Graph 捕获前预热，replay 时地址保持稳定。
+`stats_post` 按 branches 和剩余 UB 容量划分 hidden tile；每个 tile 独立重算
+小统计矩阵，tile0 唯一发布 triplet，其他 tile 直接消费自己的 UB 系数。
+没有跨核读者或全局自旋。post/combine 保持 FP32 累加以及明确的 BF16
+updated/collapse 舍入边界。RMS 以 FP32 sqrt/div 计算 inverse。
 
-物理 NPU2 对 M9..64 每个行数及 M65/96 的独立投影验证通过，live partial 与平方和
-相对 BM128 逐位一致，覆盖 FP64 参考、padding/canary、更新输入 Graph。
-主代理另在物理 NPU0 通过 M6/9/48/64/65/96/128/257、caller workspace 拒绝检查和
-BM64/BM128 交替 Graph replay，输入、输出与 ring 地址稳定。
-实际 M48、80 个 Fn 地址轮换的 Graph 延迟为 24.173→18.930 µs；
-独立 `msprof op` 为 23.66→17.90 µs。有效投影 FP32 FLOPs 保持 47.186M，
-padding Cube FLOPs 从 167.772M 降至 83.886M，issued GM 字节从 31.299MB 降至
-20.564MB，投影算术强度从 1.508 升至 2.295 FLOP/issued byte。
-另有约1.966M有效向量平方/求和FLOPs；投影加平方和共49.152M，对应算术强度
-1.570→2.390 FLOP/issued byte。补齐行的向量平方/求和工作约5.243M→2.621M，
-不把这些AIV工作量计入Cube利用率。
-PMU 的 AIC MTE2 最长时间 14.037→11.134 µs、AIV vector 最长时间 5.724→2.877 µs。
-GM 统计含 L2 命中，不能作为实际 HBM 流量或由此推算 HBM 带宽。
-该结果说明收益来自减少补齐计算及中间搬运，不能将单算子改善外推为整模型收益。
-完整多卡结果见[decode 优化验收](../../docs/deepseek_v41_decode_optimization.md)。
+Vector/Cube 流水使用裸 Ascend C 指令、固定地址与静态事件，不使用 TPipe/TBuf 或事件池。
+reuse credit 只为真实后继消费者发布，退出 drain 覆盖最后 consumer。
+完整流水、事件所有权和 SDK 隐式分配限制见 `native/mhc/README.md`。
+
+Python 按 `(device,stream,geometry)` 持有稳定 GM rings，
+`MHC()` 只加载 host 扩展，不能从构造器推测输入几何。
+`MHC.prepare(residual)` 在捕获前准备实际需要的阶段和当前 stream 的 GM rings；
+不同物理 M 可生成不同产物，同配置复用缓存，不预编译未调用阶段。
+Graph owner 持有输入、输出、工作区与 operator，replay 期间地址不变。
+独立数值、changed-input Graph、运行时非模型维度、padding/canary 和
+大尺寸行循环的资格见 `OPERATOR_STATUS.md`；独立 kernel 改善不代表模型收益。
 
 ## Python 接口
 
 ```python
-from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.ops.mhc import MHC
 
-with TorchRuntime() as runtime:
-    op = MHC(runtime)
-    workspace = op.workspace(residual)
-    result = op.pre(
-        residual,
-        fn,
-        scale,
-        base,
-        norm_weight_fp32,
-        previous_pre,
-        workspace=workspace,
-        out=normalized,
-    )
-    op.post(
-        sublayer_output,
-        residual,
-        result.triplet.post,
-        result.triplet.comb,
-        out=next_residual,
-    )
-    op.head(next_residual, result.triplet.pre, final_norm_weight_fp32, out=head_output)
+op = MHC()
+# 在将要捕获的 stream 中，先用真实 residual 准备入口和稳定 rings。
+op.prepare(residual)
+workspace = op.workspace(residual)
+result = op.pre(
+    residual,
+    fn,
+    scale,
+    base,
+    norm_weight_fp32,
+    previous_pre,
+    workspace=workspace,
+    out=normalized,
+)
+op.post(
+    sublayer_output,
+    residual,
+    result.triplet.post,
+    result.triplet.comb,
+    out=next_residual,
+)
+op.head(next_residual, result.triplet.pre, final_norm_weight_fp32, out=head_output)
 ```
 
 `norm_weight_fp32` 是 FP32 `[5120]`，若源权重为 BF16，可在启动时无损转 FP32 一次。
 forward 不做隐式 dtype/layout 转换。`stats(...)` 和 `combine(...)` 也可分别调用，允许
 调用方自行安排 stats side stream；跨 stream 的 ready/join 依赖必须由调用者建立。
 
-`collapse(fp32_state, last_pre)` 用于当前SGLang已分离的最终head：输入为FP32
+`collapse(bf16_state, last_pre)` 用于当前SGLang已分离的最终head：输入为BF16
 `[T,20480]`或`[T,4,5120]`，输出BF16 `[T,5120]`，随后由原模型final norm归一化。
 该入口不要求复制或重写整个model forward；独立接口仍可用 `head` 一次完成collapse与norm。
 外层补丁 `moe_ascend_npu.patches.dsv41_mhc` 保留官方 `HcState` 状态机，替换stats、
@@ -148,10 +148,16 @@ combine、post与最终collapse，且将BF16主norm权重在load后缓存成FP32
 并限制相对L2误差；不能把这种差异描述成逐位一致。
 
 `out` 和 `workspace` 可由调用者持有并复用；省略时 eager 会显式分配输出。
-Graph capture 前预分配并 warmup，Graph owner 强引用 operator/runtime、全部输入、workspace
+Graph capture 前预分配并 warmup，Graph owner 强引用 operator、全部输入、workspace
 与输出直到最后一次 replay 完成。内容可以通过同 stream copy 或正确的 event 依赖更新；
 不能在 Graph 活跃期间 resize、释放或更换地址。wrapper 拒绝输出/工作区与输入的别名，
-AscendFlow runtime 按真实 tensor 生命周期记录 consumer stream。
+Torch-NPU 扩展按真实 tensor 生命周期记录 consumer stream。
+
+直接 eager 调用也会通过 native `Kernel::prepare()` 准备本次选中的入口。
+SGLang 当前 NPU Graph backend 对每个待捕获形状先执行两次同一 forward，随后才捕获；
+target/draft mHC 沿该实际路径准备所需入口，stats 在其实际 stream 上建立 rings。
+这不等同于构造器预编译全部入口；调用方若绕过完整 forward 预热，应显式调用
+`prepare(residual)`。冷入口在捕获中被明确拒绝。
 
 ## 验证与构建
 
@@ -169,12 +175,16 @@ ASCEND_RT_VISIBLE_DEVICES=1 ASCEND_DEVICE_ID=0 \
   deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests.operators.test_mhc \
   --model /mnt/models/DeepSeek-V4.1-Flash-1017
 
-# 显式离线构建仅供独立验收；实际接口统一使用工具链 JIT。
+# 构建 mHC host 扩展。
 deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.build \
-  --backend ascendflow --operators mhc_reduce_stats mhc_stats_post --jobs 1
+  --components mhc --jobs 2
+
+# 进一步提前编译 device；geometry.json 使用实际 kwargs：
+# {"mhc": [{"branches": 4, "width": 5120}]}
+# M 与 K split 不产生新实例。
+deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.build \
+  --components mhc --jobs 2 --precompile-device --physical 1 \
+  --precompile-config geometry.json
 ```
 
-`benchmarks.mhc` 提供 `project`、`reduce_stats`、`stats`、`stats_post`、
-`combine_norm`、`post`、`post_combine_norm`、`head`、`chain`、`fused_chain`、`tiled_chain`。
-Graph 事件跨度与 msprof task 时间需分别报告；`--weight-copies` 控制轮换 Fn 地址。
-产物身份、原始数据与实验记录保存在忽略的 `runs/`，不写入文档。
+性能采集与逐组件 fixture 使用[统一 benchmark 合同](../benchmarks/README.md)；旧计时驱动不再提供。

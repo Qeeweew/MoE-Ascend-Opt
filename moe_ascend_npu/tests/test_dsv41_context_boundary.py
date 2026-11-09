@@ -86,7 +86,11 @@ def main():
             compare(outputs[layer],score,valid)
     print('PASS: context boundary, ratios 1/2, remapped final page, updated Graph metadata',flush=True)
     from moe_ascend_npu.patches.dsv41_draft import DSV41DraftBackend
-    from deepseek_v4_1_kernels.tests.references.draft import oracle_attention, oracle_window
+
+    from deepseek_v4_1_kernels.tests.references.draft import (
+        oracle_attention,
+        oracle_window,
+    )
 
     cache_cpu = (torch.randn((pages,128,1,512),generator=generator)*.1).bfloat16()
     cache_npu = cache_cpu.npu()
@@ -124,7 +128,6 @@ def main():
         expected = oracle_attention(q.cpu(),window,dm.cu.cpu(),visible,sinks.cpu())
         torch.testing.assert_close(draft_out.cpu().float(),expected.float(),rtol=.02,atol=.005)
     print('PASS: draft context boundary, final page, independent attention reference, Graph',flush=True)
-    backend.runtime.close()
 
 
 if __name__ == '__main__':

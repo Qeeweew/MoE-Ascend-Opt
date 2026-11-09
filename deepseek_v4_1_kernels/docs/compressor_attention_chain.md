@@ -1,8 +1,9 @@
 # Compressor / Indexer / MLA 串联验收与 DSpark 原语边界
 
 本文件对应独立算子库的组合测试，不代表 SGLang backend、模型加载或 DSpark
-scheduler 已经接线。新增测试均不修改官方 SGLang / sgl-kernel-npu，不在线编译
-本工程的自定义算子。2026-10-26 主代理已在物理 6 卡串行完成下列最终复验；
+scheduler 已经接线。测试不修改官方 SGLang / sgl-kernel-npu；当前 host 显式构建，
+device 按实际几何在 Graph 捕获前通过 DeepJIT 准备。以下为2026-10-26的历史组合资格；
+本轮 native 重构资格另见[重构验收](native_refactor_validation.md)。当时在物理6卡串行完成复验；
 原算子代理没有切换设备。
 
 | 测试 | 已通过证据 |
@@ -37,12 +38,12 @@ Philox/Gumbel链由`test_dspark_markov_sampling.py`独立验证，3组seed各自
 2. accepted-prefix commit 产生 accepted completion / RoPE positions。
 3. device RoPE positions 从显式 FP32 cos/sin cache 收集旋转参数，并将拒绝、
    未完成行的物理 slot 置为 -1。
-4. 原始 pre-RoPE latent → AscendFlow BF16 512→128 投影 → D128 RMSNorm →
+4. 原始 pre-RoPE latent → native BF16 512→128 投影 → D128 RMSNorm →
    Index K RoPE → INT8 量化 → INT8 K / FP16 scale cache。
 5. 同一原始 latent → D512 主 KV RoPE → BF16 compressed cache。
 6. projected Index Q → query RoPE → 使用 FP16 rounded scale 的 INT8 量化 → QLI。
 7. projected main Q / SWA KV 使用 query position 做 BF16 RoPE；主 query 读取
-   BF16 SWA 与 compressed caches，QLI indices 直接作为 AscendFlow MLA 的输入。
+   BF16 SWA 与 compressed caches，QLI indices 直接作为 native MLA 的输入。
 8. MLA 输出再做 inverse RoPE，验证不额外除掉 trig cache 的 amplitude。
 
 所有张量、状态、QLI metadata/workspace 和输出预先分配；整链捕获到同一个非默认
@@ -142,36 +143,28 @@ mask先于实际读取。Graph更新位置、mapping和ragged commit lengths，�
 
 ## 执行
 
-先由主构建显式生成两个小型特化，测试本身不构建：
+先显式构建 native host；测试通过 bind/prepare 准备实际几何：
 
-```python
-build_operator(
-    "dense_projection",
-    "deepseek_v4_1_kernels/build/integration-projection-index",
-    K=512,
-    COLUMNS=128,
-)
-build_operator(
-    "rms_norm", "deepseek_v4_1_kernels/build/integration-rms-index", D=128, EPS=1e-20
-)
+```bash
+deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.build \
+  --output deepseek_v4_1_kernels/build/native --jobs 2
 ```
 
 根目录、既有独立Python环境下：
 
 ```bash
-deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests.operators.test_compressor_attention_chain --cpu-only
+deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests.integration.test_compressor_attention_chain --cpu-only
 deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests.upstream.test_dspark_torch_primitives --cpu-only
 deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests.upstream.test_dspark_sampler --cpu-only
 deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests.upstream.test_dspark_markov_sampling --cpu-only
 deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests.upstream.test_committed_swa_locations --cpu-only
 
-ASCEND_RT_VISIBLE_DEVICES=6 timeout 300 deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests.operators.test_compressor_attention_chain
+ASCEND_RT_VISIBLE_DEVICES=6 ASCEND_DEVICE_ID=0 deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests.integration.test_compressor_attention_chain --physical 6
 ASCEND_RT_VISIBLE_DEVICES=6 timeout 300 deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests.upstream.test_dspark_torch_primitives
 ASCEND_RT_VISIBLE_DEVICES=6 timeout 300 deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests.upstream.test_dspark_sampler
 ASCEND_RT_VISIBLE_DEVICES=6 timeout 300 deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests.upstream.test_dspark_markov_sampling
 ASCEND_RT_VISIBLE_DEVICES=6 timeout 300 deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests.upstream.test_committed_swa_locations
 ```
 
-运行AscendFlow预编译库还需环境能导入本worktree的`ascendflow.runtime`；可按
-现有环境设置 `PYTHONPATH=$PWD/AscendFlow/src:$PWD`。设备测试不应并发占用同一
+运行需 source CANN 环境，生产不导入旧编译器 runtime。设备测试不应并发占用同一
 物理卡；设备故障或初始化阻塞由主代理处理，不在脚本里重置或切卡。

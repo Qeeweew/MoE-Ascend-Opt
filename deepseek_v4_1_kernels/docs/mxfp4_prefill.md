@@ -111,11 +111,6 @@ H2D、FP4解码、两次GEMM、activation/scatter及BF16输出。
 输出逐位一致。该项是行数/负载重放，不是checkpoint数值重放。
 CPU节点组0..3、4..7、0/2/4/6分别测试后保留原CPU默认放置和4×20预算。
 
-```bash
-python -m deepseek_v4_1_kernels.benchmarks.mxfp4_prefill \
-  --tokens 32768 --active-experts 64 384 --repeats 7 --skip-cpu \
-  --fused-routing --transfer-slots 8
-```
 
 ### CMake / Torch-NPU 扩展重构回归（2026-10-28）
 
@@ -192,3 +187,5 @@ Level1及Python stack采样会显著扰动流水线，不用于普通请求延�
 原132项、额外56项tile/8K/32K/32769/Graph和真实SGLang层串联通过。
 这些是单算子对照；前文1.177s的RoPE占比属于改动前。
 数值、接口及测量边界见[RoPE合同](position_quant.md)。
+
+性能采集与逐组件 fixture 使用[统一 benchmark 合同](../benchmarks/README.md)；旧计时驱动不再提供。

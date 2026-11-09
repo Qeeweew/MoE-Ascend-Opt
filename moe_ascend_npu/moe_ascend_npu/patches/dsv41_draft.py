@@ -28,8 +28,6 @@ class DSV41DraftBackend(AttentionBackend):
     page_metadata = None
 
     def __init__(self, runner):
-        from ascendflow.runtime.torch import default_runtime
-
         from deepseek_v4_1_kernels.ops import PositionQuant
 
         self.runner = runner
@@ -37,19 +35,21 @@ class DSV41DraftBackend(AttentionBackend):
         self.req_pool = runner.req_to_token_pool
         self.token_to_kv_pool, self.req_to_token_pool = self.pool, self.req_pool
         self.device = torch.device("npu", torch.npu.current_device())
-        self.runtime = default_runtime()
         self.position = PositionQuant(device=self.device)
         # Old immutable extensions remain usable. Explicit 0 supports matched
         # A/B runs; auto adopts the fused operator only after it was built.
         native_metadata = os.environ.get("DSV41_DRAFT_PAGE_METADATA_NATIVE", "auto")
         if native_metadata not in ("auto", "0", "1"):
             raise ValueError("DSV41_DRAFT_PAGE_METADATA_NATIVE requires auto, 0 or 1")
-        has_native_metadata = (
-            hasattr(torch.ops.dsv41, "draft_page_metadata")
-            and isinstance(getattr(self.pool, "full_to_swa_index_mapping", None), torch.Tensor)
+        has_native_metadata = hasattr(
+            torch.ops.dsv41, "draft_page_metadata"
+        ) and isinstance(
+            getattr(self.pool, "full_to_swa_index_mapping", None), torch.Tensor
         )
         if native_metadata == "1" and not has_native_metadata:
-            raise RuntimeError("native draft metadata requires page_metadata and a full-to-SWA mapping")
+            raise RuntimeError(
+                "native draft metadata requires page_metadata and a full-to-SWA mapping"
+            )
         self.page_metadata = None
         if native_metadata != "0" and has_native_metadata:
             from deepseek_v4_1_kernels.ops.page_metadata import DraftPageMetadata
@@ -69,9 +69,12 @@ class DSV41DraftBackend(AttentionBackend):
             raise ValueError(
                 "DSpark draft requires positive batch capacity and a 128-aligned window capacity"
             )
-        token_table = getattr(self.req_pool, 'req_to_token', None)
-        table_capacity = (runner.model_config.context_len if token_table is None
-                          else token_table.shape[1])
+        token_table = getattr(self.req_pool, "req_to_token", None)
+        table_capacity = (
+            runner.model_config.context_len
+            if token_table is None
+            else token_table.shape[1]
+        )
         self.max_seq = ((table_capacity + 127) // 128) * 128
         self.page_columns = torch.arange(0, self.max_seq, 128, device=self.device)
         self.buckets = {}
@@ -101,9 +104,15 @@ class DSV41DraftBackend(AttentionBackend):
             self.page_metadata(
                 self.req_pool.req_to_token,
                 self.pool.full_to_swa_index_mapping,
-                requests, meta.prefix, meta.full_slots,
-                cu=meta.cu, lengths=meta.lengths, table=meta.table,
-                slots=meta.slots, routed_rows=meta.routed_rows, block=block,
+                requests,
+                meta.prefix,
+                meta.full_slots,
+                cu=meta.cu,
+                lengths=meta.lengths,
+                table=meta.table,
+                slots=meta.slots,
+                routed_rows=meta.routed_rows,
+                block=block,
             )
             return
         live = requests > 0
@@ -145,7 +154,6 @@ class DSV41DraftBackend(AttentionBackend):
                 prefix=empty((batch,), torch.int64),
                 routed_rows=empty((1,), torch.int32),
                 attention=DraftAttention(
-                    self.runtime,
                     capacity=self.window_capacity,
                     heads=self.local_heads,
                 ),
@@ -205,8 +213,12 @@ class DSV41DraftBackend(AttentionBackend):
     def forward(self, q, k, v, layer, forward_batch, *, attn_sink, **kwargs):
         meta = self.forward_metadata
         return meta.attention(
-            q, self.pool.get_swa_buffer(layer.layer_id), meta.table,
-            meta.cu, meta.lengths, attn_sink.contiguous()
+            q,
+            self.pool.get_swa_buffer(layer.layer_id),
+            meta.table,
+            meta.cu,
+            meta.lengths,
+            attn_sink.contiguous(),
         )
 
 
@@ -396,7 +408,9 @@ def apply():
         grouped = o.view(o.shape[0], self.n_local_groups, -1)
         weight = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
         o = _apply_wo_a_bf16_matmul(
-            grouped, weight, is_decode=forward_batch.forward_mode.is_decode(),
+            grouped,
+            weight,
+            is_decode=forward_batch.forward_mode.is_decode(),
             is_target_verify=forward_batch.forward_mode.is_target_verify(),
         )
         return self.wo_b(o.reshape(o.shape[0], -1))[0]

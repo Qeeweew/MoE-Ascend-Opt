@@ -26,13 +26,13 @@ def qualify_batched(args):
     m, b, n, k = args.m, args.batches, args.n, args.k
     ac = torch.randn(m, b, k, dtype=torch.bfloat16)
     wc = torch.randint(-127, 128, (b * n, k), dtype=torch.int8)
-    swc = (torch.rand(k // 256, b * n) * .001 + .0001).half()
+    swc = (torch.rand(k // 256, b * n) * 0.001 + 0.0001).half()
     fold_weight_scales_(swc, 256)
     x, w, sw = ac.npu(), wc.npu(), swc.npu()
     if args.layout == "NZ":
         w = torch_npu.npu_format_cast(w, 29)
     backing = torch.full((m * b * n + 32,), -77, dtype=torch.bfloat16, device=x.device)
-    out = backing[:m * b * n].view(m, b, n)
+    out = backing[: m * b * n].view(m, b, n)
     op = W8A8Group(group_size=256, weight_layout=args.layout)
     call = op.bind(x, w, sw, out=out)
     stream = torch.npu.Stream()
@@ -60,15 +60,27 @@ def qualify_batched(args):
         torch.testing.assert_close(call.input_scales.cpu(), sref, rtol=0, atol=0)
         for batch in range(b):
             expected = grouped_reference(
-                qref[batch], wc[batch * n:(batch + 1) * n], sref[batch],
-                swc[:, batch * n:(batch + 1) * n], fix_partial=True,
-                fp16_coefficient=True, group_size=256,
+                qref[batch],
+                wc[batch * n : (batch + 1) * n],
+                sref[batch],
+                swc[:, batch * n : (batch + 1) * n],
+                fix_partial=True,
+                fp16_coefficient=True,
+                group_size=256,
             )
-            torch.testing.assert_close(out[:, batch].cpu().float(), expected.float(),
-                                       rtol=.01, atol=.005)
+            torch.testing.assert_close(
+                out[:, batch].cpu().float(), expected.float(), rtol=0.01, atol=0.005
+            )
         assert torch.equal(backing[-32:], torch.full_like(backing[-32:], -77))
-    result = dict(status="passed", shape=[m, b, n, k], layout=args.layout,
-                  quantization=True, independent_reference=True, changed_graph=True, canary=True)
+    result = dict(
+        status="passed",
+        shape=[m, b, n, k],
+        layout=args.layout,
+        quantization=True,
+        independent_reference=True,
+        changed_graph=True,
+        canary=True,
+    )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + "\n")
     print(result, flush=True)
@@ -98,8 +110,10 @@ def main():
         return
     if a.directory is None:
         p.error("--directory is required for offline ordinary GEMM qualification")
-    from ascendflow import TorchRuntime, load_kernel
-    from deepseek_v4_1_kernels.ops.w8a8 import PreparedW8A8, fold_weight_scales_
+    from deepseek_v4_1_kernels.ops.w8a8 import (
+        W8A8Group,
+        fold_weight_scales_,
+    )
     from deepseek_v4_1_kernels.tests.references.w8a8 import (
         grouped_reference,
         quantize_group,
@@ -109,20 +123,12 @@ def main():
     torch.npu.config.allow_internal_format = True
     torch.set_num_threads(4)
     torch.manual_seed(128)
-    runtime = TorchRuntime(device=0)
-    mm = load_kernel(a.directory / "gemm/w8a8_group.so", "w8a8_group", runtime=runtime)
-    specs = {x["name"]: x for x in mm.metadata["tensors"]}
-    _, k = specs["A"]["shape"]
-    m = json.loads((a.directory / "identity.json").read_text())["m"]
-    n = specs["W"]["shape"][0]
-    group_size = k // specs["AS"]["shape"][0]
-    layout = specs["W"]["layout"]
-    parameters = json.loads((a.directory / "identity.json").read_text())["parameters"]
-    quantize = load_kernel(
-        a.directory / "quantize/quantize_bf16_group.so",
-        "quantize_bf16_group",
-        runtime=runtime,
-    )
+    os.environ["DSV41_NATIVE_DIR"] = str(a.directory)
+    identity = json.loads((a.directory / "identity.json").read_text())
+    parameters = identity["parameters"]
+    m, n, k = identity["m"], parameters["N"], parameters["K"]
+    group_size = parameters["GROUP_SIZE"]
+    layout = parameters["WEIGHT_LAYOUT"]
     wc = torch.randint(-127, 128, (n, k), dtype=torch.int8)
     w = wc.npu()
     if layout == "NZ":
@@ -136,13 +142,8 @@ def main():
     scale = torch.empty(
         (k // group_size, m), dtype=torch.float16, device=activation.device
     )
-    bound = PreparedW8A8(
-        activation,
-        q,
-        scale,
-        out,
-        quantize.bind(activation, q, scale),
-        mm.bind(q, w, scale, sw, out),
+    bound = W8A8Group(group_size=group_size, weight_layout=layout).bind(
+        activation, w, sw, out=out, scratch=(q, scale)
     )
     rows = torch.linspace(0, m - 1, min(m, 8)).long().unique()
     cols = torch.linspace(0, n - 1, min(n, 17)).long().unique()
@@ -248,7 +249,11 @@ def main():
         bound.quantized_input.copy_(qc)
         bound.input_scales.fill_(2 / group_size)
         sw.fill_(group_size // 2)
-        exact = mm.bind(bound.quantized_input, special_w, bound.input_scales, sw, out)
+        exact = (
+            W8A8Group(group_size=group_size, weight_layout=layout)
+            .bind(activation, special_w, sw, out=out, scratch=(q, scale))
+            .gemm
+        )
         exact()
         torch.npu.synchronize()
         assert torch.all(out == expected).item(), (
@@ -269,7 +274,7 @@ def main():
     bound.input_scales.fill_(2 / group_size)
     w.fill_(-128)
     sw.fill_(group_size // 2)
-    signed = mm.bind(bound.quantized_input, w, bound.input_scales, sw, out)
+    signed = bound.gemm
     signed()
     torch.npu.synchronize()
     expected_signed = k * 16384 * (2 / group_size)

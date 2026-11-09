@@ -136,7 +136,6 @@ AIV task，没有 AiCPU：prepare / finish task 中位数分别为 3.090 / 17.99
 ASCEND_RT_VISIBLE_DEVICES=2 ASCEND_DEVICE_ID=0 \
   deepseek_v4_1_kernels/.venv/bin/python \
   -m deepseek_v4_1_kernels.tests.upstream.test_dspark_schedule_native --library path/to/library.so
-ASCEND_RT_VISIBLE_DEVICES=2 ASCEND_DEVICE_ID=0 \
-  deepseek_v4_1_kernels/.venv/bin/python \
-  -m deepseek_v4_1_kernels.benchmarks.dspark_schedule_native --library path/to/library.so
 ```
+
+性能采集与逐组件 fixture 使用[统一 benchmark 合同](../benchmarks/README.md)；旧计时驱动不再提供。

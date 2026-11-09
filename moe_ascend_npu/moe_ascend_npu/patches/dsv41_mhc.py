@@ -107,7 +107,9 @@ def _head_forward(original, *, fuse_norm=False):
                 ):
                     handoffs.append((branch, index, call))
         if len(handoffs) != 1:
-            raise RuntimeError("V4.1 residual handoff changed; review the model forward")
+            raise RuntimeError(
+                "V4.1 residual handoff changed; review the model forward"
+            )
         branch, index, call = handoffs[0]
         if len(call.args) != 7 or ast.unparse(call.args[1]) != "hidden_states":
             raise RuntimeError("V4.1 layer-loop arguments changed")
@@ -148,13 +150,9 @@ def _head_forward(original, *, fuse_norm=False):
 
 @cache
 def operator():
-    from ascendflow.runtime.torch import default_runtime
-
     from deepseek_v4_1_kernels.ops import MHC
 
-    runtime = default_runtime()
-    # The operator owns the runtime for the lifetime of captured graphs.
-    return MHC(runtime)
+    return MHC()
 
 
 def _supported(cfg, residual):
@@ -360,5 +358,5 @@ def apply():
     kernel_mhc.hc_combine = head_collapse
     kernel_mhc.hc_broadcast = broadcast
     logger.info(
-        "V4.1/910B: AscendFlow mHC projection, FP32 Sinkhorn, tiled stats/post and combine/head installed"
+        "V4.1/910B: Ascend C mHC projection, FP32 Sinkhorn, tiled stats/post and combine/head installed"
     )

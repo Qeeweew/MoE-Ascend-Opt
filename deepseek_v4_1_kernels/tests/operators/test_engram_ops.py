@@ -74,14 +74,16 @@ def graph_hash(op, p, params, records):
     dev = [x.npu() for x in cpu]
     accepted = torch.tensor([0, 6, 0, 0, 1], dtype=torch.int32).npu()
     out = torch.empty((2, 9, 24), dtype=torch.int64, device="npu")
+    hash_bound = op.bind_hash(*dev, params, out=out)
+    commit_bound = op.bind_commit(dev[0], dev[2], dev[3], accepted, dev[4])
     stream = torch.npu.Stream()
     with torch.npu.stream(stream):
-        op.hash(*dev, params, out=out)
+        hash_bound()
     stream.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph, stream=stream):
-        op.hash(*dev, params, out=out)
-        op.commit(dev[0], dev[2], dev[3], accepted, dev[4])
+        hash_bound()
+        commit_bound()
     for generation in range(7):
         cpu[0] = torch.randint(0, len(p["token_map"]), (9,), dtype=torch.int32)
         if generation % 2 == 0:
@@ -172,10 +174,12 @@ def gates(op, records, hidden=5120):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--physical", type=int, default=6)
     parser.add_argument(
-        "--library", type=Path, default=ROOT / "build/native/libdsv41_kernels.so"
+        "--physical",
+        type=int,
+        default=int(os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "-1")),
     )
+    parser.add_argument("--library", type=Path, default=None)
     parser.add_argument("--model-parameters", action="store_true")
     args = parser.parse_args()
     assert os.environ.get("ASCEND_RT_VISIBLE_DEVICES") == str(args.physical)

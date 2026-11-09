@@ -5,7 +5,7 @@
 
 ## 数据流
 
-第一条链复用已编译的 AscendFlow 与原生库：
+第一条链使用统一原生库，Ascend C device entry 在 Graph 捕获前由 DeepJIT 准备：
 
 1. mHC 完整 FP32 Fn 投影、统计与 Sinkhorn；当前输入由上一连接的
    `previous_pre` 做 BF16 collapse，再执行主 RMSNorm。
@@ -69,15 +69,18 @@ ASCEND_RT_VISIBLE_DEVICES=2 ASCEND_DEVICE_ID=0 \
 ```
 
 参数 `--only mhc|engram` 可分开运行；`--rows` 改变第一条链的测试 shape。
-mHC 通过工具链 JIT 在 Graph 捕获前准备；native 组件需显式构建。测试使用：
+mHC/shared/Router 和 Engram 组件使用同一 CMake host 库及其固定 device 源快照。
+先构建并预编译所需组件，使用 `DSV41_NATIVE_DIR` 选择不可覆盖版本：
 
-- `build/native/` 中的 router、engram、engram_ops、ced；mHC 全部使用 AscendFlow JIT。
-- AscendFlow 工具链与 JIT 缓存；mHC/shared MLP/router projection 的报告记录实际 JIT 库身份。
-- `build/integration-projection-engram/dense_projection.so`：K6144 / N25600 / BF16。
+- host 扩展包括 mhc、elementwise、projection、router、engram、engram_ops、ced；
+  `DSV41_NATIVE_DIR` 指向已验收的不可覆盖版本目录。
+- device 使用 DeepJIT 缓存；输入尺寸不生成新的模板组合。
+- Engram 的 K6144/N25600 BF16 投影也使用统一 projection 组件。
 
 路径均可用参数覆盖。默认记录写入 `runs/integration/mhc_engram.json`，
 包含实际库路径、解析后的路径、库 SHA256、测试源码 SHA256、逐项结果与误差。
 
+以下是重构前产物的历史验收，不能作为当前 DeepJIT 版本的验收结论。
 物理 910B3 卡2组合验收已完成，64 项记录通过：12 个 mHC/shared/Router/post/head
 组合及其逐段 shared 检查，4 个双层 Engram 组合。原始报告保留在本地`runs/`，
 其中实际库SHA256与测试源码绑定。

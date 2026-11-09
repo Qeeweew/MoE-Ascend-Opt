@@ -10,13 +10,12 @@ from pathlib import Path
 
 def run(args):
     assert os.environ["ASCEND_RT_VISIBLE_DEVICES"] == str(args.physical)
-    from ascendflow.device import health_snapshot
+    from deepseek_v4_1_kernels.runtime.health import health_snapshot
 
     args.output.mkdir(parents=True, exist_ok=False)
     health = health_snapshot(args.physical, args.output)
     import torch
     import torch_npu  # noqa: F401
-
     from deepseek_v4_1_kernels.ops.moe_routes import MoERoutes
     from deepseek_v4_1_kernels.ops.router import Router
 
@@ -115,7 +114,10 @@ def run(args):
                     )
                     compact = compact_storage[guard:-guard].view(total, args.hidden)
                     inverse_storage = torch.full(
-                        (rows * 6 + 2 * guard,), -999, dtype=torch.int64, device=x.device
+                        (rows * 6 + 2 * guard,),
+                        -999,
+                        dtype=torch.int64,
+                        device=x.device,
                     )
                     inverse = inverse_storage[guard:-guard]
                     routes.gather(x, plan, out=compact, inverse=inverse)
@@ -123,7 +125,9 @@ def run(args):
                     torch.testing.assert_close(compact_output, output, rtol=0, atol=0)
                     order = plan.order.cpu()[:total]
                     expected_rows = x.cpu()[order // 6].float().half()
-                    torch.testing.assert_close(compact.cpu(), expected_rows, rtol=0, atol=0)
+                    torch.testing.assert_close(
+                        compact.cpu(), expected_rows, rtol=0, atol=0
+                    )
                     torch.testing.assert_close(
                         inverse.cpu()[order], torch.arange(total), rtol=0, atol=0
                     )

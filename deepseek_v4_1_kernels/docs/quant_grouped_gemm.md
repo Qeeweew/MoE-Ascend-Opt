@@ -1,18 +1,22 @@
 # Ascend C MXFP4 / INT4 group32 grouped GEMM
 
-`native/quant_grouped_gemm/grouped_gemm.asc` 单文件实现 MXFP4 与 signed INT4 group32，
-覆盖 decode、medium 和 prefill。`ops/quant_grouped_gemm.py` 提供薄 Tensor 接口，设备代码直接链接进统一 Torch 扩展。
+`native/quant_grouped_gemm/` 实现 MXFP4 与 signed INT4 group32，覆盖 decode、medium
+和 prefill。入口在 `grouped_gemm.asc`，调度、布局、AIV 解码和 Cube 流水分别放在
+算子私有头中。`ops/quant_grouped_gemm.py` 提供 Tensor 接口；CMake 构建 host 扩展，
+DeepJIT 提前准备有限设备变体。当前重构的身份、性能与实际代码差异见
+[重构验收](native_refactor_validation.md#grouped-gemm-的实际改动与归因边界)；下文历史
+AOT 性能记录不能自动转移为本轮资格，也不代表原 AOT 与当前机器流水相同。
 原 `native/mxfp4_moe/` 的另一套权重格式、GEMV、构建器和实验入口已删除。
 
 ## 数值与权重合同
 
 `C[begin:end] = A[begin:end] @ half(W_e).T`。A/C 为连续 ND FP16，Cube 使用 FP32 累加。
-复刻 `ascendflow_ops/mxfp4.py` 的 N-inner v2 压缩布局与逐 group32 解码算法。
+保留 N-inner v2 压缩布局与逐 group32 解码算法；旧AF源已移除。
 
 - MXFP4：P 保存 E2M1 signed rank，S 统一保存 UINT8 预处理 FP16 高字节（主模型与 draft 共用）；FP16 scale/2 对照默认禁用，须显式构建启用；解码依次为 int4→half、
   Abs/SubRelu/Add 修正 half bits、group32 乘 scale。
 - INT4：P 保存二补码 −8…7，S 是实际 FP16 group32 scale，无 zero point。
-- P 为 INT32 `[E,K*N/8]`，S 为 UINT8（MXFP4）或 FP16 `[E,K*N/32]`，通过 `pack_experts(..., compact_scales=True)` 生成统一单字节 scale；保留原 FP16 默认值供 AscendFlow 对照，兼容
+- P 为 INT32 `[E,K*N/8]`，S 为 UINT8（MXFP4）或 FP16 `[E,K*N/32]`。独立参考的 `tests.references.quant_packing.pack_experts(..., compact_scales=True)` 生成单字节 scale；FP16 选项仅供显式参考构建，兼容
   `pack_int4_group32`。同一 K/N 的全部计算块共享存储 panel 与 block64/128。
 - 路由统一为紧凑 metadata：INT64 头 `[active,valid_rows,0,1]`，后接 `[expert,begin,rows,0]`。
   条目非空，专家合法且不重复，区间合法、不重叠。
@@ -33,12 +37,16 @@ MXFP4 checkpoint E=104..143 的既有精确有限非零 S/2 合同不变：
   Gather 只用于转置布局，不查 scale 表。loader 仍逐 shard 验证 E=104..143。
 - 主模型指数117..127，draft指数111..127，不再按模型选择 scale 格式或 dtype。
 
-UB 为 scale 固定预留两个输入槽和一个 FP16 输出区，输入槽按 FP16 最大容量分配，
-byte 格式只搬运有效字节。格式和 shape 均不改变这些基址或 panel workspace 地址。
+UB 为 scale 固定预留两个 FP16 容量的输入槽和一个 FP16 展开区，byte 编码只搬运有效字节。
+恢复原实现的槽位间距与解码地址；GM panel workspace 使用实际有效 panel 范围。
 INT4 的任意 FP16 scale 不进行此压缩。EP8每rank减少主模型1.977539 GiB、
 draft0.049438 GiB，合计2.026978 GiB常驻 scale；不等于进程峰值显存降低同样数值。
 
 ## 流水与负载分配
+
+AIV在UB指针空间中计算局部地址，在实际C++操作调用处构造LocalTensor view，避免将
+地址表达式的源码重写视为天然零开销。分块、UB地址和事件依赖保持原合同；本版性能
+及PMU资格见[重构验收](native_refactor_validation.md#grouped-gemm-的实际改动与归因边界)。
 
 两个 AIV 双缓冲读取压缩码与 scale；UB 始终保留两个编译期固定的解码输出槽。
 能容纳的 panel 整块输出，更大的 panel 按固定块输出；若干 microtile 合并一次 DMA，
@@ -50,7 +58,8 @@ tiling 只依赖整除与 L0C/L0A/L0B/L1/UB 资源，无模型尺寸表。
 每个 actor 持有单调专家游标，M/N 任务连续分配到所有核。专家之间延续循环任务编号，
 不为每个专家重新分配第一核；热点、空专家和尾块随实际设备路由变化。
 只遍历紧凑表中的非空专家，不支持 GroupList，也没有路由格式开关。
-按输出块顺序执行 load/publish/decode，使用32位普通除法和取余计算 panel 与块内位置。
+按输出块顺序执行 load/publish/decode，使用32位普通除法和取余计算panel与块内位置。
+Cube保留原来的单panel lookahead主循环，不另设单panel特殊路径；GM地址乘积显式扩宽至64位。
 已知最后一个非空专家的任务范围时，末尾不再发出无需复用的流水信号；
 其余情况在退出前收回最后两个槽的信号。
 没有 `compact_routes.h`、额外路由压缩任务或设备端全局 BM 成本扫描。
@@ -67,8 +76,9 @@ Prefill 比较 BM128/256 的核波数、Cube 与操作数装载工作量，低�
 全部 BM、单 panel 与尾块统一使用 unit flag：中间 MAD 为2，最后 MAD 与 FIX 为3；
 不保留普通 MAD/FIX 事件路径、启用阈值或两种路径间的切换状态。
 FIX→MTE1 仅在实际 M 变化时保护下一次操作数装载。主 Cube/AIV 函数强制内联，关闭额外自动同步；
-单段 DMA 使用连续搬运接口。INT4 与 MXFP4 共用同一个 micro-K 和 UB 地址图，
-INT4 跳过 MXFP4 的修正指令。L1 只在首次扩展需要初始化的尾行范围时清零。
+单段 DMA 使用连续搬运接口。INT4 与 MXFP4 共用原来的容量和scale地址规划，
+INT4 跳过 MXFP4 的修正指令，并保留原来的解码输出偏移。
+L1输入槽首次扩展到含无效M行的范围时按原策略清零；退出覆盖最后消费者。
 实际 L0C fractal 数 `(matrix_m/16)*(BN/16)<10` 时，每次 MMAD 后按 CANN/CATLASS
 合同添加 `PIPE_M` barrier，防止短 M 的 L0C 读写冲突；unit flag 不能替代此约束。
 Vector 只有一套 load/publish/decode 流水；完整与尾部 M 块共用同一个 Cube 计算函数，
@@ -88,9 +98,9 @@ deepseek_v4_1_kernels/.venv/bin/python -m \
   --output runs/quant-gmm/reference-native --enable-mxfp4-fp16-scales
 ```
 
-BM/BN 均由 CMake 宏固定，共9个编译单元。设备模板只保留一个
-`WeightEncoding` 参数，每个单元默认实例化 INT4+FP16 scale 和 MXFP4+UINT8 scale，
-共18个 mixed kernel。K/N、PK/SK 使用运行时标量；CK、解码 microtile 容量及片上
+BM/BN 保留9种有限存储/调度容量，INT4+FP16 scale 和 MXFP4+UINT8 scale 共18个
+mixed JIT 入口。它们在 AIV N/K 分工、整 panel/分块解码和 grouped 调度上有实际差异，
+不按输入 shape 或核数生成变体。K/N、PK/SK 使用运行时标量；CK、解码 microtile 容量及片上
 地址由 BM/BN 在编译期推导。没有 `tile_geometry`、长短K或路由格式模板。
 
 - PK：checkpoint 压缩权重的存储 K panel，所有 BM 共用，避免运行时 repack。
@@ -99,8 +109,8 @@ BM/BN 均由 CMake 宏固定，共9个编译单元。设备模板只保留一个
 - MK：唯一的向量解码块容量，由 BM/BN 的 UB 预算编译期推导，INT4/MXFP4 共用。
   完整块与最后不足一块的行数分别执行，不搜索 K 的约数。
 
-UB/L1/L0 缓冲区的基址、槽位容量与槽位间距只由 BM/BN 推导，在编译期固定。
-`Storage` 明确给出这些容量，静态断言检查192 KiB UB、512 KiB L1和各级L0预算。
+UB/L1/L0 缓冲区的基址、槽位容量与槽位间距由容量与编码推导，在编译期固定。
+`Storage`/`Layout` 明确给出容量，静态断言对照 SDK arch2201 合同检查 UB/L1/L0 预算。
 运行时 K 只控制有效搬运量、块内偏移和循环次数；host 提前计算 K panel 数。
 UB 包含两个压缩码输入槽、两个 scale 输入槽、一个 FP16 scale 输出区、
 两个固定解码输出槽与 MXFP4 修正区。超出输出槽的 panel 分块搬运，
@@ -109,12 +119,11 @@ MXFP4 rank 转成的 FP16 只在 −7…7，`Abs` 精确清除其符号位，省
 threshold 保留一个向量并广播。INT4 将解码数据放在未使用的 FP4 修正区域内，
 输入与输出的槽位间距固定，避免 cast 的 UB bank 冲突。
 所有基址和 pitch 都是编译期常量，不随运行时 K 或 panel 大小切换。
-例如 BM16/BN256：两个输出槽各48 KiB，压缩码共40 KiB，scale 共7.5 KiB，
-修正临时区48 KiB，mask/threshold 0.5 KiB，总计192 KiB。
-BM128/BN256 的两个输出槽各64 KiB，修正临时区16 KiB，总计仍为192 KiB；
-前者优先较大的解码 microtile，后者优先减少输出 DMA，均为编译期固定分配。
+例如 BM16/BN256 的两个输出槽各48 KiB，BM128/BN256 各64 KiB；完整布局以
+`layout.h` 中按编码区分的偏移和容量断言为准。前者优先较大的解码 microtile，
+后者优先减少输出 DMA，均为编译期固定分配。
 K288 的每个 AIV 需输出72 KiB，分两块写入 GM panel，仍使用两个 UB 输出槽。
-BM16/BN64 则保留两个64 KiB 输出槽，总占用190.5 KiB。
+BM16/BN64 则保留两个64 KiB 输出槽。
 只有 BN192 的多 N-part 情况检查 group32 对齐：对齐时连续解码，跨半组边界时
 逐 part 处理；不增加布局参数、缓冲模式或模板实例。
 
@@ -128,14 +137,11 @@ C++ 通过普通 `torch.ops.dsv41.quant_gmm` 校验 Tensor 并 launch，不注�
 `QuantGemm` 或 `BoundQuantGemm` 类。Python 选择 BM、保留按 stream/BM 复用的
 workspace，并提供保存固定实参的普通函数。PyTorch 负责 Graph 捕获和 replay。
 
-设备代码只有 `grouped_gemm.asc`；CMake 按9个合法 BM/BN 组合并行编译同一源文件，所有实例
-静态链接到统一 `libdsv41_kernels.so`。没有逐几何动态库、family manifest、
-运行时 `dlopen`、函数指针注册表或 JIT。新增合法 K/N、改变 MoE TP 均无需重新构建。
-整个扩展仍以不可覆盖路径原子发布；`DSV41_NATIVE_DIR` 选择扩展。
-
-`step`、任务计数、panel/块索引和行列坐标均使用32位整数，直接用普通除法与取余
-计算位置；单 M tile 直接使用局部任务索引。没有 panel/block 游标类、快速除法
-描述符或移位除法替代。仅路由张量按 INT64 合同读取，GM 地址乘积显式扩宽至64位。
+host 扩展以不可覆盖路径原子发布，`DSV41_NATIVE_DIR` 选择版本。`bind` 或显式
+precompile 在 Graph 捕获前通过 DeepJIT 编译、缓存并加载设备入口；热调用和 replay
+不编译、不访问磁盘。完整18入口冷准备实测134.478秒；可选27入口参考集尚未完整验收。
+新增合法 K/N 或改变 MoE TP 不生成新变体。ND-to-NZ 的源 stride 超过16位时使用
+私有 noinline 行拷贝 helper，仍由调用者持有输入槽的等待和发布，不增加设备入口。
 
 参考 [CANN MatMulV3](../../reference/cann-source/ops-nn-public-v9.1.0/matmul/mat_mul_v3/op_kernel/mat_mul_v3.cpp)
 和 [CATLASS grouped matmul](../../reference/catlass/examples/02_grouped_matmul_slice_m/grouped_matmul_slice_m.cpp)
@@ -229,12 +235,6 @@ EP8 INT4 down K2304/N5120、4096 token另有同卡各20次采样：前一验证�
 
 ### 2026-11-06：16K decode 后续算子分析
 
-在物理 NPU7 上，以不可变 `e38703ce` 库为基线补采 `msprof op --aic-metrics=Roofline`，
-并实现 `benchmarks.routed_gemm_roofline` 和 `benchmarks.analyze_routed_roofline`。
-前者使用独立 FP64 参考、完整输出 canary、Graph replay 和逐次512 MiB驱逐，记录压缩权重、
-重复 M tile、A/C、GM panel 的字节账，以及有效/16行对齐的 Cube FLOPs。
-耗时包括解码、panel交接与Cube，排除路由、SwiGLU、通信和加载期repack。
-原始 CSV、二进制 PMU、候选库和测量数据均保存在忽略的 `runs/decode-opt-20261106/routed/`。
 
 checkpoint 主模型384个专家，EP8每rank48个。基线覆盖真实 gate/up K5120/N4608、
 down K2304/N5120；本地路由行/活跃专家分别为6/6、36/26、288/48、288/6、
@@ -287,24 +287,12 @@ exact-count B64延迟基本不变、AIV冲突20.62%升至24.59%；BM16的均衡1
 这些是顺序单卡候选筛选，未通过稳定收益门槛，不用单次profiler加速比替代泛化验收。
 `native/quant_grouped_gemm/`最终恢复原实现，prefill和INT4路径均未引入这些试验变更。
 
-```bash
-# 输入容量与合法路由行数分开；保守EP8容量仍只计算288条合法本地路由。
-ASCEND_RT_VISIBLE_DEVICES=7 ASCEND_DEVICE_ID=0 OPENBLAS_NUM_THREADS=4 \
-DSV41_NATIVE_DIR=/absolute/path/to/immutable/native/version \
-msprof op --aic-metrics=Roofline --kernel-name='*quant_grouped_gemm*' \
-  --launch-count=1 --warm-up=1 --output=runs/example/pmu \
-  --application='deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.benchmarks.routed_gemm_roofline --physical 7 --capacity-factor 8 --cases 288:48:balanced --samples 3 --output runs/example/workload'
-
-python -m deepseek_v4_1_kernels.benchmarks.analyze_routed_roofline \
-  --profile runs/example/pmu/OPPROF_TIMESTAMP \
-  --workload runs/example/workload/workload.json --output runs/example/roofline.json
-```
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=5 ASCEND_DEVICE_ID=0 OPENBLAS_NUM_THREADS=4 \
 deepseek_v4_1_kernels/.venv/bin/python -m \
   deepseek_v4_1_kernels.tests.operators.test_mxfp4_grouped_gemm \
-  --physical 5 --native --k 5120 --n 4608 --experts 6 \
+  --physical 5 --k 5120 --n 4608 --experts 6 \
   --weight-format mxfp4 --output runs/quant-gmm/qualification
 ```
 
@@ -314,18 +302,14 @@ native 始终使用紧凑 metadata；`--weight-format int4` 检查 signed INT4�
 更新 A/P/scale/路由的七次 Graph replay。大问题用独立 FP64 参考抽查17行，小问题
 检查完整输出，canary 始终完整检查。
 
-性能入口 `benchmarks.quant_grouped_gemm --shapes KxN ...` 使用统一扩展，与 AscendFlow
-使用相同 P/S 地址、输入、路由及调用方已知的平均行数。每次调用前清写512 MiB
-驱逐缓冲，两后端顺序交替，并核对独立 FP64 参考。
 
-- msprof `OpBasicInfo`：主 GEMM device task，包含权重/scale读取、解码、panel
+- 普通 msprof `Task Duration(us)`：主 GEMM device task，包含权重/scale读取、解码、panel
   workspace、A/C、Cube，排除构建、repack、传输、驱逐、路由准备、激活和通信。
-- `--graph`：NPU events 测完整预绑定 Graph replay，包含 AscendFlow 的 tile-plan。
-  默认一次 replay 内串行调用8次，events 计时除以8。每次 replay 前驱逐512 MiB，
-  但同一 replay 内可以复用 L2，因此此项带宽不能称为物理冷 HBM 带宽。events 和
-  replay 排在驱逐任务之后，避免 CPU 提交间隙进入短 kernel 计时。
+- Graph 仅验稳定地址和改变输入/路由后的正确性，不将 Event 或 replay 区间用于 kernel 性能。
 - FP16 对照的唯一权重量为 `active*K*N*9/16`，包括压缩码和 FP16 scale；
   单字节 MXFP4 为 `active*K*N*17/32`，排除重复 M tile
   读取、workspace 与 A/C。另列实际 M tile 重读量，不能将其称为唯一权重带宽。
 - MFU 使用有效行 FLOPs / device task / 910B3 峰值294.912 TFLOPS。
   小问题的启动、尾块及并行度限制单独报告，不以低 MFU 推断带宽不合格。
+
+性能采集与逐组件 fixture 使用[统一 benchmark 合同](../benchmarks/README.md)；旧计时驱动不再提供。

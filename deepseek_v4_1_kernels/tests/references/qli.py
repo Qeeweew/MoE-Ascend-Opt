@@ -26,10 +26,10 @@ def oracle(
     candidate_rows = []
     selected = None if row_indices is None else set(row_indices)
     for b, length in enumerate(lengths):
-        # Every INT8 dot has 128 terms and magnitude < 2**22. FP64 GEMM
+        # Every supported INT8 dot has at most 128 terms and magnitude < 2**22. FP64 GEMM
         # represents all products and partial sums exactly, while avoiding
         # the scalar INT64 matmul bottleneck for the 1M-position reference.
-        logical_k = k[pages[b].long()].reshape(-1, 128)[:length].double()
+        logical_k = k[pages[b].long()].reshape(-1, q.shape[-1])[:length].double()
         logical_scale = ks[pages[b].long()].reshape(-1)[:length].double()
         for row in range(cu[b], cu[b + 1]):
             if selected is not None and row not in selected:
@@ -81,7 +81,7 @@ def oracle(
 def compare(actual, score_rows, valid_counts):
     actual = actual.cpu()
     for row, (score, valid) in enumerate(zip(score_rows, valid_counts)):
-        n = min(512, valid)
+        n = min(actual.shape[1], valid)
         selected = actual[row, :n].long()
         assert bool(((selected >= 0) & (selected < valid)).all()), (
             row,

@@ -1,8 +1,10 @@
 #include "torch.h"
 #include "launch.h"
+#include "jit.h"
 
-namespace dsv41 {
+namespace native_host {
 namespace {
+using dspark_schedule::kRequestGroup;
 at::Tensor schedule(const at::Tensor &confidence, int64_t budget, int64_t minimum, int64_t maximum,
                     double eps, const std::optional<at::Tensor> &workspace,
                     const std::optional<at::Tensor> &output) {
@@ -17,7 +19,8 @@ at::Tensor schedule(const at::Tensor &confidence, int64_t budget, int64_t minimu
                           maximum < INT32_MAX,
                       "require 0<=min<=max<=gamma+1 and INT32 output lengths");
     TORCH_CHECK_VALUE(!(eps < 0), "survival_eps must be nonnegative");
-    const auto columns = std::min(maximum, gamma), stride = (rows + 7) / 8 * 8;
+    const auto columns = std::min(maximum, gamma),
+               stride = (rows + kRequestGroup - 1) / kRequestGroup * kRequestGroup;
     auto scratch = workspace.value_or(at::Tensor());
     auto out = output.value_or(at::Tensor());
     c10_npu::NPUGuard guard(device);
@@ -33,7 +36,7 @@ at::Tensor schedule(const at::Tensor &confidence, int64_t budget, int64_t minimu
     auto stream = c10_npu::getCurrentNPUStream(confidence.get_device());
     for (const auto &t : {confidence, scratch, out})
         record(t, stream);
-    const auto blocks = std::min(core_count(confidence.get_device()), (rows + 7) / 8);
+    const auto blocks = core_count(confidence.get_device());
     if (budget > 0)
         dsv41_dspark_schedule_prepare_launch(stream.stream(), u32(blocks), ptr(confidence),
                                              ptr(scratch), rows, gamma, columns, stride, f32(eps));
@@ -43,8 +46,16 @@ at::Tensor schedule(const at::Tensor &confidence, int64_t budget, int64_t minimu
 }
 } // namespace
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
+    m.def("prepare_dspark_schedule(Tensor confidence, int budget, int minimum, int maximum, float "
+          "eps, "
+          "Tensor survival, Tensor out) -> ()",
+          [](const at::Tensor &confidence, int64_t budget, int64_t minimum, int64_t maximum,
+             double eps, const at::Tensor &survival, const at::Tensor &out) {
+              native_jit::PrepareOnlyScope prepare;
+              schedule(confidence, budget, minimum, maximum, eps, survival, out);
+          });
     m.def("dspark_schedule(Tensor confidence, int budget, int minimum, int maximum, float eps, "
           "Tensor(a!)? survival=None, Tensor(b!)? out=None) -> Tensor(b!)",
           &schedule);
 }
-} // namespace dsv41
+} // namespace native_host

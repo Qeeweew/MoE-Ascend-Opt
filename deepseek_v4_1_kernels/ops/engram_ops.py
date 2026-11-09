@@ -5,6 +5,7 @@ Projection remains an explicit BF16 GEMM boundary. Imports never build kernels.
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -36,7 +37,14 @@ class EngramOps:
 
     def hash(self, ids, positions, cu, slots, history, active, parameters, *, out=None):
         out = (
-            ids.new_empty((2, ids.numel(), 24), dtype=torch.int64)
+            ids.new_empty(
+                (
+                    parameters.multipliers.shape[0],
+                    ids.numel(),
+                    parameters.offsets.shape[1],
+                ),
+                dtype=torch.int64,
+            )
             if out is None
             else out
         )
@@ -70,6 +78,23 @@ class EngramOps:
         self._launch("gate", (hidden, kv, q_weight, k_weight, active, out))
         return out
 
+    def bind_hash(self, ids, positions, cu, slots, history, active, parameters, *, out):
+        self.library.prepare_engram_hash(ids, positions, cu, slots, history, active,
+            parameters.token_map, parameters.multipliers, parameters.primes, parameters.offsets,
+            out, parameters.pad_id, parameters.image_id, parameters.mm_shift)
+        return partial(self.hash, ids, positions, cu, slots, history, active, parameters, out=out)
+
+    def bind_commit(self, ids, cu, slots, accepted, history):
+        self.library.prepare_engram_commit(ids, cu, slots, accepted, history)
+        return partial(self.commit, ids, cu, slots, accepted, history)
+
+    def bind_gate(self, hidden, kv, q_weight, k_weight, active, *, out):
+        """Prepare actual geometry and retain stable Graph tensors."""
+        self.library.prepare_engram_gate(hidden, kv, q_weight, k_weight, active, out)
+        return partial(
+            self._launch, "gate", (hidden, kv, q_weight, k_weight, active, out)
+        )
+
 
 class HashParameters:
     """Startup-validated CPU parameters, copied once to the requested NPU."""
@@ -95,12 +120,16 @@ class HashParameters:
         if (
             tm.ndim != 1
             or not tm.numel()
-            or mult.shape != (2, 4)
-            or pr.shape != (2, 3, 8)
-            or off.shape != (2, 24)
+            or mult.ndim != 2
+            or mult.shape[0] <= 0
+            or mult.shape[1] <= 1
+            or pr.ndim != 3
+            or pr.shape[:2] != (mult.shape[0], mult.shape[1] - 1)
+            or pr.shape[2] <= 0
+            or off.shape != (mult.shape[0], pr.shape[1] * pr.shape[2])
         ):
             raise ValueError(
-                "V4.1 hash requires map[V], multipliers[2,4], primes[2,3,8], offsets[2,24]"
+                "hash requires map[V], multipliers[L,order], primes[L,order-1,heads], offsets[L,(order-1)*heads]"
             )
         maximum = max(int(tm.max()), int(pad_id))
         if int(tm.min()) < 0 or maximum >= 2**31 or not 0 <= pad_id < 2**31:
@@ -172,7 +201,7 @@ class HashParameters:
         mult = np.stack(
             [
                 np.random.default_rng(10007 * layer).integers(
-                    0, bound, 4, dtype=np.int64
+                    0, bound, c["engram_max_ngram_size"], dtype=np.int64
                 )
                 * 2
                 + 1
@@ -194,11 +223,11 @@ class HashParameters:
             return True
 
         seen, prime_rows = set(), []
-        for _ in range(2):
+        for _ in c["engram_layer_ids"]:
             row = []
-            for _ in range(3):
+            for _ in range(c["engram_max_ngram_size"] - 1):
                 current = c["engram_vocab_size"] - 1
-                for _ in range(8):
+                for _ in range(c["engram_n_heads"]):
                     while not is_prime(current) or current in seen:
                         current += 1
                     seen.add(current)
@@ -211,7 +240,11 @@ class HashParameters:
         return {
             "token_map": lookup,
             "multipliers": mult,
-            "primes": primes.reshape(2, 3, 8),
+            "primes": primes.reshape(
+                len(c["engram_layer_ids"]),
+                c["engram_max_ngram_size"] - 1,
+                c["engram_n_heads"],
+            ),
             "offsets": offsets,
             "pad_id": lookup[c["engram_pad_token_id"]],
             "image_id": config.get("image_token_id", -1),

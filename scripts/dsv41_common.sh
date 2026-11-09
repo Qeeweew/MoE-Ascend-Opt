@@ -12,7 +12,7 @@ export MOE_DSV41_STREAM_EXPERTS=1
 export SGLANG_ENABLE_WAR_BARRIER=1
 export SGLANG_WARMUP_TIMEOUT="${SGLANG_WARMUP_TIMEOUT:-1800}"
 export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
-# AscendFlow submits directly to ACL; keep Torch submissions on the same path.
+# Native kernels submit directly to ACL; keep Torch submissions on the same path.
 export TASK_QUEUE_ENABLE="${TASK_QUEUE_ENABLE:-0}"
 export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True,per_process_memory_fraction:0.94}"
 export PYTHONPATH="${DSV41_REPO_ROOT}:${DSV41_REPO_ROOT}/moe_ascend_npu:${PYTHONPATH:-}"
@@ -29,6 +29,8 @@ DSV41_NATIVE_LIBRARY=$(readlink -e -- "${DSV41_NATIVE_DIR}/libdsv41_kernels.so")
     exit 1
 }
 export DSV41_NATIVE_DIR="$(dirname -- "${DSV41_NATIVE_LIBRARY}")"
+# Share device preparation across ranks, outside immutable source publications.
+export DSV41_JIT_CACHE_DIR="${DSV41_JIT_CACHE_DIR:-${DSV41_NATIVE_DIR}/../../jit-cache}"
 
 DSV41_CHECK_ONLY=0
 DSV41_ARGS=()

@@ -255,6 +255,18 @@ def edge_contracts(library_dir):
     )
 
 
+def runtime_geometry(library_dir):
+    # Same single device artifact for all legal slot extents and launch grids.
+    for heads, depth, topk, cores in (
+        (16, 32, 128, 1), (32, 64, 256, 3),
+        (48, 96, 512, None), (64, 128, 1024, None),
+    ):
+        for mode in ("off", "source", "consumer"):
+            make_case([6], [1573], library_dir=library_dir, mode=mode,
+                      heads=heads, depth=depth, topk=topk, cores=cores, padded=True)
+    print(json.dumps({"runtime_geometry": "H16/32/48/64 D32/64/96/128 topk128..1024 cores1/3/device", "status": "pass"}), flush=True)
+
+
 def prefill_cases(library_dir, rows):
     """Execute every prefill query; check boundary rows with the CPU oracle."""
     for counts in ([rows], [1, 127, 128, 129, 1, 127, 128, rows - 641]):
@@ -467,6 +479,7 @@ def main():
     device_metadata_graph(root)
     empty_transition_graph(root)
     edge_contracts(root)
+    runtime_geometry(root)
     print(json.dumps({"cases": cases, "graph_modes": 3, "status": "pass"}), flush=True)
 
 

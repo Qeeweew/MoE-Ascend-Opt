@@ -27,11 +27,10 @@ _INITIAL_HEALTH = (
     else None
 )
 
+
 import numpy as np
 import torch
 import torch_npu  # noqa: F401
-from ascendflow import TorchRuntime
-
 from deepseek_v4_1_kernels.ops.ced import CED, TailMetadata
 from deepseek_v4_1_kernels.ops.elementwise import ClippedSwiGLU
 from deepseek_v4_1_kernels.ops.engram import EngramTable, HostBuffer
@@ -119,12 +118,12 @@ def check_collapse(actual, residual, previous, weight):
     }
 
 
-def run_mhc(runtime, options, records):
-    mhc = MHC(runtime)
-    up = DenseProjection(runtime, k=5120, columns=2304)
-    down = DenseProjection(runtime, k=2304, columns=5120)
-    gate_proj = DenseProjection(runtime, k=5120, columns=384, out_dtype="f32")
-    swiglu = ClippedSwiGLU(runtime)
+def run_mhc(options, records):
+    mhc = MHC()
+    up = DenseProjection(k=5120, columns=2304)
+    down = DenseProjection(k=2304, columns=5120)
+    gate_proj = DenseProjection(k=5120, columns=384, out_dtype="f32")
+    swiglu = ClippedSwiGLU()
     router = Router(library_dir=options.native)
     wg, wu = [(torch.randn(2304, 5120) * 0.02).bfloat16() for _ in range(2)]
     wd = (torch.randn(5120, 2304) * 0.02).bfloat16()
@@ -294,23 +293,9 @@ def run_mhc(runtime, options, records):
             check(f"mhc-shared-router/M{rows}/graph{generation}", valid)
         del graph
 
-    return [
-        Path(kernel.library._name).resolve()
-        for kernel in (
-            mhc.project_kernel,
-            mhc.vector_project_kernel,
-            mhc.stats_kernel,
-            mhc.stats_post_kernel,
-            mhc.combine_kernel,
-            mhc.post_kernel,
-            mhc.post_combine_kernel,
-            mhc.collapse_kernel,
-            up.kernel,
-            down.kernel,
-            gate_proj.kernel,
-            swiglu.kernel,
-        )
-    ]
+    from deepseek_v4_1_kernels.paths import native_library_path
+
+    return [native_library_path()]
 
 
 def synthetic_parameters():
@@ -384,9 +369,9 @@ def engram_inputs(generation, history):
     }
 
 
-def run_engram(runtime, options, records):
+def run_engram(options, records):
     op = EngramOps(library=options.native / "libdsv41_kernels.so")
-    projection = DenseProjection(runtime, k=6144, columns=25600)
+    projection = DenseProjection(k=6144, columns=25600)
     ced = CED(library_dir=options.native)
     p = synthetic_parameters()
     params = HashParameters(**p)
@@ -616,11 +601,6 @@ def main():
     parser.add_argument("--rows", type=int, nargs="+", default=(1, 6, 33, 257))
     parser.add_argument("--native", type=Path, default=ROOT / "build/native")
     parser.add_argument(
-        "--engram-projection",
-        type=Path,
-        default=ROOT / "build/integration-projection-engram/dense_projection.so",
-    )
-    parser.add_argument(
         "--report", type=Path, default=ROOT / "runs/integration/mhc_engram.json"
     )
     options = parser.parse_args()
@@ -643,30 +623,20 @@ def main():
     torch.set_num_threads(4)
     torch.manual_seed(20261027)
     records = []
-    with TorchRuntime() as runtime:
-        if options.only in ("all", "mhc"):
-            mhc_artifact_paths = run_mhc(runtime, options, records)
-        if options.only in ("all", "engram"):
-            run_engram(runtime, options, records)
-    artifact_paths = []
     if options.only in ("all", "mhc"):
-        artifact_paths.append(options.native / "libdsv41_kernels.so")
-        artifact_paths.extend(mhc_artifact_paths)
+        mhc_artifact_paths = run_mhc(options, records)
     if options.only in ("all", "engram"):
-        artifact_paths.extend(
-            [
-                options.native / f"libdsv41_{entry}.so"
-                for entry in ("engram", "engram_ops", "ced")
-            ]
-        )
-        artifact_paths.append(options.engram_projection)
+        run_engram(options, records)
+    artifact_paths = [options.native / "libdsv41_kernels.so"]
+    if options.only in ("all", "mhc"):
+        artifact_paths.extend(mhc_artifact_paths)
     artifacts = [
         {
             "path": str(path),
             "resolved": str(path.resolve()),
             "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         }
-        for path in artifact_paths
+        for path in dict.fromkeys(artifact_paths)
     ]
     options.report.parent.mkdir(parents=True, exist_ok=True)
     options.report.write_text(

@@ -153,7 +153,6 @@ class _Workspace:
                             self.packed[transfer],
                             self.gu[weight],
                             self.down[weight],
-                            ops.metadata,
                         )
                         ops._launch(
                             ops._decode,

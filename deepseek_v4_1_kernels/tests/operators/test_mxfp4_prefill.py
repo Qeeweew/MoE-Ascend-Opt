@@ -102,11 +102,11 @@ def graph_chain(engine, experts, op, host, packed, gu, down):
     def execute():
         output.zero_()
         op.decode(packed, gu, down)
-        op.gather(x, order, gathered, 0, rows * topk, topk)
+        op.gather(x, order, gathered, 0)
         torch.mm(gathered, gu.t(), out=gateup)
-        op.activate(gateup, activated, rows * topk)
+        op.activate(gateup, activated)
         torch.mm(activated, down.t(), out=y)
-        op.scatter(y, order, routes, output, 0, rows * topk, topk)
+        op.scatter(y, order, routes, output, 0)
 
     def submit():
         output.zero_()

@@ -23,7 +23,7 @@ from deepseek_v4_1_kernels.runtime.native import (
 
 @dataclass
 class CompressorState:
-    """pending[slots,2,512] FP32 and committed_lengths[slots] INT64.
+    """pending[slots,2,width] FP32 and committed_lengths[slots] INT64.
 
     At odd committed length the pending row is the final even-position token's
     (KV, score). At even length its payload is inactive and may retain old data.
@@ -34,11 +34,15 @@ class CompressorState:
     committed_lengths: torch.Tensor
 
     @classmethod
-    def allocate(cls, slots, *, device="npu:0"):
+    def allocate(cls, slots, *, width=512, device="npu:0"):
         if type(slots) is not int or slots < 1:
             raise ValueError("state slot capacity must be positive")
+        if type(width) is not int or width <= 0 or width > 4096 or width % 16:
+            raise ValueError(
+                "width must be a positive multiple of16 within UB capacity4096"
+            )
         return cls(
-            torch.zeros((slots, 2, 512), dtype=torch.float32, device=device),
+            torch.zeros((slots, 2, width), dtype=torch.float32, device=device),
             torch.zeros(slots, dtype=torch.int64, device=device),
         )
 
@@ -70,7 +74,7 @@ class Provisional:
 
 
 class ProjectedCompressor:
-    """D512 C1(BF16 projection) / C2(FP32 projection+score), gamma FP32.
+    """C1(BF16 projection) / C2(FP32 projection+score), bind-stable width and FP32 gamma.
 
     prepare is read-only with respect to persistent state. commit accepts a
     prefix length per request and publishes only that prefix. No device metadata
@@ -88,9 +92,21 @@ class ProjectedCompressor:
         if self.device.type != "npu":
             raise ValueError("compressor requires NPU tensors")
         self.slots = state.committed_lengths.numel()
-        check_tensor(gamma, torch.float32, (512,), self.device, "gamma")
+        if (
+            gamma.ndim != 1
+            or gamma.numel() <= 0
+            or gamma.numel() > 4096
+            or gamma.numel() % 16
+        ):
+            raise ValueError("gamma width must be aligned within UB capacity4096")
+        self.width = gamma.numel()
+        check_tensor(gamma, torch.float32, (self.width,), self.device, "gamma")
         check_tensor(
-            state.pending, torch.float32, (self.slots, 2, 512), self.device, "pending"
+            state.pending,
+            torch.float32,
+            (self.slots, 2, self.width),
+            self.device,
+            "pending",
         )
         check_tensor(
             state.committed_lengths,
@@ -102,6 +118,8 @@ class ProjectedCompressor:
         _disjoint((gamma, state.pending, state.committed_lengths))
         self.library_path = Path(native_library_path(library)).resolve()
         self.library = load_library(self.library_path)
+        self._worker_budget = torch.npu.get_device_properties(self.device).vector_core_num
+        self._prepared_workers = set()
 
     def prepare(
         self,
@@ -118,9 +136,13 @@ class ProjectedCompressor:
     ):
         tokens, batches = kv.shape[0], request_ids.numel()
         if out is None:
-            out = torch.empty((tokens, 512), device=self.device, dtype=torch.bfloat16)
+            out = torch.empty(
+                (tokens, self.width), device=self.device, dtype=torch.bfloat16
+            )
         if pooled is None:
-            pooled = torch.empty((tokens, 512), device=self.device, dtype=torch.float32)
+            pooled = torch.empty(
+                (tokens, self.width), device=self.device, dtype=torch.float32
+            )
         if positions is None:
             positions = torch.empty(tokens, device=self.device, dtype=torch.int64)
         if rope_positions is None:
@@ -141,6 +163,10 @@ class ProjectedCompressor:
             rope_positions,
             starts,
         )
+        workers = min(self._worker_budget, max(tokens, batches))
+        if workers and (False, workers) not in self._prepared_workers:
+            self.library.prepare_compressor_prepare(*tensors, self.ratio)
+            self._prepared_workers.add((False, workers))
         self.library.compressor_prepare(*tensors, self.ratio)
         return Provisional(
             out,
@@ -195,5 +221,9 @@ class ProjectedCompressor:
             status,
         )
         _disjoint((*tensors, p.latent, p.pooled, p.positions, p.rope_positions))
+        workers = min(self._worker_budget, batches)
+        if workers and (True, workers) not in self._prepared_workers:
+            self.library.prepare_compressor_commit(*tensors, self.ratio)
+            self._prepared_workers.add((True, workers))
         self.library.compressor_commit(*tensors, self.ratio)
         return positions, rope_positions, status

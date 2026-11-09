@@ -8,13 +8,10 @@ import json
 import os
 import struct
 import subprocess
-import sys
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from ascendflow import TorchRuntime
 from deepseek_v4_1_kernels.ops.elementwise import RMSNorm
 from deepseek_v4_1_kernels.ops.projection import DenseProjection, repack_linear
 from deepseek_v4_1_kernels.paths import ROOT
@@ -81,40 +78,21 @@ class Checkpoint:
 
 
 def build(base):
-    tasks = [
-        (
-            "dense_projection",
-            base / label,
-            {"K": k, "COLUMNS": n, "BN": bn, "OUT_DTYPE": "bf16"},
-        )
-        for label, (_, k, n, bn) in DENSE.items()
-    ]
-    tasks += [("rms_norm", base / f"rms-{d}", {"D": d}) for d in NORMS]
+    from deepseek_v4_1_kernels.builders.native import build_native
 
-    def one(task):
-        name, path, params = task
-        source = (
-            "import json,sys; from deepseek_v4_1_kernels.builders.ascendflow import build_operator; "
-            "build_operator(sys.argv[1],sys.argv[2],**json.loads(sys.argv[3]))"
-        )
-        subprocess.run(
-            [sys.executable, "-c", source, name, str(path), json.dumps(params)],
-            check=True,
-        )
-
-    with ThreadPoolExecutor(max_workers=2) as workers:
-        list(workers.map(one, tasks))
+    build_native(base, components=("elementwise", "projection"))
+    os.environ["DSV41_NATIVE_DIR"] = str(base.resolve())
 
 
 def canary(allocation):
     assert (allocation[:32].cpu() == 7).all() and (allocation[-32:].cpu() == 7).all()
 
 
-def dense(runtime, base, checkpoint, records):
+def dense(base, checkpoint, records):
     for label, (key, k, n, _) in DENSE.items():
         weight = checkpoint.bf16(key)
         assert tuple(weight.shape) == (n, k) and torch.isfinite(weight).all()
-        op = DenseProjection(runtime, k=k, columns=n)
+        op = DenseProjection(k=k, columns=n)
         packed = repack_linear(weight).npu()
         checkpoint_weight = weight
         for m in (1, 6, 33):
@@ -161,11 +139,11 @@ def dense(runtime, base, checkpoint, records):
         print("PASS real checkpoint", label, (k, n), flush=True)
 
 
-def norms(runtime, base, checkpoint, records):
+def norms(base, checkpoint, records):
     for d, key in NORMS.items():
         checkpoint_weight = checkpoint.bf16(key)
         assert tuple(checkpoint_weight.shape) == (d,)
-        op = RMSNorm(runtime, dimension=d)
+        op = RMSNorm(dimension=d)
         gamma = checkpoint_weight.npu()
         for m in (0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 257):
             weight = checkpoint_weight
@@ -253,11 +231,11 @@ def main():
     torch.npu.config.allow_internal_format = False
     checkpoint = Checkpoint(args.checkpoint)
     records = []
-    with TorchRuntime() as runtime:
-        dense(runtime, args.artifacts, checkpoint, records)
-        norms(runtime, args.artifacts, checkpoint, records)
-    libraries = [args.artifacts / label / "dense_projection.so" for label in DENSE]
-    libraries += [args.artifacts / f"rms-{d}" / "rms_norm.so" for d in NORMS]
+    dense(args.artifacts, checkpoint, records)
+    norms(args.artifacts, checkpoint, records)
+    from deepseek_v4_1_kernels.paths import native_library_path
+
+    libraries = [native_library_path()]
     report = {
         "status": "passed",
         "physical": args.physical,

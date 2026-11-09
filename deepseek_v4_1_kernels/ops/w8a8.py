@@ -1,8 +1,7 @@
-"""Prepared BF16→group128/256 INT8 GEMM using the public tensor runtime."""
+"""Prepared Ascend C BF16→group128/256 INT8 GEMM."""
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 
@@ -13,8 +12,14 @@ def w8a8_policy(
     k,
     weight_layout="linear",
     group_size=128,
+    cube_cores=None,
+    batches=1,
 ):
-    """Select the qualified geometry; tuning experiments are kept out of this API."""
+    """Select runtime tiling; pass the queried Cube count to enable macro reuse."""
+    if cube_cores is not None and (not isinstance(cube_cores, int) or cube_cores <= 0):
+        raise ValueError("cube_cores must be a positive queried or explicitly configured count")
+    if not isinstance(batches, int) or batches <= 0:
+        raise ValueError("batches must be a positive runtime count")
     if group_size not in {128, 256}:
         raise ValueError("group_size must be 128 or 256")
     if (
@@ -28,25 +33,30 @@ def w8a8_policy(
         )
     # Reuse a 256x256 macro tile when its whole-device wave stays occupied.
     # K only needs to be group-aligned; it does not select another algorithm.
-    cube_groups = 20
-    macro_tiles = (m // 256) * (n // 256)
+    cube_groups = cube_cores or 1
+    macro_tiles = (m // 256) * (n // 256) * batches
     macro_capacity = ((macro_tiles + cube_groups - 1) // cube_groups) * cube_groups
     tiled = (
-        group_size == 256
+        cube_cores is not None
+        and batches == 1
+        and group_size == 256
         and m % 256 == 0
         and n % 256 == 0
-        and macro_tiles >= cube_groups
+        and macro_tiles > 0
         and macro_tiles * 10 >= macro_capacity * 9
     )
     bm = 128 if m % 128 == 0 else min(64, max(16, ((m + 15) // 16) * 16))
     bn = 128 if bm == 128 or n % 256 else 256
     pack = 4 if bm == 128 else ((4 if bm <= 32 else 2) if bn == 256 else 8)
-    # Double-buffered packed panels must fit the physical 512-KiB L1.
-    panel_limit = 524288 // (2 * (bm + bn) * group_size)
-    pack = min(pack, 1 << (panel_limit.bit_length() - 1))
-    if bm == 128:
-        # Keep short K in one pipelined loop instead of draining before a tail.
-        pack = math.gcd(pack, k // group_size)
+    # Two B panels remain resident. If two A panels would exceed L1,
+    # the pipeline retires its sole A panel before importing the next one.
+    panel_rows = bm + 2 * bn
+    panel_limit = (512 * 1024) // (panel_rows * group_size)
+    pack = min(pack, panel_limit, k // group_size)
+    if group_size == 256 and bm == 16 and bn == 256:
+        # A compact P2 decode bridge avoids a three-group tail schedule.
+        # Batched split-group also overlaps its two K128 operands in this ring.
+        pack = min(pack, 2)
     return dict(
         M=m,
         N=n,
@@ -89,16 +99,14 @@ def w8a8_quant_rows(m, group_size=256):
 
 
 class W8A8Group:
-    """AF quantization and GEMM with raw A scales and W scales folded by G/2."""
+    """Ascend C quantization and GEMM; raw A scales, W scales folded by G/2."""
 
     def __init__(
         self,
         *,
-        runtime=None,
         group_size=128,
         weight_layout="linear",
     ):
-        self.runtime = runtime
         self.group_size = group_size
         self.weight_layout = weight_layout
 
@@ -118,9 +126,12 @@ class W8A8Group:
         n = weight.shape[0] // batches
         if activation.dtype != torch.bfloat16 or weight.dtype != torch.int8:
             raise ValueError("BF16 input and INT8 weight required")
+        cores = torch.npu.get_device_properties(activation.device).cube_core_num
         p = w8a8_policy(
             m=m,
             n=n,
+            batches=batches,
+            cube_cores=cores,
             k=k,
             group_size=self.group_size,
             weight_layout=self.weight_layout,
@@ -133,27 +144,6 @@ class W8A8Group:
             raise ValueError(
                 f"weight scales must be folded FP16 [K/{self.group_size},B*N]"
             )
-        from deepseek_v4_1_kernels.ascendflow_ops.w8a8 import (
-            quantize_bf16_batched,
-            quantize_bf16_group,
-            w8a8_batched,
-            w8a8_group,
-        )
-
-        quant_entry = quantize_bf16_batched if batched else quantize_bf16_group
-        gemm_entry = w8a8_batched if batched else w8a8_group
-        quant_parameters = dict(
-            K=k,
-            ROWS=w8a8_quant_rows(m, self.group_size),
-            GROUP_SIZE=self.group_size,
-        )
-        if batched:
-            quant_parameters["BATCHES"] = p["BATCHES"] = batches
-            p.pop("IMPLEMENTATION")
-            p["BRIDGE_SLOTS"] = 2
-            # The same blocked pipeline handles ordinary and batched inputs.
-        self.quantize = quant_entry.compile(runtime=self.runtime, **quant_parameters)
-        self.gemm = gemm_entry.compile(runtime=self.quantize.runtime, **p)
         qshape = (batches, m, k) if batched else (m, k)
         sshape = (
             (batches, k // self.group_size, m) if batched else (k // self.group_size, m)
@@ -172,9 +162,74 @@ class W8A8Group:
             )
         if tuple(out.shape) != output_shape or out.dtype != torch.bfloat16:
             raise ValueError("output must match the BF16 result shape")
-        quant = self.quantize.bind(activation, q, scale)
-        gemm = self.gemm.bind(q, weight, scale, weight_scales, out)
+        import torch_npu
+
+        from deepseek_v4_1_kernels.runtime.native import load_library
+
+        native = load_library()
+        actual_layout = "NZ" if torch_npu.get_npu_format(weight) == 29 else "linear"
+        if actual_layout != self.weight_layout:
+            raise ValueError("weight storage differs from the declared layout")
+        macro = p["IMPLEMENTATION"] == "tiled"
+        # Each 2x2 macro emits four products per bridge slot. Blocked slots
+        # hold PACK independent group products, with the same runtime BM/BN.
+        products = _MACRO_PRODUCT_COUNT if macro else p["PACK"]
+        count = cores * p["BRIDGE_SLOTS"] * products * p["BM"] * p["BN"]
+        key = (
+            activation.device.index,
+            torch.npu.current_stream(activation.device).npu_stream,
+            count,
+        )
+        workspace = _WORKSPACES.get(key)
+        if workspace is None:
+            if torch.npu.is_current_stream_capturing():
+                raise RuntimeError("warm W8A8 workspace before Graph capture")
+            workspace = torch.empty(
+                count, dtype=torch.float16, device=activation.device
+            )
+            _WORKSPACES[key] = workspace
+
+        def quant():
+            native.w8a8_quantize(activation, q, scale, self.group_size)
+
+        def gemm():
+            native.w8a8(
+                q,
+                weight,
+                scale,
+                weight_scales,
+                out,
+                workspace,
+                self.group_size,
+                p["BM"],
+                p["BN"],
+                p["PACK"],
+                macro,
+            )
+
+        native.prepare_w8a8_quantize(activation, q, scale, self.group_size)
+        native.prepare_w8a8(q, weight, scale, weight_scales, out, workspace,
+                            self.group_size, p["BM"], p["BN"], p["PACK"], macro)
+        # Only the returned binding owns call tensors. Layer operators outlive
+        # eager prefills and must not retain their last activation/output.
         return PreparedW8A8(activation, q, scale, out, quant, gemm)
+
+
+# Graph captures retain these stable tensors. Bind prepares only actual stable
+# weight geometry and physical plans; live M stays a kernel argument.
+_WORKSPACES = {}
+_MACRO_PRODUCT_COUNT = 2 * 2
+
+
+def quantize_bf16_group(
+    activation, quantized, scales, *, GROUP_SIZE=256, K=None, ROWS=None
+):
+    """Quantize into caller-owned storage; also used during checkpoint loading."""
+    from deepseek_v4_1_kernels.runtime.native import load_library
+
+    if K is not None and activation.shape[-1] != K:
+        raise ValueError("quantizer K differs from the input")
+    load_library().w8a8_quantize(activation, quantized, scales, GROUP_SIZE)
 
 
 def fold_weight_scales_(scales, group_size=128):

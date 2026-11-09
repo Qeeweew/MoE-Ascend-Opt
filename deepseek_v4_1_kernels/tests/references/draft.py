@@ -27,15 +27,28 @@ def oracle_window(kv, table, cu, lengths, capacity):
     return out, visible
 
 
-def oracle_attention(q, window, cu, visible, sinks):
-    result = torch.zeros_like(q)
+def oracle_attention(q, window, cu, visible, sinks, *, token_indices=None):
+    selected = (
+        None
+        if token_indices is None
+        else {int(token): index for index, token in enumerate(token_indices)}
+    )
+    result = (
+        torch.zeros_like(q)
+        if selected is None
+        else q.new_zeros((len(selected), *q.shape[1:]))
+    )
     for b in range(len(visible)):
         count = int(visible[b, 0])
         if count <= 0:
             continue
         values = window[b, :count].float()
         for token in range(int(cu[b]), min(int(cu[b + 1]), len(q))):
+            if selected is not None and token not in selected:
+                continue
             score = q[token].float() @ values.T * (512**-0.5)
             p = torch.cat((score, sinks[:, None]), 1).softmax(-1)[:, :-1]
-            result[token] = (p @ values).bfloat16()
+            result[token if selected is None else selected[token]] = (
+                p @ values
+            ).bfloat16()
     return result

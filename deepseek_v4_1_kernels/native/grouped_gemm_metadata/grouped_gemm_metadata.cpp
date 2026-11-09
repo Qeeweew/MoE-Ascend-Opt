@@ -1,9 +1,11 @@
 // Ascend C AICPU fast launch. No host readback, AIV work or global OPP install.
 #include "aicpu_api.h"
-#include "grouped_gemm_metadata.h"
+#include <grouped_gemm_metadata/grouped_gemm_metadata.h>
+#include <common/grouped_metadata.h>
+namespace metadata = grouped_metadata;
 
-extern "C" __global__ __aicpu__ uint32_t dsv41_grouped_gemm_metadata_kernel(void *raw) {
-    const auto &args = *static_cast<Dsv41GroupedGemmMetadataArgs *>(raw);
+extern "C" __global__ __aicpu__ uint32_t grouped_gemm_metadata_kernel(void *raw) {
+    const auto &args = *static_cast<GroupedMetadataArguments *>(raw);
     auto *out = args.metadata;
     int64_t begin = 0, active = 0, status = 0;
     for (int64_t expert = 0; expert < args.experts; ++expert) {
@@ -13,11 +15,11 @@ extern "C" __global__ __aicpu__ uint32_t dsv41_grouped_gemm_metadata_kernel(void
             break;
         }
         if (end > begin) {
-            auto *record = out + 4 * (++active);
-            record[0] = expert;
-            record[1] = begin;
-            record[2] = end - begin;
-            record[3] = 0;
+            auto *record = out + metadata::kWords * (++active);
+            record[metadata::kExpert] = expert;
+            record[metadata::kBegin] = begin;
+            record[metadata::kRowCount] = end - begin;
+            record[metadata::kReserved] = 0;
         }
         begin = end;
     }
@@ -27,10 +29,10 @@ extern "C" __global__ __aicpu__ uint32_t dsv41_grouped_gemm_metadata_kernel(void
         active = 0;
         begin = 0;
     }
-    out[0] = active;
-    out[1] = begin;
-    out[2] = status;
-    out[3] = 1;
+    out[metadata::kActiveCount] = active;
+    out[metadata::kTotalRows] = begin;
+    out[metadata::kStatus] = status;
+    out[metadata::kVersionWord] = metadata::kVersion;
     AscendC::DataStoreBarrier();
     return 0;
 }

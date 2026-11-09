@@ -14,15 +14,14 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from ascendflow import TorchRuntime
-from deepseek_v4_1_kernels.builders.ascendflow import build_operator
+from deepseek_v4_1_kernels.builders.native import build_native
 from deepseek_v4_1_kernels.ops.attention import SparseAttention, WindowAttention
 from deepseek_v4_1_kernels.ops.elementwise import (
     ClippedSwiGLU,
     PackedClippedSwiGLU,
     RMSNorm,
 )
-from deepseek_v4_1_kernels.paths import ROOT
+from deepseek_v4_1_kernels.paths import ROOT, native_library_path
 from deepseek_v4_1_kernels.tests.references.attention import (
     attention_data,
     attention_oracle,
@@ -43,9 +42,9 @@ def compare(actual, expected, label, *, atol=0.005, rtol=0.02):
     }
 
 
-def elementwise(runtime, directory, records):
-    norm = RMSNorm(runtime)
-    swiglu = ClippedSwiGLU(runtime)
+def elementwise(directory, records):
+    norm = RMSNorm()
+    swiglu = ClippedSwiGLU()
     for mode, op, d in (("rms", norm, 5120), ("swiglu", swiglu, 2304)):
         rows = (0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 257)
         if mode == "swiglu":
@@ -117,12 +116,12 @@ def elementwise(runtime, directory, records):
                     )
                 )
 
-    packed_swiglu(runtime, records)
-    task_queue_order(runtime, directory, records)
+    packed_swiglu(records)
+    task_queue_order(directory, records)
 
 
-def packed_swiglu(runtime, records):
-    op = PackedClippedSwiGLU(runtime, dimension=2304)
+def packed_swiglu(records):
+    op = PackedClippedSwiGLU(dimension=2304)
     for m in (0, 1, 6, 33, 2048, 32768):
         x = torch.empty((m, 4608), device="npu", dtype=torch.bfloat16)
         storage = torch.full((m * 2304 + 64,), 123, device="npu", dtype=torch.bfloat16)
@@ -135,8 +134,22 @@ def packed_swiglu(runtime, records):
             if m:
                 source[0, :16] = torch.tensor(
                     [
-                        -1e30, -1000, -100, -85, -80, -30, -10, -1,
-                        0, 1, 10, 1000, -90, -89, -88, -87,
+                        -1e30,
+                        -1000,
+                        -100,
+                        -85,
+                        -80,
+                        -30,
+                        -10,
+                        -1,
+                        0,
+                        1,
+                        10,
+                        1000,
+                        -90,
+                        -89,
+                        -88,
+                        -87,
                     ]
                 ).bfloat16()
                 source[0, 2307:2309] = 10
@@ -174,21 +187,20 @@ def packed_swiglu(runtime, records):
                     call()
 
 
-def task_queue_order(runtime, directory, records):
-    """Torch producers must be submitted before a cached raw AF consumer.
+def task_queue_order(directory, records):
+    """Torch producers must be submitted before a cached native consumer.
 
     Synchronize only after each producer/consumer chain. An intermediate CPU
     readback would drain the Torch-NPU host task queue and hide stale reads.
-    The deterministic host queue model lives in AF's tensor-runtime tests.
     """
-    swiglu = ClippedSwiGLU(runtime)
+    swiglu = ClippedSwiGLU()
     gate = torch.ones((128, 2304), device="npu", dtype=torch.bfloat16)
     up, output = torch.zeros_like(gate), torch.empty_like(gate)
     expected = (torch.nn.functional.silu(torch.ones((128, 2304))) * 8).bfloat16()
     for stream in (torch.npu.current_stream(), torch.npu.Stream()):
         stream.wait_stream(torch.npu.current_stream())
         with torch.npu.stream(stream):
-            invoke = swiglu.kernel.bind(Gate=gate, Up=up, Y=output)
+            invoke = swiglu.bind(gate, up, out=output)
             invoke()
             stream.synchronize()
             for mode in ("bound", "ordinary"):
@@ -211,7 +223,6 @@ def task_queue_order(runtime, directory, records):
 
 
 def attention(
-    runtime, directory, records, variant=False, large_tokens=0, max_sequence=0
 ):
     b, t, max_seq = (4, 16, 1024) if variant else (1, large_tokens or 6, 4096)
     max_seq = max_sequence or max_seq
@@ -223,7 +234,6 @@ def attention(
     for mode in ("swa", "c1", "c2"):
         cls = WindowAttention if mode == "swa" else SparseAttention
         op = cls(
-            runtime,
             **({"ratio": int(mode[1])} if mode != "swa" else {}),
         )
         for qlens in qlens_cases:
@@ -407,7 +417,7 @@ def attention(
                 )
 
 
-def dynamic_attention(runtime, records):
+def dynamic_attention(records):
     """One binary across exact B/T, with independent oracles and output guards."""
     stream = torch.npu.Stream()
     shapes = [(b, b, [1] * b) for b in range(1, 9)]
@@ -421,27 +431,30 @@ def dynamic_attention(runtime, records):
     for mode in ("swa", "c1", "c2"):
         policies = (False,) if mode == "swa" else (False, True)
         for reuse in policies:
-            op = WindowAttention(runtime) if mode == "swa" else SparseAttention(
-                runtime, ratio=int(mode[1]), window_reuse=reuse
+            op = (
+                WindowAttention()
+                if mode == "swa"
+                else SparseAttention(ratio=int(mode[1]), window_reuse=reuse)
             )
-            metadata = op.kernel.metadata
-            assert {p["name"] for p in metadata["parameters"]} >= {"B", "T", "CU"}
-            artifact = op.kernel.artifact_path
-            arena_bytes = None
+            artifact = native_library_path()
+            arena_address = None
             for batch, tokens, counts in shapes:
                 if reuse and batch != 1:
                     continue
                 cpu = attention_data(mode, batch, tokens, 512, "mixed", counts)
                 values = [value.npu() for value in cpu]
-                guard = torch.full((tokens * 64 * 512 + 512,), 123,
-                                   dtype=torch.bfloat16, device="npu")
+                guard = torch.full(
+                    (tokens * 64 * 512 + 512,), 123, dtype=torch.bfloat16, device="npu"
+                )
                 output = guard[256:-256].view(tokens, 64, 512)
                 label = f"{mode}/reuse{reuse}/B{batch}T{tokens}"
                 with torch.npu.stream(stream):
                     output.fill_(float("nan"))
                     op(*values, out=output)
                 stream.synchronize()
-                records.append(compare(output, attention_oracle(mode, cpu), label + "/eager"))
+                records.append(
+                    compare(output, attention_oracle(mode, cpu), label + "/eager")
+                )
                 with torch.npu.graph(graph := torch.npu.NPUGraph(), stream=stream):
                     op(*values, out=output)
                 fresh = attention_data(mode, batch, tokens, 512, "narrow", counts)
@@ -451,18 +464,26 @@ def dynamic_attention(runtime, records):
                     output.fill_(float("nan"))
                     graph.replay()
                 stream.synchronize()
-                records.append(compare(output, attention_oracle(mode, fresh), label + "/graph"))
+                records.append(
+                    compare(output, attention_oracle(mode, fresh), label + "/graph")
+                )
                 assert bool((guard[:256] == 123).all().cpu()), label
                 assert bool((guard[-256:] == 123).all().cpu()), label
-                assert op.kernel.artifact_path == artifact
-                if arena_bytes is None:
-                    arena_bytes = op.kernel.workspace_nbytes
-                assert op.kernel.workspace_nbytes == arena_bytes, label
-                print('PASS', label, 'eager, changed Graph, canaries, shared binary/arena', flush=True)
+                assert native_library_path() == artifact
+                workspace = next(iter(op.kernel._workspaces.values()))
+                if arena_address is None:
+                    arena_address = workspace.data_ptr()
+                assert workspace.data_ptr() == arena_address, label
+                print(
+                    "PASS",
+                    label,
+                    "eager, changed Graph, canaries, shared binary/arena",
+                    flush=True,
+                )
                 del graph
 
 
-def prefill_attention(runtime, directory, records, *, tokens, capacity):
+def prefill_attention(directory, records, *, tokens, capacity):
     """Run the full deployment bucket; sample independent CPU oracle rows.
 
     First/last queries, page crossings and each request boundary are checked.
@@ -491,7 +512,6 @@ def prefill_attention(runtime, directory, records, *, tokens, capacity):
         for mode in ("swa", "c1", "c2"):
             cls = WindowAttention if mode == "swa" else SparseAttention
             op = cls(
-                runtime,
                 **({"ratio": int(mode[1])} if mode != "swa" else {}),
             )
             storage = torch.full(
@@ -555,8 +575,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--physical", type=int, default=4)
     p.add_argument("--build", action="store_true")
-    p.add_argument("--output", type=Path, default=ROOT / "build/af")
-    p.add_argument("--report-dir", type=Path, default=ROOT / "runs/af-agent")
+    p.add_argument("--output", type=Path, default=ROOT / "build/native")
+    p.add_argument(
+        "--report-dir", type=Path, default=ROOT / "runs/native-attention-elementwise"
+    )
     p.add_argument("--only", choices=("all", "elementwise", "attention"), default="all")
     p.add_argument("--variant", action="store_true")
     p.add_argument("--dynamic-shapes", action="store_true")
@@ -572,28 +594,20 @@ def main():
     )
     args = p.parse_args()
     assert os.environ.get("ASCEND_RT_VISIBLE_DEVICES") == str(args.physical)
-    if args.production_prefill:
-        if args.only != "attention" or args.large_tokens < args.batch:
-            p.error(
-                "--production-prefill requires --only attention and --large-tokens >= --batch"
-            )
-        if args.build:
-            for name in ("swa", "c1", "c2"):
-                build_operator(
-                    name,
-                    args.output / name,
-                )
-    elif args.build:
-        names = ["rms_norm", "clipped_swiglu"] if args.only == "elementwise" else []
-        if args.only == "all":
-            names += ["rms_norm", "clipped_swiglu"]
+    if args.production_prefill and (
+        args.only != "attention" or args.large_tokens < args.batch
+    ):
+        p.error(
+            "--production-prefill requires --only attention and --large-tokens >= --batch"
+        )
+    if args.build:
+        components = []
         if args.only in {"all", "attention"}:
-            names += ["swa", "c1", "c2"]
-        for name in names:
-            params = {}
-            suffix = ""
-            print("BUILD", name, params, flush=True)
-            build_operator(name, args.output / (name + suffix), **params)
+            components.append("attention")
+        if args.only in {"all", "elementwise"}:
+            components.append("elementwise")
+        build_native(args.output, components=components)
+        os.environ["DSV41_NATIVE_DIR"] = str(args.output)
     health = subprocess.check_output(["npu-smi", "info"], text=True)
     assert health.count("OK") >= 8, health
     assert "No running processes found in NPU " + str(args.physical) in health, health
@@ -601,29 +615,26 @@ def main():
     torch.set_num_threads(4)
     torch.manual_seed(2394)
     records = []
-    with TorchRuntime() as runtime:
-        if args.only in {"all", "elementwise"}:
-            elementwise(runtime, args.output, records)
-        if args.only in {"all", "attention"}:
-            if args.dynamic_shapes:
-                dynamic_attention(runtime, records)
-            elif args.production_prefill:
-                prefill_attention(
-                    runtime,
-                    args.output,
-                    records,
-                    tokens=args.large_tokens,
-                    capacity=args.batch,
-                )
-            else:
-                attention(
-                    runtime,
-                    args.output,
-                    records,
-                    args.variant,
-                    args.large_tokens,
-                    args.max_seq,
-                )
+    if args.only in {"all", "elementwise"}:
+        elementwise(args.output, records)
+    if args.only in {"all", "attention"}:
+        if args.dynamic_shapes:
+            dynamic_attention(records)
+        elif args.production_prefill:
+            prefill_attention(
+                args.output,
+                records,
+                tokens=args.large_tokens,
+                capacity=args.batch,
+            )
+        else:
+            attention(
+                args.output,
+                records,
+                args.variant,
+                args.large_tokens,
+                args.max_seq,
+            )
     out = args.report_dir
     out.mkdir(parents=True, exist_ok=True)
     report = out / (

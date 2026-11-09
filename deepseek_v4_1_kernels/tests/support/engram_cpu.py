@@ -1,4 +1,4 @@
-"""CPU Engram decoder shared by numerical checks and host-memory timing."""
+"""CPU Engram decoder shared by independent numerical checks."""
 
 import ctypes
 import subprocess
@@ -9,7 +9,7 @@ from deepseek_v4_1_kernels.paths import ROOT
 def cpu_function(library_directory):
     library_directory.mkdir(parents=True, exist_ok=True)
     output = library_directory / "libdsv41_engram_cpu.so"
-    source = ROOT / "benchmarks/engram_cpu.cpp"
+    source = ROOT / "tests/support/engram_cpu.cpp"
     if not output.exists() or source.stat().st_mtime > output.stat().st_mtime:
         subprocess.run(
             [

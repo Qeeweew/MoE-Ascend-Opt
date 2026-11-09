@@ -13,7 +13,7 @@ from pathlib import Path
 
 from deepseek_v4_1_kernels.paths import ROOT
 
-SUITES = ("unit", "operators", "integration", "compiler", "upstream", "checkpoint")
+SUITES = ("unit", "operators", "integration", "upstream", "checkpoint")
 
 
 def cases(suites):

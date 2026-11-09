@@ -112,7 +112,7 @@ def worker(rank, world, output):
 
 
 def main(args):
-    from ascendflow.device import health_snapshot
+    from deepseek_v4_1_kernels.runtime.health import health_snapshot
 
     args.output.mkdir(parents=True, exist_ok=False)
     selected = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")

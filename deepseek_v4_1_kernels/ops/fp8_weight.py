@@ -76,6 +76,15 @@ class FP8Weight:
         self.lut, self.groups = _tables(self.device)
         self.last_load = None
 
+    def bind(self, codes, scales, *, out):
+        """Prepare real shard geometry before capture and retain fixed tensors."""
+        from functools import partial
+
+        codes, scales = _bytes(codes, "codes"), _bytes(scales, "scales")
+        args = (codes, scales, out, self.lut, self.groups)
+        self.lib.prepare_fp8_weight(*args)
+        return partial(self.lib.fp8_weight, *args)
+
     def convert(self, codes, scales, *, out=None):
         """Asynchronous current-stream decode; inputs are compressed NPU data."""
         codes, scales = _bytes(codes, "codes"), _bytes(scales, "scales")

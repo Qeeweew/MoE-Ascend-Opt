@@ -19,6 +19,13 @@ def worker(rank, output, checkpoint, ep):
     import torch
     import torch.distributed as dist
     import torch_npu  # noqa: F401
+    from deepseek_v4_1_kernels.ops import MXFP4LocalExperts, NativeGroupedGemm, Router
+    from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import (
+        checkpoint as read,
+    )
+    from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import (
+        weight,
+    )
     from moe_ascend_npu.patches.dsv41_npu_moe import (
         ResidentMXFP4Method,
         expert_scratch,
@@ -26,14 +33,6 @@ def worker(rank, output, checkpoint, ep):
     )
     from moe_ascend_npu.patches.dsv41_npu_moe import (
         activation as activation_op,
-    )
-
-    from deepseek_v4_1_kernels.ops import MXFP4LocalExperts, NativeGroupedGemm, Router
-    from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import (
-        checkpoint as read,
-    )
-    from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import (
-        weight,
     )
 
     torch.set_num_threads(1)
@@ -54,7 +53,7 @@ def worker(rank, output, checkpoint, ep):
     method.create_weights(
         layer, experts, 5120, width, torch.bfloat16, moe_intermediate_size=2304
     )
-    assert layer.af_s13.dtype == layer.af_s2.dtype == torch.uint8
+    assert layer.gate_up_scales.dtype == layer.down_scales.dtype == torch.uint8
     method.create_moe_runner(
         layer,
         SimpleNamespace(
@@ -107,8 +106,8 @@ def worker(rank, output, checkpoint, ep):
     method.local_experts = MXFP4LocalExperts(
         up,
         down,
-        (layer.af_p13, layer.af_s13),
-        (layer.af_p2, layer.af_s2),
+        (layer.gate_up_packed, layer.gate_up_scales),
+        (layer.down_packed, layer.down_scales),
         limit=10,
         activation_op=activation_op(width),
     )
@@ -269,7 +268,7 @@ def worker(rank, output, checkpoint, ep):
 
 
 def main(args):
-    from ascendflow.device import health_snapshot
+    from deepseek_v4_1_kernels.runtime.health import health_snapshot
 
     physical = os.environ["ASCEND_RT_VISIBLE_DEVICES"]
     assert len(physical.split(",")) == 8

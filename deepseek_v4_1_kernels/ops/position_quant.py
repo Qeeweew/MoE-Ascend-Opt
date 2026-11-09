@@ -1,6 +1,6 @@
 """910B BF16 tail64 RoPE, Indexer INT8 quantization and paged cache writes.
 
-Build explicitly. No framework patching or inference-time compilation.
+Build explicitly. DeepJIT prepares finite entries before capture; warm calls retain prepared handles.
 """
 
 from __future__ import annotations
@@ -26,22 +26,64 @@ class RopeTables(NamedTuple):
 
 
 class PositionQuant(NativeOperator):
-    def __init__(self, *, device="npu:0", library_dir=None):
+    def __init__(self, *, rotary_dim=64, device="npu:0", library_dir=None):
         super().__init__(device)
         self._library = load_library(native_library_path(directory=library_dir))
+        if (
+            type(rotary_dim) is not int
+            or rotary_dim <= 0
+            or rotary_dim > 64
+            or rotary_dim % 16
+        ):
+            raise ValueError(
+                "rotary_dim must be a positive multiple of16 within capacity64"
+            )
+        self.rotary_dim = rotary_dim
+        self._prepared = set()
         self._run = self._library.position_quant
         self._scatter = self._library.cache_scatter
         offsets = torch.cat(
             (
-                ((torch.arange(64, dtype=torch.int32, device="cpu") ^ 1) * 4),
-                ((torch.arange(64, dtype=torch.int32, device="cpu") // 2) * 4),
+                ((torch.arange(rotary_dim, dtype=torch.int32, device="cpu") ^ 1) * 4),
+                ((torch.arange(rotary_dim, dtype=torch.int32, device="cpu") // 2) * 4),
             )
         )
-        signs = torch.tensor([-1.0, 1.0] * 32, dtype=torch.float32, device="cpu")
+        signs = torch.tensor(
+            [-1.0, 1.0] * (rotary_dim // 2), dtype=torch.float32, device="cpu"
+        )
         self.tables = torch.cat((offsets, signs.view(torch.int32))).to(self.device)
         self._last = ()
 
-    def _enqueue(self, args, fn):
+    def prepare(self, *args, operation=0, dtype=0):
+        """Prepare actual tensor geometry and the host-selected workers before capture."""
+        if not args:
+            raise ValueError("prepare requires the actual operation tensors")
+        # Request extents distinguish host preparation calls only. The C++
+        # device key contains fixed layout plus actual selected workers, not rows.
+        geometry = tuple(
+            (value.dtype, tuple(value.shape), tuple(value.stride()))
+            if isinstance(value, torch.Tensor) else value
+            for value in args
+        )
+        alias = operation == 0 and args[0].data_ptr() == args[3].data_ptr()
+        key = (operation, dtype, geometry, alias)
+        if key not in self._prepared:
+            prepare = (
+                self._library.prepare_position_quant if operation in (0, 1)
+                else self._library.prepare_cache_scatter if operation == 2
+                else self._library.prepare_rope_cache_gather
+            )
+            with torch.npu.device(self.device):
+                prepare(*args)
+            self._prepared.add(key)
+
+    def precompile(self, **configuration):
+        """Compile a supplied actual layout/worker plan without launching."""
+        with torch.npu.device(self.device):
+            self._library.precompile_position_quant(**configuration)
+
+    def _enqueue(self, args, fn, operation=0, dtype=0):
+        self.prepare(*args, operation=operation, dtype=dtype)
         record_inputs(self, args, torch.npu.current_stream(self.device))
         fn(*args)
 
@@ -56,8 +98,8 @@ class PositionQuant(NativeOperator):
         if out is None:
             rows = positions.numel()
             out = RopeTables(
-                cos_cache.new_empty((rows, 32)),
-                sin_cache.new_empty((rows, 32)),
+                cos_cache.new_empty((rows, cos_cache.shape[1])),
+                sin_cache.new_empty((rows, sin_cache.shape[1])),
                 positions.new_empty(rows, dtype=torch.int32),
                 torch.empty_like(positions) if slots is not None else None,
             )
@@ -66,6 +108,7 @@ class PositionQuant(NativeOperator):
         self._enqueue(
             (cos_cache, sin_cache, positions, slots, *out),
             self._library.rope_cache_gather,
+            operation=3,
         )
         return out
 
@@ -78,6 +121,7 @@ class PositionQuant(NativeOperator):
         self._enqueue(
             (x, cos, sin, out, scale_out, self.tables, 1 if query else 2, False),
             self._run,
+            operation=1,
         )
         return out, scale_out
 
@@ -89,10 +133,17 @@ class PositionQuant(NativeOperator):
 
     def scatter_bf16(self, values, slots, cache):
         self._check(values, torch.bfloat16, name="values")
-        self._enqueue((values, None, slots, cache, None), self._scatter)
+        self._enqueue(
+            (values, None, slots, cache, None), self._scatter, operation=2, dtype=1
+        )
         return cache
 
     def scatter_index(self, codes, scales, slots, key_cache, scale_cache):
         self._check(codes, torch.int8, name="codes")
-        self._enqueue((codes, scales, slots, key_cache, scale_cache), self._scatter)
+        self._enqueue(
+            (codes, scales, slots, key_cache, scale_cache),
+            self._scatter,
+            operation=2,
+            dtype=0,
+        )
         return key_cache

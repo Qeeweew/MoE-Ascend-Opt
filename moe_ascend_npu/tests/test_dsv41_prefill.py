@@ -2,7 +2,7 @@
 
 CPU: python -m unittest discover -s moe_ascend_npu/tests -p test_dsv41_prefill.py
 NPU: additionally set MOE_DSV41_TEST_NPU=1, MOE_DSV41_910B=1 and map one card.
-AscendFlow operators use JIT; native components must be built before device tests.
+Build native host components first; DeepJIT prepares device entries before Graph capture.
 HTTP: --server-url http://127.0.0.1:31087 --report <result.json>
 Use --server-policy baseline to check a server with CED disabled.
 """
@@ -208,7 +208,6 @@ class CEDNPU(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         torch.npu.synchronize()
-        cls.backend.runtime.close()
 
     def test_tp_prefill_padding_has_private_state(self):
         from sglang.srt.layers.dp_attention import DpPaddingMode

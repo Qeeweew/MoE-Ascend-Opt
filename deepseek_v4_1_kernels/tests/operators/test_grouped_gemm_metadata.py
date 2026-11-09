@@ -8,24 +8,11 @@ import json
 import numpy as np
 
 
-def reference(ends, capacity):
-    ends = np.asarray(ends, dtype=np.int64)
-    result = np.zeros((len(ends) + 1, 4), dtype=np.int64)
-    result[0, 3] = 1
-    counts = np.diff(np.r_[np.int64(0), ends])
-    if np.any(counts < 0) or np.any(ends > capacity):
-        result[0, 2] = 1
-    else:
-        ids = np.flatnonzero(counts)
-        result[0, :2] = len(ids), ends[-1]
-        result[1 : len(ids) + 1, 0] = ids
-        result[1 : len(ids) + 1, 1] = ends[ids] - counts[ids]
-        result[1 : len(ids) + 1, 2] = counts[ids]
-    return result.ravel()
+from deepseek_v4_1_kernels.tests.references.grouped_metadata import reference
 
 
 def run(args):
-    from ascendflow.device import health_snapshot
+    from deepseek_v4_1_kernels.runtime.health import health_snapshot
 
     args.output.mkdir(parents=True, exist_ok=False)
     before = health_snapshot(args.physical, args.output)

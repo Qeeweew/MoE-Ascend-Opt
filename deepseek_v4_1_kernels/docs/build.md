@@ -1,158 +1,133 @@
-# CMake、Torch-NPU 扩展与离线产物
+# CMake host 扩展与 DeepJIT device 构建
 
-Ascend C 算子由 CMake 增量编译，直接链接为一个 Torch-NPU 扩展：
-`build/native/libdsv41_kernels.so`。Python 通过 `torch.ops.dsv41` 传 Tensor 和标量；
-不使用项目内 ctypes、裸 tensor 地址或函数地址表。import、forward 和 Graph replay 均不编译。
+CMake 构建一个 C++20 Torch-NPU 扩展 `libdsv41_kernels.so`，负责张量合同、
+host tiling、当前 stream 和已有 AICPU metadata。AICore 算子的编译、缓存与加载
+统一交给固定版本 DeepJIT；device 默认裸 Ascend C API，C++ 用于模板与 constexpr 等代码组织。
+生产路径不依赖 AscendFlow、xDSL 或 Z3。
+详细代码标准见 [native/CONVENTIONS.md](../native/CONVENTIONS.md)。
 
-## 构建
+## 构建与提前准备
 
-使用 CANN 的 `find_package(ASC)` 与 `ascendc_library(... STATIC ...)` 管理设备目标，
-再链接到 Torch-NPU 扩展；不维护单独的 bisheng 命令或运行库清单。参考 CANN 9.1 的
-`ascendc_kernel_cmake`、CATLASS 和 vllm-ascend 的同类目标组织。
-
-环境需要 CMake ≥3.22、C++17、Torch/Torch-NPU、CANN 9.1，以及 libnuma 开发库。
-910B 使用 `dav-2201`。
+环境需要 GCC/G++13、CMake≥3.22、Torch/Torch-NPU、CANN9.1 和 libnuma 开发库。
+项目的构建器显式选择 `g++-13`，不更改系统默认 GCC。
 
 ```bash
 source /usr/local/Ascend/cann-9.1.0/set_env.sh
 python -m deepseek_v4_1_kernels.build --jobs 2
 
-# 更新组件；CMake 同时重建受头文件变化影响的已选组件。
-python -m deepseek_v4_1_kernels.build --components position_quant
+# 同一目录增量加入组件；组件名来自 native/components.json。
+python -m deepseek_v4_1_kernels.build --components elementwise attention
+
+# 独立产物并提前编译该组件的全部有限 device 变体。
+python -m deepseek_v4_1_kernels.build --components quant_grouped_gemm \
+  --output deepseek_v4_1_kernels/build/quant-gmm-check --jobs 2 \
+  --precompile-device --physical 7 --precompile-config runs/<task>/geometry.json
 ```
 
-构建入口只负责调用 CMake、加锁和发布，不再自行编译或链接对象。也可以直接使用 CMake：
+`--components` 与该构建目录此前选中的组件取并集。`--jobs` 限制 host 构建并行度；
+显式 device 预编译逐个准备登记的有限入口，不按输入尺寸生成笛卡尔积。
+需要稳定几何的组件通过 `--precompile-config path/to/geometry.json` 指定实际配置。
+JSON 将组件名映射到具名参数对象的列表，例如：
 
-```bash
-cmake -S deepseek_v4_1_kernels -B deepseek_v4_1_kernels/build/cmake \
-  -DPython3_EXECUTABLE="$(command -v python)" \
-  -DCANN_ROOT=/usr/local/Ascend/cann-9.1.0
-cmake --build deepseek_v4_1_kernels/build/cmake --parallel 2
+```json
+{
+  "quant_grouped_gemm": [{
+    "k": 5120, "n": 576, "experts": 384,
+    "block_m": 16, "encoding": "mxfp4", "workers": 0
+  }]
+}
 ```
 
-直接 CMake 构建的库供独立测试使用；部署用前一入口发布不可覆盖的版本和原子 symlink。
-`DSV41_NATIVE_DIR` 指定扩展目录，默认 `build/native`。Torch 注册是进程全局的：一个进程
-只加载一个扩展版本，发布更新在新进程生效；旧进程与已捕获 Graph 继续保留原版本。
-编译、链接或源码一致性检查失败时，保持原发布。历史版本不自动删除。
-升级CANN或Torch工具链后使用`--force`完整重建。
+这些是调用者实际使用的配置示例，不是输入尺寸限制或预展开表。参数名对应该版本的
+`precompile_<component>` Torch schema；每个对象只准备这一组参数，不交叉展开列表。
+所有所选组件的必需参数在开始准备前一起检查，缺失实际几何时明确报错；不猜模型尺寸。
+无几何参数的组件仍可省略配置。通过算子 `bind/prepare` 提供真实输入同样会提前准备
+实际入口，无需另写配置文件。
+Host使用共用Torch/DeepJIT预编译头，减少重复解析；device和AICPU不使用该PCH。
+`--physical` 将指定物理卡映射到逻辑0。编译/加载需要可用的 NPU 上下文，不能将
+`compile_without_load()` 描述为无设备编译。
 
-扩展直接链接 Engram、QLI、RoPE/quant/cache scatter、Compressor、
-Router、CED、FP8 解码、DSpark schedule 与 MXFP4 prefill。
-流式 MXFP4 MoE 的整专家提交在扩展内部，直接调用链接的 kernel。
-draft attention 直接读取分页 KV；已移除独立 GM draft-window gather。
-统一 native ABI 为 15；resident MoE 由 Python 组合原有算子，
-SwiGLU 使用工具链 JIT 与预绑定调用。
-MoE gather/combine 支持紧凑本地专家激活容量，inverse 仍覆盖
-全部原始路由槽；Engram history 使用紧凑 `[slots,3]` INT32。
-旧库须重新构建，不能与新 Python 接口混用。
-通用路由组件为 `moe_routes`，Python 接口为 `MoERoutes`；GroupList 转紧凑表的
-组件与 Torch 算子统一名为 `grouped_gemm_metadata`，两者都不限定权重量化格式。
+未显式预编译时，算子构造或 `bind()` 可以准备所需入口。捕获前必须完成准备与预热；
+热循环和 Graph replay 只使用已有 handle，不编译、不解析源码、不算 hash 或查磁盘。
+冷入口在捕获中被明确拒绝。每次 launch 读取当前 stream，workspace 按调用合同隔离。
 
-每个算子目录包含 `binding.cpp` 和一个 `<op>.asc`（量化 GEMM 保留
-`grouped_gemm.asc` 单文件）；只有实际共享的辅助代码放 `native/common/`。
-C++ 从 Tensor 提取 shape、dtype、stride，执行校验和 launch 选择。
-Python 保留调用适配、checkpoint/CPU 元数据加载和显式输出容器；不传裸地址或 tiling 结构。
+预编译缓存的独立验收可使用 `tests.integration.test_native_precompiled --trace-commands`：
+进程级 `execve` 跟踪覆盖 C++ DeepJIT，拒绝实际编译/链接；Python audit 单独阻止 AF 等
+导入。冷进程仍查询 Bisheng/linker 版本以校验缓存身份，允许版本探测不代表可以移除工具链。
 
-量化 grouped GEMM 仍使用普通 `torch.ops.dsv41.quant_gmm`，Python 复用 stream/BM
-对应的 workspace。resident MoE 由 Python 提交 gather、预绑定的两次 GEMM 与
-SwiGLU、combine；PyTorch 负责 Graph 捕获/replay。
-BM/BN 均由 CMake 宏固定，共9个编译单元；UB/L1/L0 地址图由这两个参数编译期确定。
-设备模板只保留 `WeightEncoding`，默认共18个 mixed kernel，分别裁剪 INT4+FP16 scale
-与 MXFP4+UINT8 scale 的解码分支。K/N、存储/发布 K panel 使用运行时标量；
-路由只接受紧凑 metadata。Cube K 与解码块容量由 BM/BN 编译期确定，
-两格式共用，最后不足一块的 K/行数单独处理。UB 解码始终双缓冲，
-输出容量按 BM/BN 编译期固定；超出容量的 panel 分块输出，不运行时切成单槽。
-循环计数与调度下标使用32位整数和普通除法/取余，GM 地址偏移使用64位。
-同一个 `grouped_gemm.asc` 按9个合法 BM/BN 组合并行编译，再静态链接进统一扩展。
-一次离线构建支持所有合法 K/N，无 shape 白名单、逐几何插件或 JIT。
-`--cce-auto-sync=off` 只用于该 kernel，流水同步在源文件显式维护。
+`grouped_gemm_metadata` 的 AICPU 路径保留 CANN AOT 构建：当前 DeepJIT 的
+AICPU bootstrap 未通过此环境资格，不能用它替代已经验证的路径。
 
-## AscendFlow
+## 不可覆盖发布与增量缓存
 
-全部 AscendFlow 算子直接使用工具链的 `@jit` 与 `bind`，
-项目不再保留另一套 C++ AF 桥接、metadata 校验或 workspace 管理。
-算子在构造时准备JIT；W8A8在`bind()`取得M/N/K后准备。
-`ops`只提供这一套接口，不接受库路径，不从metadata反推构造参数。
-AscendFlow是独立Git仓库，不随主仓库复制或提交。
-对应AscendFlow提交为`f2a0b13`，包含INT8、FIX直转FP16、混合FMA、精确GM前缀DMA及同容量workspace复用。
-此前编译器审计已删除未使用的列广播FMA实验。
-同步求解、事件容量和300秒上限保持原合同，逐项依据见[INT8合同](../../AscendFlow/docs/operators/int8-gemm.md)。
+构建器校验所选 host/device 源及头依赖，成功后原子发布：
 
-```bash
-python -m venv --system-site-packages deepseek_v4_1_kernels/.venv
-deepseek_v4_1_kernels/.venv/bin/pip install xdsl==0.73.0 z3-solver==4.15.4.0
-deepseek_v4_1_kernels/.venv/bin/pip install --no-deps -e ./AscendFlow
+- `versions/<release>/libdsv41_kernels.so` 与 manifest：host ABI及库身份、选中组件、源快照与工具链签名；release包含完整源身份，重复构建不改写历史manifest。
+- `sources/<bundle>/`：稳定的 device 源、私有头、必要第三方代码；不会覆盖已加载版本。
+- `jit-cache/`：DeepJIT 原子缓存入口，每个逻辑入口及有限选项单独跟踪源码/头依赖。
 
-deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.build \
-  --backend ascendflow --jobs 2
-```
+纯 device 实现变化可复用 host 二进制，发布新的源快照。host ABI、binding 或
+host tiling 变化仍由 CMake 追踪并重编。失败保留原发布；历史产物不自动删除。
+构建目录另存实际host库对应的内容账本，独立于已发布manifest。
+源码/头内容变化却保留旧mtime时强制clean，防止copy2或分支恢复漏编；账本缺失、
+上次构建中断或库被外部CMake改写时也先clean。正常新mtime修改仍按CMake增量。
+这解决了仅对源码计算hash、却将旧object发布为新源码版本的问题；纯device `.asc`
+及文档变化不触发host clean。未验证的既有构建目录首次会完整重建。
+版本manifest先于库别名发布；显式预编译按manifest中的不可覆盖库路径工作。
+SDK和第三方内容纳入签名，项目 include 由 DeepJIT 递归跟踪。
+修改一个私有头会使依赖它的入口重新编译。实际稳定几何或 persistent worker 计划
+变化时按需生成对应入口，live 行数和路由变化不编译。
+升级 CANN/Torch 工具链后用 `--force` 重建并重新验收。
 
-模型尺寸集中在 `config.py`，作为显式 constexpr 传入 DSL；kernel 不重复硬编码
-5120/20480。Engram gate 从输入取得维度并检查 UB 预算。页大小、压缩格式的 8×1024 tile、
-Cube tile 属于算法与存储合同。
+源快照在rename发布前复核复制结果、生成的身份头、文件清单和bundle元数据；
+已存在的同名快照也接受同样复核，拒绝残缺或额外混入的文件。复制期间源文件变化
+会使本次构建失败并清理临时目录，保留原库和manifest。
+加载时按DeepJIT实际SDK选择顺序，核对所选SDK头文件内容与发布签名，之后才注册
+Torch扩展；首次创建device runtime还会拒绝配置后切换SDK根目录。
+这些检查只在构建/冷加载发生；运行中应保持SDK文件与环境稳定，不逐次检查热调用。
+
+测试通过 `DSV41_NATIVE_DIR=/path/to/versions/<release>` 选择固定版本。
+Torch 注册为进程全局；同一进程只加载一版扩展。切换版本使用新进程，已有 Graph
+继续持有旧 handle 和稳定地址。不要重编覆盖被进程加载的库。
+直接 CMake 可检查 host 链接；可运行的发布包应通过构建器生成 manifest 与源快照。
+
+## 代码和变体边界
 
 | 位置 | 职责 |
 |---|---|
-| `native/<op>/` | 算子的 Ascend C、C++ Torch binding、tiling 与私有 launch 声明 |
-| `native/common/` | 设备/ND/别名检查、stream 记录、扩展 ABI |
-| `native/host_memory/` | 注册主机内存与 NUMA 所有权 |
-| `ascendflow_ops/` | 直接声明`@jit`的DSL与流水线 |
-| `builders/` | 离线构建与原子发布 |
-| `ops/` | 张量接口、输出/工作区分配及算子组合 |
-| 包内 `patches/dsv41_*.py` | SGLang 调用适配 |
+| `native/<op>/binding.cpp` | 张量/别名合同、host tiling、stream与launch |
+| `native/<op>/launch.cpp` | 同一份有限入口登记、准备与热调用 |
+| `native/<op>/*.asc`及私有头 | 实际 runtime extent、资源布局、流水、同步和排空 |
+| `native/common/` | 共享纯算术/格式/架构合同与host支持；没有公共同步策略 |
+| `builders/` | CMake host/AICPU构建、源快照与原子发布 |
+| `runtime/` | DeepJIT配置、加载、提前准备与稳定资源 |
+| `ops/` | 公共张量接口、workspace、预绑定调用与组合 |
 
-构造和绑定在Graph捕获前完成。热循环只调用预绑定callable；同一callable跟随
-Torch当前stream，保持输入、输出与workspace地址稳定：
+bind 时稳定的几何/stride/tile 配置可按实际使用进入 DeepJIT key并用constexpr实现；
+编译数量和并发有界，不预展开尺寸组合。live行数/长度、路由、page内容保留运行时。
+persistent worker数由prepare查询确定并用于constexpr，launch grid与该计划一致。
+Cube Copy/MMAD/Fixpipe 的边界使用实际 extent，具体参数分类见统一规范。
+device 默认裸 C API；不增加 `Await` / `Signal` 等指令同义词包装。
+CATLASS 仅在简化实际 Cube 段且保持资源/事件单一所有权时局部使用。
+遵循[统一规范](../native/CONVENTIONS.md)。
 
-```python
-from deepseek_v4_1_kernels.ops import RMSNorm, W8A8Group
-
-norm = RMSNorm(dimension=5120)  # JIT与磁盘缓存
-run_norm = norm.bind(x_bf16, gamma_bf16, out=y_bf16)
-
-linear = W8A8Group(group_size=256, weight_layout="NZ")
-run_linear = linear.bind(x_bf16, weight_int8_nz, scales_fp16, out=output_bf16)
-run_norm()
-run_linear()  # 在将要捕获的stream上预热
-# 后续eager热循环与Graph捕获均调用run_norm / run_linear。
-```
-
-`ASCENDFLOW_CACHE_DIR`设置JIT缓存目录。源码及inline helper、constexpr、编译器、
-CANN与设备资源参与身份；并发构建加锁，版本目录不可覆盖，成功后原子发布。
-进程内命中不再访问磁盘或编译，`.bind()`返回的调用不再推导shape或查JIT缓存。
-Graph捕获期间拒绝新的特化；先在捕获外准备并预热。关闭runtime后不能复用其绑定。
-
-显式离线测试使用工具链的`load_kernel(library, entry).bind(...)`。离线加载不需要导入
-xDSL/Z3，普通launch不等待设备；跨stream的producer就绪由调用方负责。
-所有路径复用工具链的dtype、ND/NZ、shape、disjoint校验、host queue提交顺序、
-allocator记录与按stream/runtime尺寸隔离的arena。
-完整接口见 [AscendFlow runtime](../../AscendFlow/docs/guide/runtime.md)。
-
-离线`build_file`直接读取同一JIT定义，继续同一条编译链。
-DSL 算法与 inline helper 均放在本项目的 `ascendflow_ops/`；不从工具链 examples 导入。
-AscendFlow 的源码和 benchmark 同样不导入本项目，依赖方向保持为项目调用工具链。
-
-HostBuffer 的 mmap/ACL 分配、NUMA VMA 策略、注册、设备映射和释放由 C++ 所有。
-Tensor/view 共享所有权，DMA 退休后才解除注册；MoE staging 仍保持压缩格式和有界环形缓冲。
-
-AF metadata 继续校验 dtype、ND/NZ、shape、runtime 参数和 disjoint 合同。
-Attention 的 B/T、页池和页表容量均为 runtime 维度；head/tile 几何与单请求
-window reuse 策略为 constexpr。mHC、elementwise、projection 和 W8A8 的 M
-同样为 runtime 维度，不逐 batch 重编。
+quant_grouped_gemm 保留有调度/存储差异的有限 BM/BN 计划与编码；实际 K/N、expert 数和
+worker 计划按绑定进入编译配置，只准备真实使用的配置。有限 tile/encoding 组合数不等于
+所有稳定几何的 JIT 产物总数，不能继续用历史 18/27 项作为当前总入口数。
+可选 `--enable-mxfp4-fp16-scales` 仅增加参考编码。其他组件入口和资源预算见各自 README，
+参数整改、代码审查与验收状态分别记录。
 
 ## 验证
 
 ```bash
-deepseek_v4_1_kernels/.venv/bin/python -m pytest deepseek_v4_1_kernels/tests/unit -q
-bash scripts/serve_dsv41_cpu_offload.sh --check-only
+DSV41_NATIVE_DIR=/path/to/published/build/versions/<release> \
+  python -m pytest deepseek_v4_1_kernels/tests/unit -q
+python scripts/prepare_dsv41.py --output /path/to/published/build --check-only
 ```
 
-单元测试验证 CMake 增量编译、头依赖重建、失败保留原发布、共享 runtime 生命周期。
-启动预检检查扩展、AF metadata、CPU 压缩布局与 pinned memory，不加载模型。
-设备数值与 eager/Graph 验证见[测试入口](../tests/README.md)。原始日志与产物保留在忽略的
-`runs/`、`build/` 中，不提交；HTTP 性能验收范围见[算子状态](../OPERATOR_STATUS.md)。
-
-当前数值与 Graph 验收结论见[算子状态](../OPERATOR_STATUS.md)，量化 grouped GEMM
-的固定双缓冲、编译实例数与性能口径见[原生合同](quant_grouped_gemm.md)。
-原生 GEMM 只接受紧凑 metadata；GroupList 仍由独立 AscendFlow 参考接口及
-`grouped_gemm_metadata` 转换组件验收，不是原生 GEMM 的可选路由格式。
+`--check-only` 只读检查发布清单，不创建 DeepJIT runtime 或初始化 NPU。
+数值与 Graph 按[测试入口](../tests/README.md)显式绑定物理卡；性能须对最终固定版本
+做成对 A/B，统一用普通 msprof 的 kernel `Task Duration(us)` 与任务 PMU/roofline。
+不使用 msprof op 或 Event/Graph 区间代替 kernel time。编译通过、数值通过与性能通过分别记录。
+构建、测试产物分目录，原始 JSON/CSV/trace 放忽略的 `runs/`。
+单算子资格不能替代全模型质量、跨 batch 一致性或端到端验收。

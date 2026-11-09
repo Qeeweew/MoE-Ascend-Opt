@@ -23,8 +23,6 @@ class DSV41AttentionBackend(AttentionBackend):
     needs_cpu_seq_lens = False
 
     def __init__(self, runner):
-        from ascendflow.runtime.torch import default_runtime
-
         from deepseek_v4_1_kernels.ops import PositionQuant
 
         self.config = runner.model_config.hf_config
@@ -36,14 +34,15 @@ class DSV41AttentionBackend(AttentionBackend):
         if self.device.index is None:
             self.device = torch.device("npu", torch.npu.current_device())
         self.data_type = self.kv_cache_dtype = torch.bfloat16
-        self.runtime = default_runtime()
         self.position = PositionQuant(device=self.device)
         self.context_len = runner.model_config.context_len
         # The request pool includes speculative/overlap lanes after the user
         # context limit. QLI must also see their final page: a six-row verify
         # can cross the limit even when the accepted output is within it.
-        token_table = getattr(self.req_pool, 'req_to_token', None)
-        table_capacity = self.context_len if token_table is None else token_table.shape[1]
+        token_table = getattr(self.req_pool, "req_to_token", None)
+        table_capacity = (
+            self.context_len if token_table is None else token_table.shape[1]
+        )
         self.max_seq = ((table_capacity + 127) // 128) * 128
         self.page_columns = torch.arange(0, self.max_seq, 128, device=self.device)
         args = runner.server_args
@@ -131,10 +130,9 @@ class DSV41AttentionBackend(AttentionBackend):
         window_reuse = batch == 1
         if window_reuse not in self.operators:
             self.operators[window_reuse] = SimpleNamespace(
-                swa=WindowAttention(self.runtime, heads=self.local_heads),
+                swa=WindowAttention(heads=self.local_heads),
                 sparse={
                     r: SparseAttention(
-                        self.runtime,
                         ratio=r,
                         window_reuse=window_reuse,
                         heads=self.local_heads,
@@ -360,9 +358,7 @@ class DSV41AttentionBackend(AttentionBackend):
             )
             floors_cpu.extend([0] * (batch - len(floors_cpu)))
             main_prefix.extend([0] * (batch - len(main_prefix)))
-            floors = torch.tensor(
-                floors_cpu, dtype=torch.int64, device=self.device
-            )
+            floors = torch.tensor(floors_cpu, dtype=torch.int64, device=self.device)
             self.request_window.prepare(meta, counts=counts, floors=floors)
             source_counts = [
                 int(length) - prefix for length, prefix in zip(lengths, main_prefix)
@@ -473,7 +469,9 @@ class DSV41AttentionBackend(AttentionBackend):
         meta.compressed_table.copy_((full_pages // 128).int())
         if self.request_window is None:
             meta.table.copy_(
-                (self.pool.translate_loc_from_full_to_swa(full_pages.long()) // 128).int()
+                (
+                    self.pool.translate_loc_from_full_to_swa(full_pages.long()) // 128
+                ).int()
             )
         meta.full_slots.masked_fill_(~live, -1)
         if self.request_window is None:
@@ -564,9 +562,7 @@ class DSV41AttentionBackend(AttentionBackend):
         }
         self.tail_forward_metadata = tail
         if self.request_window is not None:
-            floors = list(
-                getattr(fb, "_dsv41_swa_floor", None) or [0] * fb.batch_size
-            )
+            floors = list(getattr(fb, "_dsv41_swa_floor", None) or [0] * fb.batch_size)
             floors.extend([0] * (full.batch - len(floors)))
             floor = torch.maximum(
                 torch.tensor(floors, device=self.device),

@@ -17,7 +17,7 @@ SGLang，不修改 SGLang 或 sgl-kernel-npu 源码。
 
 - 主模型和 draft 的原 FP8 dense 投影、shared experts 默认使用 INT8 W8A8 G256，
   加载时量化并预折叠权重 scale。普通投影使用 NZ，batched `wo_a` 保留 ND；
-  算子输入/输出为 BF16。G256量化和GEMM统一使用AF，权重加载、prefill/decode、
+  算子输入/输出为 BF16。G256量化和GEMM统一使用提前编译的 Ascend C，权重加载、prefill/decode、
   eager/Graph使用同一量化实现，无量化后端选择开关。
   量化保留FP16 scale和FP32 RNE，按INT8硬件饱和到`[-128,127]`，不额外排除−128。
 - 主 attention、SWA、C1/C2 KV 为 BF16；Indexer K cache 为 INT8。
@@ -26,8 +26,8 @@ SGLang，不修改 SGLang 或 sgl-kernel-npu 源码。
   CPU × group-32 INT8 激活，CPU 内部完成 FP32 规约；大行数 prefill 使用 NPU
   流式 MXFP4 → BF16。shared experts 独立放 NPU。
 - CPU NUMA TP 与模型 TP 独立：默认四个 NUMA 节点，每节点20个计算 worker。
-- 两个入口共享 mHC 融合、W8A8、AscendFlow C++ launch、WAR stream 同步和
-  allocator 设置。`TASK_QUEUE_ENABLE=0` 让 Torch 与直接 ACL launch 保持提交顺序。
+- 两个入口共享 mHC 融合、W8A8、原生 Torch-NPU 扩展和 allocator 设置。
+  `TASK_QUEUE_ENABLE=0` 保持现有 Torch 与 ACL 提交顺序。
 - 单卡默认开启 CED、encoder SWA bounded replay、Radix、DSpark 和 target/draft
   NPU Graph。CED 按最后 KV source 确定切点，晚层仅保留 prompt 尾部140个 query；
   更早的 chunk 只留一个占位 query，不写 target SWA ring。
@@ -43,11 +43,16 @@ SGLang，不修改 SGLang 或 sgl-kernel-npu 源码。
   自定义 dense embedding / 位置替换沿绝对请求坐标重建，保留上游缓存隔离规则：
   dense embedding 要求关闭 Radix，位置替换不匹配或插入前缀缓存。
 
-Draft/shared 的数值与接受率复验见 [W8A8 验收](../deepseek_v4_1_kernels/docs/w8a8.md#draft-与-shared-的-g256-复验)。
+本轮Ascend C/DeepJIT重构的独立数值、Graph与真实HEAD性能A/B见
+[重构验收](../deepseek_v4_1_kernels/docs/native_refactor_validation.md)。八卡默认脚本已通过
+target/draft Graph1..8、16个短请求、八路4096-token prefill及3840-token缓存前缀重放，
+输出logprob均有限；任务质量、跨batch一致性与完整encoder replay仍未验收。
+此前AF版本的服务性能和接受率不能替代当前版本的对应验收。
 
 ## 安装与构建
 
-服务 Python 环境需要 Torch-NPU、SGLang、CANN 9.1、本地 AscendFlow、xDSL 和 Z3。
+服务 Python 环境需要 Torch-NPU、SGLang、CANN 9.1、G++13与已构建的 native host 扩展。
+生产调用不需要 AscendFlow、xDSL 或 Z3。
 下例使用脚本默认的虚拟环境；显式覆盖 `DSV41_PYTHON` 时须在对应环境安装。
 
 ```bash
@@ -55,7 +60,6 @@ source /usr/local/Ascend/cann-9.1.0/set_env.sh
 DSV41_PYTHON=deepseek_v4_1_kernels/.venv/bin/python
 "$DSV41_PYTHON" -m pip install -e moe_ascend_npu/
 "$DSV41_PYTHON" -m moe_ascend_npu._install_pth install
-"$DSV41_PYTHON" -m pip install --no-deps -e ./AscendFlow
 
 # CPU 扩展：服务停止时构建，避免覆盖已加载的库。
 (cd Int8-gemm && MAX_JOBS=2 ../deepseek_v4_1_kernels/.venv/bin/python setup.py build \
@@ -66,8 +70,24 @@ DSV41_PYTHON=deepseek_v4_1_kernels/.venv/bin/python
   --output deepseek_v4_1_kernels/build/native --jobs 2
 ```
 
-AscendFlow 使用工具链 JIT，在 Graph 捕获前预热；无需为启动服务显式离线编译
-AscendFlow 算子。native 库 ABI 变化后需重建，不能沿用旧二进制。
+Host与暂留AICPU在启动前显式构建；AICore通过DeepJIT按实际绑定几何准备，首次
+加载权重或warmup可以产生缓存miss。Graph捕获前完成准备和预热，捕获与replay不编译。
+`DSV41_JIT_CACHE_DIR`固定device缓存位置并在八个rank间共享；冷准备仍需要CANN编译器。
+native源码或ABI变化后重建并发布新的不可覆盖源快照，不能沿用缺少组件的旧二进制。
+
+八卡默认入口的HTTP冒烟可重复执行如下，服务另开终端启动，保持Graph、CED与DSpark：
+
+```bash
+deepseek_v4_1_kernels/.venv/bin/python scripts/smoke_dsv41_8npu.py \
+  --startup-timeout 7200 \
+  --output runs/dsv41_8npu/http_smoke.json
+```
+
+用例检查八个DP rank的短请求、4096-token prefill、缓存前缀replay和有限logprob；
+仅用于独立测试服务，会显式flush该服务的缓存，不代表任务质量或跨batch一致性验收。
+首次冷缓存启动会准备 target/draft 各 Graph 的绑定几何，可能超过默认30分钟等待；
+上面的等待上限为2小时，同配置已有缓存时直接加载。编译边界见
+[请求 batch 与 JIT](../deepseek_v4_1_kernels/docs/deepjit_integration.md#请求-batch-与当前编译边界)。
 
 ## 启动与配置
 
@@ -84,7 +104,7 @@ MOE_DSV41_NPU_PREFILL=0 ASCEND_RT_VISIBLE_DEVICES=0 \
   bash scripts/serve_dsv41_cpu_offload.sh
 ```
 
-`--check-only` 检查实际使用的库、ABI、JIT 依赖、CPU packed export 与 pinned memory，
+`--check-only` 检查实际使用的库、ABI、原生算子注册、CPU packed export 与 pinned memory，
 不加载模型。`ASCEND_RT_VISIBLE_DEVICES` 必须显式包含一张物理卡；逻辑 `npu:0`
 指这张卡。脚本强制 CPU 专家模式，避免继承八卡配置的 resident experts 开关。
 
@@ -105,13 +125,14 @@ MOE_DSV41_NPU_PREFILL=0 ASCEND_RT_VISIBLE_DEVICES=0 \
 | `DSV41_NPU_PREFILL_TRANSFER_SLOTS` | `8`，全模型共享的压缩权重传输 ring |
 | `DSV41_NPU_PREFILL_NUMA_NODE` | `auto`，按物理 NPU 拓扑放置 pinned 页 |
 | `DSV41_NATIVE_DIR` | `deepseek_v4_1_kernels/build/native`；启动时固定到不可变版本 |
+| `DSV41_JIT_CACHE_DIR` | 发布目录外的 `jit-cache`；实际几何按需准备，八rank共享缓存 |
 | `DSV41_PYTHON` | `deepseek_v4_1_kernels/.venv/bin/python` |
 | `DSV41_MODEL_PATH` | `/mnt/models/DeepSeek-V4.1-Flash-1017` |
 | `DSV41_PORT` | `31086` |
 | `TASK_QUEUE_ENABLE` | `0` |
 | `MOE_DSV41_W8A8` | `1`；主模型、draft dense 与 shared experts 使用 G256；设 `0` 全部使用 BF16 |
 | `MOE_DSV41_DRAFT_W8A8` / `MOE_DSV41_SHARED_W8A8` | `1` / `1`；分别设 `0` 可恢复 draft dense / shared 的 BF16 对照，主模型 dense 保持原设置 |
-| `DSV41_WATCHDOG_TIMEOUT` / `SGLANG_WARMUP_TIMEOUT` | `1800` / `1800` 秒，为首次 JIT 编译预留时间 |
+| `DSV41_WATCHDOG_TIMEOUT` / `SGLANG_WARMUP_TIMEOUT` | `1800` / `1800` 秒，供权重加载、预热和 Graph 捕获使用 |
 | `PYTORCH_NPU_ALLOC_CONF` | `expandable_segments:True,per_process_memory_fraction:0.94` |
 
 额外 SGLang 参数放在脚本末尾，覆盖标量默认值；`--max-running-requests` 覆盖也会

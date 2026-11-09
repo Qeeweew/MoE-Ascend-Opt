@@ -3,3 +3,4 @@ build/
 runs/
 .pytest_cache/
 .ruff_cache/
+fusion_result.json

@@ -14,19 +14,23 @@ class MoERoutes(NativeOperator):
     def __init__(self, *, device="npu:0"):
         super().__init__(device)
         self.library = load_library()
+    def bind_gather(self, x, routing, *, out, inverse):
+        from functools import partial
+        self.library.prepare_route_gather(x, routing.order, routing.metadata, out, inverse, routing.ids.shape[1])
+        return partial(self.gather, x, routing, out=out, inverse=inverse)
 
-    def bind_tile_plans(
-        self, metadata, capacity, n, configs, *, compact=True, split_m=0
-    ):
-        plans = torch.classes.dsv41.RouteTilePlans(
-            metadata,
-            capacity,
-            n,
-            [v for config in configs for v in config],
-            compact,
-            split_m,
-        )
-        return tuple(plans.views()), plans.prepare
+    def bind_combine(self, values, inverse, routing, *, out):
+        from functools import partial
+        self.library.prepare_route_combine(values, inverse, routing.ids, routing.weights, out)
+        return partial(self.combine, values, inverse, routing, out=out)
+
+    def bind_partition(self, routing, first, experts, *, out):
+        from functools import partial
+        if out.weights.data_ptr() != routing.weights.data_ptr():
+            raise ValueError("EP partition must retain global routing weights")
+        self.library.prepare_route_partition(routing.ids, routing.offsets, routing.order,
+            out.ids, out.counts, out.offsets, out.order, out.metadata, first)
+        return partial(self.partition, routing, first, experts, out=out)
 
     def partition(self, routing, first, experts, *, out=None):
         from deepseek_v4_1_kernels.ops.router import GroupedRouting

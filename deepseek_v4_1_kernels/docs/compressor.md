@@ -1,8 +1,9 @@
 # V4.1 projected C1/C2 compressor
 
 `ops.compressor.py` 和 `native/compressor/compressor.asc` 提供独立 projected epilogue，不依赖
-SGLang 注册，不执行 dense 投影、RoPE、Indexer 量化或 KV scatter。D 固定为本模型的 512，
-token 数、请求数、状态槽数量均为运行时参数；没有 batch 上限。
+SGLang 注册，不执行 dense 投影、RoPE、Indexer 量化或 KV scatter。本模型 D 为512；
+实际 width、state slots 和 worker 预算进入 JIT，
+请求 token/batch、CU、request IDs、accepted-prefix 和状态内容运行时变化；没有 batch 上限。
 
 当前状态：已实现并在 910B3 上完成独立数值与状态验证，未接入全模型。
 投影、cache 与后续算子链仍须由调用方串联。
@@ -36,11 +37,9 @@ vllm-ascend 参考目录 HEAD 为 `2581a69bcc16ee6af56e72985a15799bb5f61808`；�
 源码 hash 随验证摘要记录。SGLang 镜像源码树没有可用 Git 身份，以绝对来源路径和文件
 hash 记录，不能把镜像文件状态直接当作某个上游提交资格。
 
-AscendFlow 已能表达浮点 pooling/norm，但当前没有写 INT32/INT64 元数据的 DSL 原语，
-完整操作还需要持久状态发布与接受位置输出。本轮采用 Ascend C 完成这一整体接口，
-**没有修改编译器或在 emitter 注入未建模指令**。Ascend C 写法参考本地
-`reference/cann-source/asc-devkit-public-v9.1.0` 的 `DataCopyPad`、`ReduceSum`、
-`GlobalTensor/LocalTensor` 和 `TPipe` 事件接口。未使用跨核 barrier，不扩大事件资源。
+Ascend C 同时完成 pooling/norm、INT32/INT64 metadata 与持久状态提交。
+当前实现使用裸 C API、静态 UB 与显式事件；资源及每个 handoff 的所有权见
+[`native/compressor/README.md`](../native/compressor/README.md)。未使用跨核 barrier。
 
 ## Provisional 与 commit
 

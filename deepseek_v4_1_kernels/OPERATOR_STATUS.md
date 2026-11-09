@@ -1,36 +1,72 @@
 # V4.1 / 910B 算子交付清单
 
+本轮完成20组件的裸Ascend C/DeepJIT、动态请求extent、固定persistent预算和框架接入。
+完整候选34个设备程序通过，六组件补修后的8个复验程序通过；14组热运行/Graph跟踪
+确认0编译，八进程共享冷缓存实测1次编译。以HEAD `d65d613` 的实际AF/native实现
+进行普通msprof A/B，重点看真实M2048、32K KV及完整48/384专家bank；另补EP8完整宽度
+48专家/24576行、BM128/BM256的四项GMM两轮对照，全部在1%以内。小于10 μs的
+任务只保留数据。大规模基本满足无明显回退，小正差和decode残差逐项保留。
+八卡默认脚本已完成target/draft Graph1..8、16个短请求、八路4096-token prefill及
+一次前缀命中3840-token重放，输出logprob有限；任务质量与跨batch一致性仍未验收。
+最终产物、数值/Graph、性能及八卡默认启动的实时资格见
+[重构验收](docs/native_refactor_validation.md)与[性能汇总](docs/native_performance_summary.md)。
+下面的历史AOT/ABI资格不能自动替代当前证据。
+
+## 历史集成范围
+
+以下记录只说明指定旧产物的集成边界；本轮构建方式、最终产物及性能结论以上述重构验收为准。
+
+`native_migration_final_20261107` 的记录属于前一轮产物，不能作为本轮验收结论。
+ABI16统一基础版`3b1c5e4b…`已复现85个活跃设备入口的资格身份，通过646项CPU
+检查和15组串行设备/链路检查；最终发布仍等待W8A8 B4 Graph的超1%点收敛。
+项目自有QLI的Config/workspace已升级ABI17，旧ABI16资格仅覆盖对应冻结产物。
+新QLI已通过182项独立数值/Graph及原失败输入复验、12工作负载×eager/Graph×4context
+配对性能；24项均改善。命名清理后46个实际设备入口和host完整ELF逐项相同，
+不借用旧vendor版的资格。全20组件ABI17候选`df5fa39e…`已构建，实际85个默认设备入口
+完整ELF复现；QLI→attention六项、Compressor→QLI→attention二十二项、预编译运行十四项
+通过。新进程prepare含device加载193.095ms；prepare及运行跟踪均0次实际编译/链接。
+W8 B4超1%回退仍待解决，不能将该候选描述为全组件性能通过。
+量化grouped GEMM的18入口独立修订已通过：原容量/UB地址/Cube流水保留，AIV使用
+UB指针计算地址并在C++操作边界建立view；24工作负载×eager/Graph×4context最大
+配对中位差+0.493272%，52项CPU、768项小矩阵、18项scale、144项大stride和12组poison
+通过，四组Roofline含全输出FP64参考。初始化去重后资格见`runs/quant_aic_init_once_20261108/`；
+已合入ABI17候选，该独立结果不表示全组件或模型已验收。
+内容账本修复后的clean版`346fc74c…`运行时host节与基础版相同，85设备入口也已复现；
+被撤销的私有host object混用实验不作为性能归因或采用证据。
+
 本阶段交付独立算子、设备验证和串联资格，再进行 SGLang 全链路替换。
-AscendFlow 缺失能力暂用 Ascend C；小型通用编译器特性单独验证。
+生产路径正迁移为提前编译的 Ascend C；有限模板、独立数值与 Graph、匹配 A/B 和 PMU/roofline 逐项验收。
 下表记录实际证据；完整任务质量尚未验收，已通过的server路径另行标明。
+
+2026-11-07：实际使用的 attention、elementwise、mHC、projection、W8A8 已有原生实现，
+最终迁移资格见[迁移记录](docs/native_migration.md)。表中既有数值、server 与性能记录若未
+注明本轮版本，仍是历史 AF 版本证据；不得外推为迁移版本的验收。既有原生 grouped GEMM
+与 metadata 在本轮也纳入规范整改；旧 AF grouped / 单专家入口不属于本次迁移。
 
 | 项 | 实现与关键语义 | 当前验证 |
 |---|---|---|
-| INT8 QLI | 固定 arch22、ratio1/2、TopK512、candidate source/consumer | 单算子、空K、canary、Graph和主代理串联通过；[接口](docs/qli.md) |
-| BF16 C0/C1/C2 attention | AscendFlow；运行时 B/T、动态页表/物理池；直接读取真实 Q，window/compressed/sink联合softmax | 本轮90项动态shape比较、18项T8192比较、真实MQA verify Graph及跨prefill长度workspace复用通过；历史分页/1M局部索引资格见[接口](docs/ascendflow_ops.md) |
-| RMSNorm / clipped SwiGLU | AscendFlow；RMS FP32统计与rsqrt Newton修正、主eps1e-20；SwiGLU统一FP32倒数sigmoid、FP16/BF16存储特化、默认div、clamp10 | 94项BF16 elementwise、117项FP16、396项shared MLP比较通过，含更新Graph；原容差；D128索引串联通过；scratch按32B对齐；[带宽与PMU](docs/ascendflow_ops.md#swiglu默认div验收) |
+| INT8 QLI | 项目自有Ascend C C++/DeepJIT；ratio1/2、候选source/consumer；heads/depth/query-tile/top-k/mode按实际配置constexpr | 本轮182项独立数值/Graph及24项四context性能通过；统一库两条链路通过；[接口与PMU](docs/qli.md) |
+| BF16 C0/C1/C2 attention | Ascend C AOT；运行时 B/T、动态页表/物理池；直接读取真实 Q，window/compressed/sink联合softmax | 本轮原生最终版主代理722项及14项强边界通过，另有Draft/FP64/长窗资格；实际MQA verify Graph、workspace复用通过。部分prefill点保留0.x%正残差，严格逐点无回退未全部通过；[迁移记录](docs/native_migration.md) |
+| RMSNorm / clipped SwiGLU | Ascend C AOT；RMS FP32统计与rsqrt Newton修正、主eps1e-20；SwiGLU统一FP32倒数sigmoid、FP16/BF16存储特化、默认div、clamp10 | 本轮原生94项BF16 elementwise、117项FP16与更新Graph通过，保持原容差；统一库compiler-free与实际SGLang调用通过。性能、历史shared MLP证据及验收边界见[迁移记录](docs/native_migration.md) |
 | RoPE / Index quant / scatter | Ascend C；RoPE尾64维strided DMA/双缓冲/跨head trig广播；Q FP16 scale / K FP32 codes、重复slot last-wins | 原132数值组+22 cache gather组、新增56项tile/8K/32K/跨2GiB与Graph、真实SGLang两项串联通过；32K主RoPE27.79→1.73ms；重构前32K server已复测，见prefill记录；[接口](docs/position_quant.md) |
 | C1/C2 compressor | Ascend C ABI2；C2 FP32 pool→BF16 norm、even RoPE anchor、只提交accepted prefix | 主代理272项通过；[接口](docs/compressor.md) |
-| mHC pre/post/head | 全部AscendFlow：FP32向量/Cube投影、归并/RMS/20轮Sinkhorn、分块stats/post与post→下一combine/norm融合；可选M9..64 BM64；保留lag与BF16边界，无SyncAll | 独立算子313项、shared/router串联60项、真实0/20/39层、8K/32K统计采样及checkpoint状态机Graph通过；本次八卡16K单流、8/64并发和实际融合task验收通过。BM64逐行/混合Graph及八卡16K组合通过，默认关闭，M≥65原几何保持。性能按单算子含prefill验收，不再追加整模型TTFT统计；完整任务质量未验收；[接口](docs/mhc.md) |
+| mHC pre/post/head | Ascend C AOT：FP32向量/Cube投影、归并/RMS/20轮Sinkhorn、分块stats/post与post→下一combine/norm融合；可选M9..64 BM64；保留lag与BF16边界，无SyncAll | 本轮原生452项独立参考/Graph、真实0/20/39层及M0..32768通过；mean/post最后DMA/grid与slot credit调整分别补跑64项通过。实际SGLang状态机、head与Graph通过；部分mean/collapse及低样本点仍保留正残差，见[迁移记录](docs/native_migration.md) |
 | Engram host gather | Ascend C；主机E4M3/E8M0→命中行BF16 | 全编码、32项、实际2.06GiB/跨2GiB和Graph通过；[接口](docs/engram.md) |
 | Engram hash/history/gate | Ascend C；真实tokenizer/prime/multipliers、整数hash、accepted commit；history紧凑INT32 `[slots,3]`，native ABI4 | 本轮36项及真实SGLang checkpoint/hash/history/gate Graph通过；未重新验收全量host表加载 |
-| BF16 dense / grouped wo_a | AscendFlow；显式BF16/F32输出、wo_a直接读取checkpoint布局 | wo_a新增54项通过，含8K/32K Graph及零额外layout allocation；真实SGLang投影2项、32K server和跨块通过；同进程wo_a A/B吞吐提升9.6%；历史projection/shared576项和checkpoint投影/Norm120项；[接口](docs/projection.md) |
+| BF16 dense / grouped wo_a | Ascend C AOT；显式BF16/F32输出、wo_a直接读取checkpoint布局 | 本轮原生112组合、严格BF16点积误差预算、全新进程及矩阵寄存器交错通过；实际SGLang投影、MQA verify Graph通过。dense M8192同地址61组Graph约5144→975µs；[迁移记录](docs/native_migration.md) |
 | shared MLP | 独立shared系数；部署默认G256 W8A8，保留BF16参考 | BF16三seed/M0..8/33/257、FP64误差预算和Graph通过；W8A8资格见下方对应项 |
 | dense FP8 loader | Ascend C；32×32 E8M0 scale、有限分块staging | 主代理27项/真实shared w1全量逐位通过；[接口](docs/fp8_weight.md) |
-| AscendFlow JIT/launch | DSL直接声明@jit、提前bind；ops无离线兼容分支；删除项目AF C++桥接与runtime转发层；Graph捕获前准备 | 真实冷编译、禁止编译的跨进程缓存、预绑定/非默认stream/更新Graph验收；[接口与构建](docs/build.md) |
-| W8A8 group128/256 | AscendFlow统一blocked流水与macro复用块；无K1024限制；INT8 Cube、FIX→FP16、混合FMA累计FP32；ND/NZ；target/draft dense及shared默认G256 | 独立尾组/尾行、G128/G256、ND/NZ、B1/3/8/21、M32769及更新输入/权重/scale Graph资格通过；普通/merged Linear与真实wo_a接入回归通过；新增真实draft/shared checkpoint80组数值与Graph、三阶段CPU桥接Graph通过；80题双轮接受率G256 40.09% / BF16例外40.58%；完整任务质量仍未验收；[合同与复验](docs/w8a8.md) |
-| W8A8量化优化 | 统一AF；ROWS8/16短行、G256大M保留ROWS32流水，UB bank重排；FP16 scale、FP32 RNE及硬件[-128,127]饱和，不额外裁剪−127；原Ascend C量化组件撤回，无后端开关 | 物理NPU0的101组完整Q/scale/Graph/canary及8组Prepared→GEMM通过，CPU402项通过；物理NPU1的49点resident全部改善，小M降低8.73%–35.45%，prefill降低1.23%–6.22%。16点冷输入主要接近持平或略快，两个约1%的升高点局部复核转为改善，未见重复退化；PMU确认小M Vector时间1.236→0.485µs、大M bankgroup冲突9.04%→3.21%，GM流量不变。不追加整模型测试；[合同与复验](docs/w8a8.md) |
+| 原生 AOT/launch | 统一 CMake/Torch-NPU 扩展；运行时无 AF/xDSL/Z3，bind/forward/Graph 不编译；按组件增量与不可覆盖路径发布 | 最终20组件统一库通过禁止编译器导入/执行的14项数值与Graph、14项SGLang局部测试（完整draft checkpoint另1项跳过）、实际MQA verify与workspace回归；prepare和启动预检通过。新增43实例全新目录jobs4构建50.68秒；[迁移记录](docs/native_migration.md) |
+| W8A8 group128/256 | Ascend C AOT blocked流水与macro复用块；无K1024限制；INT8 Cube、FIX→FP16、混合FMA累计FP32；ND/NZ；target/draft dense及shared默认G256 | 本轮原生量化精确Q/scale与101项边界、G128/G256、ND/NZ、112组合及变更输入/权重/scale Graph通过；大DMA stride B257/1025/8193通过。部分小M GEMM尚有约0.2–0.8µs正差，严格性能门槛未全部通过；[迁移记录](docs/native_migration.md) |
+| W8A8量化优化 | Ascend C AOT；ROWS8/16短行、G256大M保留ROWS32流水，UB bank重排；FP16 scale、FP32 RNE及硬件[-128,127]饱和，不额外裁剪−127；六个有限量化实例，无后端开关 | 最终同输入/输出地址61组AB/BA的8点全部更快，B8/M6为4.149→4.040µs；M8192降低约16.48%。AF/native Q与scale逐元素精确一致，匹配PMU确认。旧不同allocation结果保留在原始记录，不能作为最终回退；[迁移记录](docs/native_migration.md) |
 | Router | Ascend C；4行Block/WholeReduce top6、sqrtsoftplus、普通/视觉bias仅选集、128/top3；实际行bias准备；同时输出counts及紧凑稳定分桶，无Torch sort | 完整plan130项、普通接口60项及Graph通过；真实MoE/SGLang adapter M1/6/33/129/1025通过；draft M1设备task3.932→3.468 µs，32K完整路由38.78→2.20 ms；重构前32K server已复测，见prefill记录；有限输入，tie顺序未指定；[接口](docs/router.md) |
 | Resident EP MoE 激活容量 | ABI15；Python编排、flat arena阶段复用、本地行数缩容、完整inverse槽容量；稳定arena按全局预算缩容；仅在安全容量条件下跳过item。decode/verify Graph保持稳定地址与保守容量 | 569项CPU检查（含32项arena/策略）与物理NPU0..7的EP8真实六专家FP64参考/HCCL/Graph通过，覆盖6..32768行、零本地路由、动态DP与arena变更后旧Graph replay。当前默认完整模型性能未重测；历史容量对照、C++取舍与验收边界见[显存报告](../docs/design/deepseek_v41_ep8_moe_memory.md)。任务质量/跨batch数值一致性未验收 |
 | CED tail primitives | Ascend C；per-request tail map、BF16/F32/I32/I64 row movement | 主代理142项、canary和Graph通过；[接口](docs/ced.md) |
-| draft noncausal attention | AscendFlow；动态 B/T，分页KV直接读入L1；128context+完整draft block、sink一次；无独立GM window/gather | 本轮22项含single-request257/S512与更新Graph通过；另19项独立FP64参考、future可见性、元数据边界与canary通过；SGLang B1..8/replay接线3项通过（全checkpoint加载项未运行） |
+| draft noncausal attention | Ascend C AOT；动态 B/T，分页KV直接读入L1；128context+完整draft block、sink一次；无独立GM window/gather | 本轮原生84项Draft、22项FP64边界及26项长窗/dispatch边界通过；T6完整参考，T1800按行抽样，含2048/4096长窗。实际SGLang请求1..8、padding与Graph通过；完整三阶段checkpoint项未运行；[迁移记录](docs/native_migration.md) |
 | draft 页表元数据 | 纯 Ascend C；device prefix 只翻译末128context与完整draft block实际读取页，融合CU/length/slots/routed rows；保留完整context表与Graph地址 | 20组eager/Graph、B0..65/block1..257/近1M与映射重用/canary通过；真实DraftAttention三组输出逐位一致；10组匹配Graph矩阵无回退，msprof op Roofline确认减少无效gather。组合八卡16K/B1–64 decode、64槽准入通过，B1/B64八rank各八step覆盖通过；任务质量未验收；[合同与PMU](docs/page_metadata.md) |
 | DSpark verify预算 | Ascend C；严格FP32 survival、向量排名、position/request稳定平局、32B安全输出 | 主代理5469+30项通过；[接口](docs/dspark_schedule.md) |
 | CPU MXFP4 MoE | packed4bit、单字节重编码scale、group32激活、内部NUMA TP、4×20 worker | GEMM/MoE/真实checkpoint验证见外层CPU MoE文档；新增有界packed export |
 | NPU 流式 MXFP4 MoE | packed ABI4；NUMA注册pinned ring、CPU压缩rank重排、双缓冲tile解码、FP32 scale广播及BF16专家GEMM | 全nibble/E0..254与负零、CPU TP1/2/4/8完整/尾tile逐位解码、真实3专家M1/6/33、ring/跨engine、原语及C++桥接Graph、真实SGLang适配器通过；当前ABI的HTTP性能未复测；[合同](docs/mxfp4_prefill.md) |
-| MXFP4 × FP16 NPU grouped GEMM | 本项目plain/grouped共用rank-INT4 v2解码与FP16 S/2；router直接metadata、融合FP32 SwiGLU、原生TP8 K/N无padding；显式SGLang runner | 数值/Graph、本地TP1/2/4/8及路由兼容回归通过；旧padding性能资格撤回；原生TP8上下投影12配置×3轮快于匹配plain；TP1持续gate/up8192行、down512行及AICPU部分配置仍未达性能门槛；真实层前6专家八卡TP8数值/Graph通过，完整模型HTTP待验收；[合同与性能](docs/mxfp4_grouped_gemm.md) |
-| INT4 group32 × FP16 GEMM | AscendFlow；复用MXFP4 panel流水，signed −8…7、FP16 scale、FP16反量化/FP32 Cube累加；JIT、预绑定与Graph | INT4 90项、MXFP4 plain/grouped 84项回归与49项CPU检查通过；覆盖原生TP8尺寸、尾行/canary、更新A/P/scale的Graph。msprof op下M6上/下投影加速1.269×/1.161×，8192²为1.238×；大M约1%差异。独立plain算子，尚未接入模型或验收INT4重量化质量；[合同与PMU](docs/int4_gemm.md) |
-| INT4 group32 × FP16 grouped GEMM | 独立INT4入口与MXFP4共用分组调度、路由计划和panel流水；支持metadata/GroupList、提前bind与Graph | INT4 90项、MXFP4 45项数值/Graph回归及51项CPU检查通过。360次BasicInfo task、18次Default读取量核对通过；B6/36活跃专家，两次GMM的权重读取吞吐TP1约594 GB/s、TP8本地尺寸约330 GB/s。含scale，重读与L2另计；未接入INT4模型；[权重带宽与PMU](docs/int4_grouped_gemm.md) |
 | Ascend C MXFP4 / INT4 group32 grouped GEMM | BM/BN由CMake宏固定，共9个编译单元；唯一WeightEncoding模板默认18个mixed kernel，格式在host选择。只接受紧凑metadata，删除GroupList开关。UB固定双缓冲、单个micro-K及constexpr地址，超容量panel分块输出；删除单槽回退/地址切换。step、任务计数与坐标使用32位整数、普通除法/取余，无panel/block游标类。普通Torch算子、统一库ABI15，UINT8 scale合同不变、无scale查表；FP4+FP16 scale默认不编译 | 当前统一库2.689MiB，设备GEMM不变。此前768项小矩阵、40指数18项逐位/Graph、224项真实尺寸独立参考/canary/Graph通过，当前569项CPU/arena通过。性能按物理NPU5的msprof op中位数验收，见合同。此前八卡EP8/TP8真实六专家、HCCL与动态DP Graph通过；当前EP8 Python串联与历史HTTP范围见Resident行；任务质量未验收。[合同与性能](docs/quant_grouped_gemm.md) |
 
 EPLB 初始化曾因物理NPU7的设备侧 AICPU 库缺失而报 `PadV3` 507018；TSD仍按

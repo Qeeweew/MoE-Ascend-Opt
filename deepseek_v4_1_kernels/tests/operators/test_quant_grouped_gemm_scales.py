@@ -14,12 +14,12 @@ def run(args):
     assert os.environ["ASCEND_RT_VISIBLE_DEVICES"] == str(args.physical)
     assert os.environ["ASCEND_DEVICE_ID"] == "0"
     args.output.mkdir(parents=True, exist_ok=False)
-    from ascendflow.device import health_snapshot
+    from deepseek_v4_1_kernels.runtime.health import health_snapshot
 
     health = health_snapshot(args.physical, args.output)
     import torch
     import torch_npu  # noqa: F401
-    from deepseek_v4_1_kernels.builders.mxfp4_grouped import pack_experts
+    from deepseek_v4_1_kernels.tests.references.quant_packing import pack_experts
     from deepseek_v4_1_kernels.ops import NativeGroupedGemm
 
     torch.npu.set_device(0)
@@ -34,14 +34,14 @@ def run(args):
     for bm in (16, 128, 256):
         op = NativeGroupedGemm(k, n, experts=experts, block_m=bm)
 
-        def pack(exponent):
+        def pack(exponent, panel_k):
             return pack_experts(
                 [(codes, exponent)] * experts,
                 k=k, n=n, count=experts,
-                panel_k=op.params["PANEL_K"], compact_scales=True,
+                panel_k=panel_k, compact_scales=True,
             )
 
-        ph, sh = pack(exponents)
+        ph, sh = pack(exponents, op.params["PANEL_K"])
         packed, scales = (torch.from_numpy(v).npu() for v in (ph, sh))
         entries = [3, 120, 0, 1, 0, 0, 40, 0, 1, 40, 40, 0, 2, 80, 40, 0]
         routing = torch.tensor(entries, dtype=torch.int64, device="npu:0")
@@ -57,7 +57,7 @@ def run(args):
             bound()
         for update in range(3):
             exponent = exponents if update % 2 == 0 else exponents[:, ::-1].copy()
-            _, updated_scales = pack(exponent)
+            _, updated_scales = pack(exponent, op.params["PANEL_K"])
             scales.copy_(torch.from_numpy(updated_scales))
             sign = -1 if update == 2 else 1
             x.copy_(torch.from_numpy(source * sign))

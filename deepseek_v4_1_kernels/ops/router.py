@@ -43,6 +43,24 @@ class Router(NativeOperator):
         self._library = load_library(native_library_path(directory=library_dir))
         self._last = ()
 
+    def bind(self, logits, correction_bias=None, *, plan=False, grouped=False, **kwargs):
+        """Allocate and prepare before capture; returned callable owns stable outputs."""
+        from functools import partial
+        topk = kwargs.get("topk") or (6 if logits.shape[1] == 384 else 3 if logits.shape[1] == 128 else 0)
+        if topk <= 0:
+            raise ValueError("specify topk for this expert count")
+        kwargs.setdefault("ids_out", logits.new_empty((logits.shape[0], topk), dtype=torch.int32))
+        kwargs.setdefault("weights_out", logits.new_empty((logits.shape[0], topk)))
+        if plan:
+            kwargs.setdefault("workspace", self.workspace(logits, topk=topk))
+            kwargs.setdefault("counts_out", logits.new_empty(logits.shape[1], dtype=torch.int32))
+            kwargs.setdefault("offsets_out", logits.new_empty(logits.shape[1] + 1, dtype=torch.int64))
+            kwargs.setdefault("order_out", logits.new_empty(logits.shape[0] * topk, dtype=torch.int64))
+            if grouped:
+                kwargs.setdefault("metadata_out", logits.new_empty(4 * (logits.shape[1] + 1), dtype=torch.int64))
+        self(logits, correction_bias, plan=plan, _grouped=grouped, _prepare=True, **kwargs)
+        return partial(self, logits, correction_bias, plan=plan, _grouped=grouped, **kwargs)
+
     def __call__(
         self,
         logits,
@@ -63,8 +81,11 @@ class Router(NativeOperator):
         order_out=None,
         metadata_out=None,
         _grouped=False,
+        topk=None,
+        _prepare=False,
     ):
-        values = self._library.router(
+        operation = self._library.prepare_router if _prepare else self._library.router
+        values = operation(
             logits,
             correction_bias,
             factor,
@@ -82,13 +103,14 @@ class Router(NativeOperator):
             offsets_out,
             order_out,
             metadata_out,
+            topk or 0,
         )
         if _grouped:
             return GroupedRouting(*values)
         return RoutingPlan(*values[:5]) if plan else tuple(values)
 
-    def workspace(self, logits):
-        return RoutingWorkspace(*self._library.router_workspace(logits))
+    def workspace(self, logits, *, topk=None):
+        return RoutingWorkspace(*self._library.router_workspace(logits, topk or 0))
 
     def route(self, logits, correction_bias=None, **kwargs):
         """Top-k, normalized weights, counts and stable expert buckets."""

@@ -14,7 +14,7 @@
 #include <torch_npu/csrc/core/npu/NPUCachingAllocator.h>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 
-namespace dsv41 {
+namespace native_host {
 inline void acl_check(aclError code, const char *operation) {
     TORCH_CHECK(code == ACL_SUCCESS, operation, " failed: ACL ", code);
 }
@@ -81,7 +81,9 @@ inline void disjoint(std::initializer_list<std::optional<at::Tensor>> outputs,
             seen.push_back(*t);
         }
 }
-inline uint8_t *ptr(const at::Tensor &tensor) { return static_cast<uint8_t *>(tensor.data_ptr()); }
+inline uint8_t *ptr(const at::Tensor &tensor) {
+    return static_cast<uint8_t *>(tensor.data_ptr());
+}
 inline uint8_t *ptr(const std::optional<at::Tensor> &tensor) {
     return tensor ? ptr(*tensor) : nullptr;
 }
@@ -111,4 +113,4 @@ inline uint8_t *mapped(const at::Tensor &tensor) {
               "aclrtHostGetDevicePointer");
     return static_cast<uint8_t *>(address);
 }
-} // namespace dsv41
+} // namespace native_host

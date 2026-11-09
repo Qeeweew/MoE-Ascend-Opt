@@ -12,9 +12,14 @@ def stats_reference(residual, fn, scale, base, dtype=torch.float64):
         flat.square().mean(-1, keepdim=True) + 1e-20
     )
     scale, base = scale.to(dtype), base.to(dtype)
-    pre = torch.sigmoid(mixes[:, :4] * scale[0] + base[:4]) + 1e-6
-    post = 2 * torch.sigmoid(mixes[:, 4:8] * scale[1] + base[4:8])
-    logits = (mixes[:, 8:] * scale[2] + base[8:]).reshape(-1, 4, 4)
+    branches = residual.shape[1]
+    pre = torch.sigmoid(mixes[:, :branches] * scale[0] + base[:branches]) + 1e-6
+    post = 2 * torch.sigmoid(
+        mixes[:, branches : 2 * branches] * scale[1] + base[branches : 2 * branches]
+    )
+    logits = (mixes[:, 2 * branches :] * scale[2] + base[2 * branches :]).reshape(
+        -1, branches, branches
+    )
     comb = torch.softmax(logits, -1) + 1e-6
     comb = comb / (comb.sum(-2, keepdim=True) + 1e-6)
     for _ in range(19):
@@ -52,7 +57,7 @@ def check_combine(actual, residual, previous, weight):
     r = residual.float()
     mixed = r[:, 0] if previous is None else r[:, 0] * previous[:, 0, None]
     if previous is not None:
-        for stream in range(1, 4):
+        for stream in range(1, residual.shape[1]):
             mixed = mixed + r[:, stream] * previous[:, stream, None]
     rounded = mixed.bfloat16().float()
     serial = (

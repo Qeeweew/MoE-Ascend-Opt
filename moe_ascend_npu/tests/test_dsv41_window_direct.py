@@ -122,7 +122,7 @@ class DirectWindowTests(unittest.TestCase):
             self.assertTrue(bool((owner.ring[:, 3 * 256:4 * 256].cpu() == 91).all()))
             return expected
 
-        # AscendFlow workspaces must be warmed on the actual capture stream.
+        # Native workspaces must be warmed on the actual capture stream.
         values.zero_()
         for index in range(2):
             enqueue(index)

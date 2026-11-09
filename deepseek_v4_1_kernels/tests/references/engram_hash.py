@@ -6,7 +6,10 @@ import torch
 
 
 def oracle_hash(ids, positions, cu, slots, history, active, p):
-    result = torch.empty((2, len(ids), 24), dtype=torch.int64)
+    layers, order = p["multipliers"].shape
+    heads = p["primes"].shape[2]
+    history_tokens = order - 1
+    result = torch.empty((layers, len(ids), history_tokens * heads), dtype=torch.int64)
     for b, slot in enumerate(slots.tolist()):
         for t in range(int(cu[b]), int(cu[b + 1])):
             off = t - int(cu[b])
@@ -14,14 +17,14 @@ def oracle_hash(ids, positions, cu, slots, history, active, p):
                 [],
                 not bool(active[t]) or slot < 0 or slot >= len(history),
             )
-            for shift in range(4):
+            for shift in range(order):
                 token = (
                     (
                         int(ids[t - shift])
                         if shift <= off
-                        else int(history[slot, 3 - (shift - off)])
+                        else int(history[slot, history_tokens - (shift - off)])
                     )
-                    if slot >= 0
+                    if 0 <= slot < len(history)
                     else 0
                 )
                 blocked = (
@@ -35,12 +38,12 @@ def oracle_hash(ids, positions, cu, slots, history, active, p):
                 values.append(
                     int(p["pad_id"]) if blocked else int(p["token_map"][token])
                 )
-            for layer in range(2):
+            for layer in range(layers):
                 rolling = values[0] * int(p["multipliers"][layer, 0])
-                for shift in range(1, 4):
+                for shift in range(1, order):
                     rolling ^= values[shift] * int(p["multipliers"][layer, shift])
-                    for head in range(8):
-                        col = (shift - 1) * 8 + head
+                    for head in range(heads):
+                        col = (shift - 1) * heads + head
                         result[layer, t, col] = rolling % int(
                             p["primes"][layer, shift - 1, head]
                         ) + int(p["offsets"][layer, col])
@@ -51,9 +54,9 @@ def oracle_commit(ids, cu, slots, accepted, history):
     result = history.clone()
     for b, slot in enumerate(slots.tolist()):
         n = int(accepted[b])
-        if slot >= 0 and n:
-            seq = torch.cat([history[slot, :3], ids[int(cu[b]) : int(cu[b]) + n]])
-            result[slot, :3] = seq[-3:]
+        if 0 <= slot < len(history) and 0 < n <= int(cu[b + 1] - cu[b]):
+            seq = torch.cat([history[slot], ids[int(cu[b]) : int(cu[b]) + n]])
+            result[slot] = seq[-history.shape[1] :]
     return result
 
 

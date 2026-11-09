@@ -1,7 +1,8 @@
 #include "torch.h"
 #include "launch.h"
+#include "jit.h"
 
-namespace dsv41 {
+namespace native_host {
 namespace {
 std::vector<at::Tensor> metadata(const at::Tensor &cu, int64_t window, int64_t capacity,
                                  std::vector<at::Tensor> out) {
@@ -69,17 +70,30 @@ at::Tensor copy(const at::Tensor &source, const at::Tensor &row_map,
             record(t, stream);
         dsv41_ced_copy_launch(stream.stream(), u32(core_count(source.get_device())), ptr(source),
                               ptr(row_map), ptr(out), rows, source.size(0), out.size(0), bytes,
-                              32 / std::gcd(int64_t(bytes), int64_t(32)), scatter,
-                              fill == -1 ? 255 : 0);
+                              scatter,
+                              fill == -1 ? UINT8_MAX : 0);
     }
     return out;
 }
 } // namespace
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
+    m.def("prepare_ced_metadata(Tensor cu, int window, int capacity, Tensor[] out) -> ()",
+          [](const at::Tensor &cu, int64_t window, int64_t capacity, std::vector<at::Tensor> out) {
+              TORCH_CHECK(out.size() == 4, "prepare requires preallocated outputs");
+              native_jit::PrepareOnlyScope prepare;
+              metadata(cu, window, capacity, std::move(out));
+          });
+    m.def(
+        "prepare_ced_copy(Tensor source, Tensor row_map, Tensor out, bool scatter, int fill) -> ()",
+        [](const at::Tensor &source, const at::Tensor &row_map, const at::Tensor &out, bool scatter,
+           int64_t fill) {
+            native_jit::PrepareOnlyScope prepare;
+            copy(source, row_map, out, scatter, fill);
+        });
     m.def("ced_metadata(Tensor cu, int window, int capacity, Tensor(a!)[] out) -> Tensor(a!)[]",
           &metadata);
     m.def("ced_copy(Tensor source, Tensor row_map, Tensor(a!)? out, bool scatter, int fill) -> "
           "Tensor(a!)",
           &copy);
 }
-} // namespace dsv41
+} // namespace native_host

@@ -17,15 +17,13 @@ profiler trace、调试转储、优化过程记录和逐次实验日志放在本
 | SGLang 补丁包架构与参数 | [包架构](../moe_ascend_npu/docs/architecture.md) |
 | MXFP4 CPU 专家计算与 NUMA TP | [CPU MoE](mxfp4_cpu_moe.md) |
 | MXFP4 NPU 流式 prefill、内存和性能 | [NPU prefill](../deepseek_v4_1_kernels/docs/mxfp4_prefill.md) |
-| AscendFlow MXFP4×FP16 grouped GEMM、EP/TP与局部SGLang接口 | [Grouped GEMM](../deepseek_v4_1_kernels/docs/mxfp4_grouped_gemm.md) |
-| AscendFlow INT4 group32×FP16 独立 GEMM 与 msprof 对照 | [INT4 GEMM](../deepseek_v4_1_kernels/docs/int4_gemm.md) |
-| INT4/MXFP4 grouped GEMM 权重读取带宽、TP8本地尺寸与PMU | [Grouped权重带宽](../deepseek_v4_1_kernels/docs/int4_grouped_gemm.md) |
 | Ascend C MXFP4/INT4 group32 grouped GEMM、设备调度与Graph | [原生 Grouped GEMM](../deepseek_v4_1_kernels/docs/quant_grouped_gemm.md) |
 | MXFP4 × INT8 GEMM 数值语义 | [CPU GEMM](mxfp4_cpu_gemm.md) |
 | Kunpeng NUMA 读取带宽 | [带宽测量](numa_read_bandwidth.md) |
 | Qwen3 动态专家缓存 | [缓存设计](design/dynamic_offload.md) |
 | V4.1 独立算子状态与合同 | [算子状态](../deepseek_v4_1_kernels/OPERATOR_STATUS.md) |
 | 独立算子构建与测试入口 | [构建](../deepseek_v4_1_kernels/docs/build.md)、[测试](../deepseek_v4_1_kernels/tests/README.md) |
+| Native / DeepJIT 重构与逐kernel性能 | [验收](../deepseek_v4_1_kernels/docs/native_refactor_validation.md)、[性能汇总](../deepseek_v4_1_kernels/docs/native_performance_summary.md) |
 
 本机历史实验已归档到 `deepseek_v4_1_kernels/runs/documentation_archive/20261027/`。
 后续原始验证输出统一放在该组件的 `runs/`，构建产物放在 `build/`；两者均由 Git 忽略。

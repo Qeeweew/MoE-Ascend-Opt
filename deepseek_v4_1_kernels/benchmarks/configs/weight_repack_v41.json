@@ -1,0 +1,110 @@
+{
+  "model_config_sha256": "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
+  "scope": "Actual resident-MoE local weight shapes. One-expert and full local-layer banks; ordinary msprof kernel time excludes CPU loading/H2D. TP is model NPU tensor parallelism here.",
+  "cases": [
+    {
+      "name": "tp1_ep8_gate_up_expert",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.weights:create",
+      "case": {
+        "k": 5120,
+        "n": 4608,
+        "panel_k": 256,
+        "block_n": 128,
+        "experts": 1,
+        "compact": true
+      },
+      "source": "ResidentMXFP4Method.weight_loader -> projections -> weight_packer; H5120/I2304; actual compressed panel geometry"
+    },
+    {
+      "name": "tp1_ep8_gate_up_layer_local",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.weights:create",
+      "case": {
+        "k": 5120,
+        "n": 4608,
+        "panel_k": 256,
+        "block_n": 128,
+        "experts": 48,
+        "compact": true
+      },
+      "source": "ResidentMXFP4Method.weight_loader -> projections -> weight_packer; H5120/I2304; actual compressed panel geometry"
+    },
+    {
+      "name": "tp1_ep8_down_expert",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.weights:create",
+      "case": {
+        "k": 2304,
+        "n": 5120,
+        "panel_k": 256,
+        "block_n": 128,
+        "experts": 1,
+        "compact": true
+      },
+      "source": "ResidentMXFP4Method.weight_loader -> projections -> weight_packer; H5120/I2304; actual compressed panel geometry"
+    },
+    {
+      "name": "tp1_ep8_down_layer_local",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.weights:create",
+      "case": {
+        "k": 2304,
+        "n": 5120,
+        "panel_k": 256,
+        "block_n": 128,
+        "experts": 48,
+        "compact": true
+      },
+      "source": "ResidentMXFP4Method.weight_loader -> projections -> weight_packer; H5120/I2304; actual compressed panel geometry"
+    },
+    {
+      "name": "tp8_ep1_gate_up_expert",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.weights:create",
+      "case": {
+        "k": 5120,
+        "n": 576,
+        "panel_k": 512,
+        "block_n": 64,
+        "experts": 1,
+        "compact": true
+      },
+      "source": "ResidentMXFP4Method.weight_loader -> projections -> weight_packer; H5120/I2304; actual compressed panel geometry"
+    },
+    {
+      "name": "tp8_ep1_gate_up_layer_local",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.weights:create",
+      "case": {
+        "k": 5120,
+        "n": 576,
+        "panel_k": 512,
+        "block_n": 64,
+        "experts": 384,
+        "compact": true
+      },
+      "source": "ResidentMXFP4Method.weight_loader -> projections -> weight_packer; H5120/I2304; actual compressed panel geometry"
+    },
+    {
+      "name": "tp8_ep1_down_expert",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.weights:create",
+      "case": {
+        "k": 288,
+        "n": 5120,
+        "panel_k": 288,
+        "block_n": 128,
+        "experts": 1,
+        "compact": true
+      },
+      "source": "ResidentMXFP4Method.weight_loader -> projections -> weight_packer; H5120/I2304; actual compressed panel geometry"
+    },
+    {
+      "name": "tp8_ep1_down_layer_local",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.weights:create",
+      "case": {
+        "k": 288,
+        "n": 5120,
+        "panel_k": 288,
+        "block_n": 128,
+        "experts": 384,
+        "compact": true
+      },
+      "source": "ResidentMXFP4Method.weight_loader -> projections -> weight_packer; H5120/I2304; actual compressed panel geometry"
+    }
+  ]
+}

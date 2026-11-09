@@ -10,7 +10,7 @@ import numpy as np
 
 
 def run(args):
-    from ascendflow.device import health_snapshot
+    from deepseek_v4_1_kernels.runtime.health import health_snapshot
 
     args.output.mkdir(parents=True, exist_ok=False)
     health = health_snapshot(args.physical, args.output)

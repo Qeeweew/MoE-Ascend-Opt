@@ -75,6 +75,14 @@ class MXFP4WeightPacker(NativeOperator):
             self.scales.shape, dtype=torch.uint8, device="cpu", pin_memory=True
         )
 
+    def bind(self, codes, scales, *, packed, s2):
+        """Prepare the bound packing layout before Graph capture."""
+        from functools import partial
+
+        args = (codes, scales, self.tables, packed, s2, self.pk, self.bn)
+        self.library.prepare_mxfp4_pack(*args)
+        return partial(self.library.mxfp4_pack, *args)
+
     def __call__(self, codes, scales, *, packed, s2):
         if s2.dtype != (torch.uint8 if self.compact else torch.float16):
             raise ValueError("scale output dtype differs from startup packing layout")

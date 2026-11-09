@@ -236,11 +236,6 @@ the prefix is untouched. The per-head trig reload and scalar DMA/event loop
 also disappear. These are comparisons against this repository's old operator,
 not measurements of the vllm-ascend binary.
 
-```bash
-ASCEND_RT_VISIBLE_DEVICES=0 PYTHONPATH=.:"${PYTHONPATH:-}" \
-  deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.benchmarks.rope \
-  --physical 0 --baseline-dir /path/to/old/library-directory
-```
 
 Add `--out-of-place` or `--inverse` for those contracts. All raw measurements,
 task traces and source/library identities stay in ignored `runs/rope_20261028/`.
@@ -260,3 +255,5 @@ Q quantization still serializes groups of16 head rows per worker to avoid partia
 scale-cache-line output races. Small K quantization has fewer row groups than
 Vector cores. Vectorizing multiple rows per UB tile, overlapping DMA, improving
 scatter ownership lookup, and measuring with task profiling remain tuning work.
+
+性能采集与逐组件 fixture 使用[统一 benchmark 合同](../benchmarks/README.md)；旧计时驱动不再提供。

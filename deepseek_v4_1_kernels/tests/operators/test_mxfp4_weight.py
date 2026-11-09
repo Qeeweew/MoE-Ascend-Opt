@@ -21,7 +21,7 @@ def main(args):
     import numpy as np
     import torch
     import torch_npu  # noqa: F401
-    from deepseek_v4_1_kernels.builders.mxfp4_grouped import pack_experts
+    from deepseek_v4_1_kernels.tests.references.quant_packing import pack_experts
     from deepseek_v4_1_kernels.ops import MXFP4WeightPacker
     from deepseek_v4_1_kernels.tests.references.mxfp4_grouped import checkpoint
 
@@ -61,7 +61,35 @@ def main(args):
                 times.append((time.perf_counter() - start) * 1e3)
             assert np.array_equal(p.cpu().numpy(), expected_p[0]), label
             assert np.array_equal(s.cpu().numpy(), expected_s[0]), label
+        # The physical worker plan is fixed by this geometry. Change both
+        # checkpoint bytes and exponents in place under the same captured grid.
+        bound = op.bind(op.codes, op.scales, packed=p, s2=s)
+        stream = torch.npu.Stream()
+        torch.npu.synchronize()
+        with torch.npu.stream(stream):
+            bound()
+        stream.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=stream):
+            bound()
+        pointers = [t.data_ptr() for t in (op.codes, op.scales, op.tables, p, s)]
+        for generation in (1, 2):
+            changed_codes = np.bitwise_xor(codes, np.uint8((0x89 * generation) & 255))
+            changed_scales = (104 + (scales.astype(np.int16) - 104 + 7 * generation) % 40).astype(np.uint8)
+            expected_p, expected_s = pack_experts(
+                [(changed_codes, changed_scales)], k=k, n=n, count=1,
+                panel_k=pk, block_n=bn, compact_scales=args.compact_scales,
+            )
+            with torch.npu.stream(stream):
+                op.codes.copy_(torch.from_numpy(changed_codes))
+                op.scales.copy_(torch.from_numpy(changed_scales))
+                graph.replay()
+            stream.synchronize()
+            assert np.array_equal(p.cpu().numpy(), expected_p[0]), label
+            assert np.array_equal(s.cpu().numpy(), expected_s[0]), label
+            assert pointers == [t.data_ptr() for t in (op.codes, op.scales, op.tables, p, s)]
         record = dict(
+            changed_graph_generations=2,
             label=label,
             k=k,
             n=n,
@@ -74,6 +102,8 @@ def main(args):
 
     for k, n, pk, bn in (
         (32, 64, 32, 64),
+        (64, 64, 64, 64),
+        (96, 64, 96, 64),
         (160, 64, 160, 64),
         (5120, 576, 256, 64),
         (288, 5120, 288, 128),

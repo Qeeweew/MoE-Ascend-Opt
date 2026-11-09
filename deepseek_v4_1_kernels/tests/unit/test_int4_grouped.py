@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from deepseek_v4_1_kernels.benchmarks.int4_grouped_gemm import (
+from deepseek_v4_1_kernels.benchmarks.traffic import (
     route_counts,
     weight_traffic,
 )

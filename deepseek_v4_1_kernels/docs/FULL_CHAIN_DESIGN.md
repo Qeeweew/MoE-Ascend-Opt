@@ -271,13 +271,13 @@ causal可见范围，后整理有效前缀、-1尾部及必要的时间顺序；
 ### 6.4 Sparse MLA、SWA、Norm/RoPE
 
 从 AscendFlow `examples/sparse_attention/` 复制 C1/C2 主体到本库
-`ascendflow_ops/sparse_attention.py`，本地 helper 位于 `attention_gather.py`；不再运行时
+`native/attention/attention.asc`，本地 helper 位于 `native/attention/vector_pipeline.h`；不再运行时
 导入编译器 examples。它已经实现
 BF16 QK/PV、FP32统计与累加、window+compressed联合softmax和每head一个sink。
 为SGLang metadata适配页表、INT32 indices、原始长度和C2 residual。
 不能分别对SWA和长程分支softmax后相加；重复索引也不能擅自去重。
 
-普通 C0 与 draft SWA 位于同一个 `ascendflow_ops/swa.py`，共用 sink softmax 和输出归一化。
+普通 C0 与 draft SWA 位于同一个 `native/attention/`，共用 sink softmax 和输出归一化。
 普通 C0 支持每query可见下界和causal多query；draft 使用 gather 后的非因果完整草稿块。
 decode小T再评估split-KV：分片输出FP32 `(m,l,o)` 后稳定合并，sink只计一次。
 它是新增优化任务，当前入口尚不支持split-KV。

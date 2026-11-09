@@ -9,7 +9,7 @@
 #include <cstring>
 #include <memory>
 
-namespace dsv41 {
+namespace native_host {
 namespace {
 struct Mapping {
     void *pointer = nullptr;
@@ -118,7 +118,9 @@ class HostBuffer : public torch::CustomClassHolder {
         TORCH_CHECK(tensor_.defined(), "host buffer is closed");
         return tensor_;
     }
-    void close() { tensor_ = at::Tensor(); }
+    void close() {
+        tensor_ = at::Tensor();
+    }
 };
 std::vector<int64_t> page_nodes(const at::Tensor &tensor, int64_t count) {
     TORCH_CHECK(tensor.device().is_cpu() && tensor.is_contiguous() && tensor.numel() && count > 0,
@@ -149,4 +151,4 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.def("page_nodes(Tensor tensor, int count) -> int[]", &page_nodes);
     m.def("physical_device(int device) -> int", &physical_device);
 }
-} // namespace dsv41
+} // namespace native_host

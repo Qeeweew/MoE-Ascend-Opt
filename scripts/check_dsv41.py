@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import os
-import shutil
 from pathlib import Path
 
 from deepseek_v4_1_kernels.config import V41
@@ -80,16 +79,24 @@ def main():
 
     try:
         library = load_library()
-        for name in ("router", "fp8_weight"):
+        for name in (
+            "router",
+            "fp8_weight",
+            "rms_norm",
+            "swiglu",
+            "projection",
+            "attention",
+            "mhc_project",
+            "mhc_stats",
+            "mhc_combine",
+            "mhc_post",
+            "mhc_post_combine",
+        ):
             getattr(library, name)
     except (RuntimeError, AttributeError) as error:
         raise SystemExit(
             f"{error}\nRebuild with: python -m deepseek_v4_1_kernels.build --backend native --jobs 2"
         ) from error
-    for dependency in ("ascendflow", "xdsl", "z3"):
-        importlib.import_module(dependency)
-    if shutil.which("bisheng") is None:
-        raise SystemExit("JIT requires bisheng; source the CANN environment first")
     if args.mode == "cpu-offload":
         check_cpu_offload(library)
     else:
@@ -99,22 +106,27 @@ def main():
             raise SystemExit("Unsupported attention DP or MoE EP")
         for name in ("route_gather", "route_combine", "route_partition", "mxfp4_pack"):
             getattr(library, name)
-        getattr(library, "quant_gmm_geometry")
+        _ = library.quant_gmm_geometry
         print(
             f"Eight ranks: attention DP{attn_dp}/TP{8 // attn_dp}, MoE EP{moe_ep}/TP{8 // moe_ep}",
             flush=True,
         )
     w8a8 = os.environ["MOE_DSV41_W8A8"] == "1"
+    if w8a8:
+        for name in ("w8a8_quantize", "w8a8"):
+            getattr(library, name)
     try:
         if os.environ.get("DSV41_DRAFT_PAGE_METADATA_NATIVE") == "1":
-            getattr(library, "draft_page_metadata")
+            _ = library.draft_page_metadata
     except AttributeError as error:
-        raise SystemExit(f"{error}\nRebuild the selected native library with page_metadata") from error
+        raise SystemExit(
+            f"{error}\nRebuild the selected native library with page_metadata"
+        ) from error
     print(
         f"Physical NPUs: {','.join(physical)}; W8A8 G256: target={int(w8a8)} "
         f"draft={int(w8a8 and os.environ.get('MOE_DSV41_DRAFT_W8A8', '1') == '1')} "
         f"shared={int(w8a8 and os.environ.get('MOE_DSV41_SHARED_W8A8', '1') == '1')}; "
-        f"quantization={'ascendflow' if w8a8 else 'disabled'}",
+        f"quantization={'ascendc' if w8a8 else 'disabled'}",
         flush=True,
     )
     print(f"Native kernels: {native_library_path()}", flush=True)

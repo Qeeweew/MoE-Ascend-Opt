@@ -1,283 +1,331 @@
 // Linear expert bucketing. Kernel boundaries publish cross-core data; no host waits.
 #pragma once
+#include <kernel_operator.h>
+#include <c_api/asc_simd.h>
+#include <router/layout.h>
+using namespace AscendC;
+using namespace router_layout;
+namespace route_metadata_layout = grouped_metadata;
 
-// The table is the grouped GEMM's shape-independent int64 ABI. Count prefixes
+// The table is the grouped GEMM's shape-independent int64 ABI. count prefixes
 // already exist in routing: emit the compact records while producing offsets.
-template <uint32_t E>
-__aicore__ inline uint32_t RouteMetadata(LocalTensor<int32_t> counts,
-                                        LocalTensor<int64_t> offsets,
-                                        LocalTensor<int64_t> metadata) {
+__aicore__ inline uint32_t write_route_metadata(__ubuf__ int32_t *counts, __ubuf__ int64_t *offsets,
+                                                __ubuf__ int64_t *metadata, uint32_t experts) {
     int64_t prefix = 0;
     uint32_t active = 0;
-    for (uint32_t e = 0; e < E; ++e) {
-        int32_t rows = counts.GetValue(e);
-        offsets.SetValue(e, prefix);
+    for (uint32_t e = 0; e < experts; ++e) {
+        int32_t rows = counts[e];
+        offsets[e] = prefix;
         if (rows) {
-            uint32_t at = 4 * (++active);
-            metadata.SetValue(at, e);
-            metadata.SetValue(at + 1, prefix);
-            metadata.SetValue(at + 2, rows);
-            metadata.SetValue(at + 3, 0);
+            uint32_t at = kMetadataFields * (++active);
+            metadata[at + route_metadata_layout::kExpert] = e;
+            metadata[at + route_metadata_layout::kBegin] = prefix;
+            metadata[at + route_metadata_layout::kRowCount] = rows;
+            metadata[at + route_metadata_layout::kReserved] = 0;
         }
         prefix += rows;
     }
-    offsets.SetValue(E, prefix);
-    metadata.SetValue(0, active);
-    metadata.SetValue(1, prefix);
-    metadata.SetValue(2, 0);
-    metadata.SetValue(3, 1);
+    offsets[experts] = prefix;
+    metadata[route_metadata_layout::kActiveCount] = active;
+    metadata[route_metadata_layout::kTotalRows] = prefix;
+    metadata[route_metadata_layout::kStatus] = 0;
+    metadata[route_metadata_layout::kVersionWord] = route_metadata_layout::kVersion;
     return active;
 }
 
-template <uint32_t E, uint32_t K, uint32_t R>
-__aicore__ inline void RouteLocal(TPipe &p, LocalTensor<int32_t> counts, GM_ADDR ids,
-                                  GM_ADDR ranks, GM_ADDR counts_out, GM_ADDR offsets_out,
-                                  GM_ADDR order_out, GM_ADDR metadata_out, int64_t rows) {
+__aicore__ inline void route_local(uint32_t arena_offset, __ubuf__ int32_t *counts, GM_ADDR ids,
+                                   GM_ADDR ranks, GM_ADDR counts_out, GM_ADDR offsets_out,
+                                   GM_ADDR order_out, GM_ADDR metadata_out, int64_t rows,
+                                   uint32_t experts, uint32_t topk, uint32_t tile_rows) {
     // All token rows belong to this one AIV. There is no cross-core rendezvous.
-    TBuf<TPosition::VECCALC> off_, meta_, ids_, ranks_, order_;
-    p.InitBuffer(off_, (E + 4) * 8);
-    p.InitBuffer(meta_, (E + 1) * 32);
-    p.InitBuffer(ids_, ((R * K + 7) / 8 * 8) * 4);
-    p.InitBuffer(ranks_, ((R * K + 7) / 8 * 8) * 4);
-    p.InitBuffer(order_, ((R * K + 3) / 4 * 4) * 8);
-    auto off = off_.Get<int64_t>(), meta = meta_.Get<int64_t>();
-    auto id = ids_.Get<int32_t>(), rank = ranks_.Get<int32_t>();
-    auto order = order_.Get<int64_t>();
+    const uint32_t offset_bytes = (experts + kDataBlockBytes / sizeof(int64_t)) * sizeof(int64_t);
+    const uint32_t metadata_bytes = (experts + 1) * sizeof(route_metadata_layout::Entry);
+    const uint32_t index_bytes = (tile_rows * topk * sizeof(int32_t) + kDataBlockBytes - 1) /
+                                 kDataBlockBytes * kDataBlockBytes;
+    const uint32_t order_bytes = (tile_rows * topk * sizeof(int64_t) + kDataBlockBytes - 1) /
+                                 kDataBlockBytes * kDataBlockBytes;
+    const uint32_t metadata_offset = arena_offset + offset_bytes;
+    const uint32_t ids_offset = metadata_offset + metadata_bytes;
+    const uint32_t ranks_offset = ids_offset + index_bytes;
+    const uint32_t order_offset = ranks_offset + index_bytes;
+    auto off = reinterpret_cast<__ubuf__ int64_t *>(uint64_t(arena_offset));
+    auto meta = reinterpret_cast<__ubuf__ int64_t *>(uint64_t(metadata_offset));
+    auto id = reinterpret_cast<__ubuf__ int32_t *>(uint64_t(ids_offset));
+    auto rank = reinterpret_cast<__ubuf__ int32_t *>(uint64_t(ranks_offset));
+    auto order = reinterpret_cast<__ubuf__ int64_t *>(uint64_t(order_offset));
     // Also orders the zero histogram when rows == 0 (no top-k reduction ran).
-    auto counts_ready = p.FetchEventID(HardEvent::V_S);
-    SetFlag<HardEvent::V_S>(counts_ready);
-    WaitFlag<HardEvent::V_S>(counts_ready);
-    auto active = RouteMetadata<E>(counts, off, meta);
-    GlobalTensor<int32_t> gi, gr, gc;
-    GlobalTensor<int64_t> go, gy, gm;
-    gi.SetGlobalBuffer((__gm__ int32_t *)ids);
-    gr.SetGlobalBuffer((__gm__ int32_t *)ranks);
-    gc.SetGlobalBuffer((__gm__ int32_t *)counts_out);
-    go.SetGlobalBuffer((__gm__ int64_t *)offsets_out);
-    gy.SetGlobalBuffer((__gm__ int64_t *)order_out);
-    gm.SetGlobalBuffer((__gm__ int64_t *)metadata_out);
+    constexpr TEventID counts_ready = 0; // one immediately consumed token per pipe pair
+    set_flag(PIPE_V, PIPE_S, ::event_t(counts_ready));
+    wait_flag(PIPE_V, PIPE_S, ::event_t(counts_ready));
+    auto active = write_route_metadata(counts, off, meta, experts);
+    __gm__ int32_t *gi, *gr, *gc;
+    __gm__ int64_t *go, *gy, *gm;
+    gi = (__gm__ int32_t *)ids;
+    gr = (__gm__ int32_t *)ranks;
+    gc = (__gm__ int32_t *)counts_out;
+    go = (__gm__ int64_t *)offsets_out;
+    gy = (__gm__ int64_t *)order_out;
+    gm = (__gm__ int64_t *)metadata_out;
     if (rows) {
         // IDs/local ranks were DMA-written earlier in this same kernel.
-        auto published = p.FetchEventID(HardEvent::MTE3_MTE2);
-        SetFlag<HardEvent::MTE3_MTE2>(published);
-        WaitFlag<HardEvent::MTE3_MTE2>(published);
-        DataCopyPad(id, gi, {1, static_cast<uint32_t>(rows * K * 4), 0, 0, 0},
-                    {false, 0, 0, 0});
-        DataCopyPad(rank, gr, {1, static_cast<uint32_t>(rows * K * 4), 0, 0, 0},
-                    {false, 0, 0, 0});
-        auto load = p.FetchEventID(HardEvent::MTE2_S);
-        SetFlag<HardEvent::MTE2_S>(load);
-        WaitFlag<HardEvent::MTE2_S>(load);
-        for (uint32_t i = 0; i < rows * K; ++i) {
-            int32_t e = id.GetValue(i);
+        constexpr TEventID published = 0; // one immediately consumed token per pipe pair
+        set_flag(PIPE_MTE3, PIPE_MTE2, ::event_t(published));
+        wait_flag(PIPE_MTE3, PIPE_MTE2, ::event_t(published));
+        asc_copy_gm2ub_align(
+            reinterpret_cast<__ubuf__ uint8_t *>(id), reinterpret_cast<__gm__ uint8_t *>(gi), 1,
+            static_cast<uint32_t>(rows * topk * uint32_t(sizeof(int32_t))), 0, 0, 0, 0);
+        asc_copy_gm2ub_align(
+            reinterpret_cast<__ubuf__ uint8_t *>(rank), reinterpret_cast<__gm__ uint8_t *>(gr), 1,
+            static_cast<uint32_t>(rows * topk * uint32_t(sizeof(int32_t))), 0, 0, 0, 0);
+        constexpr TEventID load = 0; // one immediately consumed token per pipe pair
+        set_flag(PIPE_MTE2, PIPE_S, ::event_t(load));
+        wait_flag(PIPE_MTE2, PIPE_S, ::event_t(load));
+        for (uint32_t i = 0; i < rows * topk; ++i) {
+            int32_t e = id[i];
             if (e >= 0)
-                order.SetValue(off.GetValue(e) + rank.GetValue(i), i);
+                order[off[e] + rank[i]] = i;
         }
     }
-    auto ready = p.FetchEventID(HardEvent::S_MTE3);
-    SetFlag<HardEvent::S_MTE3>(ready);
-    WaitFlag<HardEvent::S_MTE3>(ready);
-    DataCopy(gc, counts, E);
-    DataCopyPad(go, off, {1, (E + 1) * 8, 0, 0, 0});
-    DataCopy(gm, meta, (active + 1) * 4);
-    uint32_t valid = off.GetValue(E);
+    constexpr TEventID ready = 0; // one immediately consumed token per pipe pair
+    set_flag(PIPE_S, PIPE_MTE3, ::event_t(ready));
+    wait_flag(PIPE_S, PIPE_MTE3, ::event_t(ready));
+    asc_copy_ub2gm(gc, counts, uint32_t((experts) * sizeof(int32_t)));
+    asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t *>(go),
+                         reinterpret_cast<__ubuf__ uint8_t *>(off), 1,
+                         (experts + 1) * uint32_t(sizeof(int64_t)), 0, 0, 0, 0);
+    asc_copy_ub2gm(gm, meta, uint32_t(((active + 1) * kMetadataFields) * sizeof(int64_t)));
+    uint32_t valid = off[experts];
     if (valid)
-        DataCopyPad(gy, order, {1, valid * 8, 0, 0, 0});
+        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t *>(gy),
+                             reinterpret_cast<__ubuf__ uint8_t *>(order), 1,
+                             valid * uint32_t(sizeof(int64_t)), 0, 0, 0, 0);
+    constexpr TEventID kMetadataDrained = 0;
+    set_flag(PIPE_MTE3, PIPE_S, ::event_t(kMetadataDrained));
+    wait_flag(PIPE_MTE3, PIPE_S, ::event_t(kMetadataDrained));
 }
 
-template <uint32_t E> struct RouteHistogram {
-    TBuf<TPosition::VECCALC> h_, sum_, pad_, own_, tmp_, base_;
-    LocalTensor<int32_t> h, sum, pad, own, tmp, base;
-    __aicore__ inline void Init(TPipe &p, GM_ADDR address, int32_t owner) {
-        uint32_t cores = GetBlockNum();
-        p.InitBuffer(h_, cores * E * 4);
-        p.InitBuffer(sum_, E * 4);
-        p.InitBuffer(pad_, E * 4);
-        p.InitBuffer(own_, E * 4);
-        p.InitBuffer(tmp_, E * 4);
-        p.InitBuffer(base_, E * 4);
-        h = h_.Get<int32_t>();
-        sum = sum_.Get<int32_t>();
-        pad = pad_.Get<int32_t>();
-        own = own_.Get<int32_t>();
-        tmp = tmp_.Get<int32_t>();
-        base = base_.Get<int32_t>();
-        GlobalTensor<int32_t> gm;
-        gm.SetGlobalBuffer((__gm__ int32_t *)address);
-        DataCopy(h, gm, cores * E);
-        auto load = p.FetchEventID(HardEvent::MTE2_V);
-        SetFlag<HardEvent::MTE2_V>(load);
-        WaitFlag<HardEvent::MTE2_V>(load);
-        Duplicate(sum, 0, E);
-        Duplicate(pad, 0, E);
-        Duplicate(own, 0, E);
-        PipeBarrier<PIPE_V>();
-        for (uint32_t c = 0; c < cores; ++c) {
-            Add(sum, sum, h[c * E], E);
-            Adds(tmp, h[c * E], 15, E);
-            PipeBarrier<PIPE_V>();
-            ShiftRight(tmp.ReinterpretCast<uint32_t>(), tmp.ReinterpretCast<uint32_t>(),
-                       uint32_t(4), E);
-            PipeBarrier<PIPE_V>();
-            ShiftLeft(tmp.ReinterpretCast<uint32_t>(), tmp.ReinterpretCast<uint32_t>(), uint32_t(4),
-                      E);
-            PipeBarrier<PIPE_V>();
-            Add(pad, pad, tmp, E);
-            if (static_cast<int32_t>(c) < owner)
-                Add(own, own, tmp, E);
-            PipeBarrier<PIPE_V>();
+struct RouteHistogram {
+    static constexpr uint32_t experts = ROUTER_EXPERTS;
+    static constexpr uint32_t cores = ROUTER_WORKERS;
+    static constexpr bool cached_all =
+        uint64_t(cores) * experts * sizeof(int32_t) + histogram_bytes(experts) <
+        arch2201::kUbBytes;
+    static constexpr uint32_t vector_bytes = experts * sizeof(int32_t);
+    static constexpr uint32_t input_bytes = (cached_all ? cores : 1) * vector_bytes;
+    static constexpr uint32_t bytes =
+        input_bytes +
+        5 * vector_bytes; // end of the histogram arena; the caller places staging after it
+    __ubuf__ int32_t *h, *sum, *pad, *own, *tmp, *base;
+    __gm__ int32_t *source;
+    __aicore__ inline int32_t count(uint32_t core, uint32_t expert) {
+        return cached_all ? h[core * experts + expert] : source[core * experts + expert];
+    }
+    // COUNTER mask is established once by initialize. Each core contributes one
+    // aligned row; all arithmetic dependencies stay private to this stage.
+    __aicore__ inline void accumulate_core(__ubuf__ int32_t *values, uint32_t c, int32_t owner) {
+        constexpr uint32_t kRepeatBlocks = ONE_REPEAT_BYTE_SIZE / ONE_BLK_SIZE;
+        constexpr uint8_t repeats = 1; // COUNTER mode owns the runtime extent
+        asc_add(sum, sum, values, uint8_t(1), 1, 1, 1, 8, 8, 8);
+        asc_add_scalar(tmp, values, int32_t(kFragmentAlignment - 1), uint8_t(1), 1, 1, 8, 8);
+        pipe_barrier(PIPE_V);
+        asc_shiftright(reinterpret_cast<__ubuf__ uint32_t *>(tmp),
+                       reinterpret_cast<__ubuf__ uint32_t *>(tmp),
+                       uint32_t(__builtin_ctz(kFragmentAlignment)), uint8_t(1), 1, 1, 8, 8);
+        pipe_barrier(PIPE_V);
+        asc_shiftleft(reinterpret_cast<__ubuf__ uint32_t *>(tmp),
+                      reinterpret_cast<__ubuf__ uint32_t *>(tmp),
+                      uint32_t(__builtin_ctz(kFragmentAlignment)), uint8_t(1), 1, 1, 8, 8);
+        pipe_barrier(PIPE_V);
+        asc_add(pad, pad, tmp, uint8_t(1), 1, 1, 1, 8, 8, 8);
+        if (static_cast<int32_t>(c) < owner)
+            asc_add(own, own, tmp, uint8_t(1), 1, 1, 1, 8, 8, 8);
+        pipe_barrier(PIPE_V);
+    }
+    __aicore__ inline void initialize(GM_ADDR address, int32_t owner) {
+        h = reinterpret_cast<__ubuf__ int32_t *>(uint64_t(0));
+        sum = reinterpret_cast<__ubuf__ int32_t *>(uint64_t(input_bytes));
+        pad = reinterpret_cast<__ubuf__ int32_t *>(uint64_t(input_bytes + vector_bytes));
+        own = reinterpret_cast<__ubuf__ int32_t *>(uint64_t(input_bytes + 2 * vector_bytes));
+        tmp = reinterpret_cast<__ubuf__ int32_t *>(uint64_t(input_bytes + 3 * vector_bytes));
+        base = reinterpret_cast<__ubuf__ int32_t *>(uint64_t(input_bytes + 4 * vector_bytes));
+        source = (__gm__ int32_t *)address;
+        if (cached_all)
+            asc_copy_gm2ub(h, source, uint32_t((cores * experts) * sizeof(int32_t)));
+        constexpr TEventID load = 0; // one immediately consumed token per pipe pair
+        set_flag(PIPE_MTE2, PIPE_V, ::event_t(load));
+        wait_flag(PIPE_MTE2, PIPE_V, ::event_t(load));
+        asc_duplicate(sum, 0, experts);
+        asc_duplicate(pad, 0, experts);
+        asc_duplicate(own, 0, experts);
+        pipe_barrier(PIPE_V);
+        constexpr TEventID histogram_reuse = 0; // one immediately consumed token per pipe pair
+        // All histogram arithmetic has one runtime extent. Retain COUNTER
+        // mode across the core reduction, using the hardware count with a
+        // fixed repeat field instead of repacking runtime repeats per op.
+        constexpr uint32_t kRepeatElements = ONE_REPEAT_BYTE_SIZE / sizeof(int32_t);
+        asc_set_mask_count();
+        asc_set_vector_mask(0, experts);
+        // Choose resident versus streamed ingress once. Neither the per-core
+        // arithmetic nor its UB address needs a repeated cache-policy branch.
+        if (cached_all) {
+            uint32_t at = 0;
+            for (uint32_t c = 0; c < cores; ++c, at += experts)
+                accumulate_core(h + at, c, owner);
+        } else {
+            for (uint32_t c = 0; c < cores; ++c) {
+                set_flag(PIPE_V, PIPE_MTE2, ::event_t(histogram_reuse));
+                wait_flag(PIPE_V, PIPE_MTE2, ::event_t(histogram_reuse));
+                asc_copy_gm2ub(h, (source + (c * experts)), uint32_t((experts) * sizeof(int32_t)));
+                set_flag(PIPE_MTE2, PIPE_V, ::event_t(load));
+                wait_flag(PIPE_MTE2, PIPE_V, ::event_t(load));
+                accumulate_core(h, c, owner);
+            }
         }
-        auto vs = p.FetchEventID(HardEvent::V_S);
-        SetFlag<HardEvent::V_S>(vs);
-        WaitFlag<HardEvent::V_S>(vs);
+        asc_set_mask_norm();
+        asc_set_vector_mask(0, ~uint64_t(0));
+        constexpr TEventID vs = 0; // one immediately consumed token per pipe pair
+        set_flag(PIPE_V, PIPE_S, ::event_t(vs));
+        wait_flag(PIPE_V, PIPE_S, ::event_t(vs));
         int32_t prefix = 0;
-        for (uint32_t e = 0; e < E; ++e) {
-            base.SetValue(e, prefix + own.GetValue(e));
-            prefix += pad.GetValue(e);
+        for (uint32_t e = 0; e < experts; ++e) {
+            base[e] = prefix + own[e];
+            prefix += pad[e];
         }
     }
 };
 
-template <uint32_t E, uint32_t K, uint32_t R>
+#if defined(ROUTER_FRAGMENTS)
 __global__ __aicore__ void route_fragments(GM_ADDR ids, GM_ADDR ranks, GM_ADDR hist,
                                            GM_ADDR fragments, GM_ADDR counts, GM_ADDR offsets,
-                                           int64_t rows, GM_ADDR metadata = nullptr) {
+                                           GM_ADDR metadata, int64_t rows) {
+    constexpr uint32_t experts = ROUTER_EXPERTS, topk = ROUTER_TOP_K;
+    constexpr uint32_t tile_rows = router_layout::tile_rows(experts, topk);
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    TPipe p;
-    RouteHistogram<E> h;
-    h.Init(p, hist, GetBlockIdx());
-    TBuf<TPosition::VECCALC> ids_, ranks_;
-    p.InitBuffer(ids_, 256 * 4);
-    p.InitBuffer(ranks_, 256 * 4);
-    auto id = ids_.Get<int32_t>();
-    auto rank = ranks_.Get<int32_t>();
-    GlobalTensor<int32_t> gi, gr, gc;
-    GlobalTensor<int64_t> gf, go;
-    gi.SetGlobalBuffer((__gm__ int32_t *)ids);
-    gr.SetGlobalBuffer((__gm__ int32_t *)ranks);
-    gc.SetGlobalBuffer((__gm__ int32_t *)counts);
-    gf.SetGlobalBuffer((__gm__ int64_t *)fragments);
-    go.SetGlobalBuffer((__gm__ int64_t *)offsets);
+    InitSocState();
+    RouteHistogram h;
+    h.initialize(hist, GetBlockIdx());
+    constexpr uint32_t kIndexBytes = kIndexTileElements * sizeof(int32_t);
+    auto id = reinterpret_cast<__ubuf__ int32_t *>(uint64_t(h.bytes));
+    auto rank = reinterpret_cast<__ubuf__ int32_t *>(uint64_t(h.bytes + kIndexBytes));
+    __gm__ int32_t *gi, *gr, *gc;
+    __gm__ int64_t *gf, *go;
+    gi = (__gm__ int32_t *)ids;
+    gr = (__gm__ int32_t *)ranks;
+    gc = (__gm__ int32_t *)counts;
+    gf = (__gm__ int64_t *)fragments;
+    go = (__gm__ int64_t *)offsets;
     if (GetBlockIdx() == 0) {
         if (metadata != nullptr) {
-            TBuf<TPosition::VECCALC> off_, meta_;
-            p.InitBuffer(off_, (E + 4) * 8);
-            p.InitBuffer(meta_, (E + 1) * 32);
-            auto off = off_.Get<int64_t>(), meta = meta_.Get<int64_t>();
-            auto active = RouteMetadata<E>(h.sum, off, meta);
-            auto ready = p.FetchEventID(HardEvent::S_MTE3);
-            SetFlag<HardEvent::S_MTE3>(ready);
-            WaitFlag<HardEvent::S_MTE3>(ready);
-            GlobalTensor<int64_t> gm;
-            gm.SetGlobalBuffer((__gm__ int64_t *)metadata);
-            DataCopyPad(go, off, {1, (E + 1) * 8, 0, 0, 0});
-            DataCopy(gm, meta, (active + 1) * 4);
+            const uint32_t offset_bytes =
+                (experts + kDataBlockBytes / sizeof(int64_t)) * sizeof(int64_t);
+            const uint32_t metadata_bytes = (experts + 1) * sizeof(route_metadata_layout::Entry);
+            const uint32_t offset_address = h.bytes + 2 * kIndexBytes;
+            auto off = reinterpret_cast<__ubuf__ int64_t *>(uint64_t(offset_address));
+            auto meta =
+                reinterpret_cast<__ubuf__ int64_t *>(uint64_t(offset_address + offset_bytes));
+            auto active = write_route_metadata(h.sum, off, meta, experts);
+            constexpr TEventID ready = 0; // one immediately consumed token per pipe pair
+            set_flag(PIPE_S, PIPE_MTE3, ::event_t(ready));
+            wait_flag(PIPE_S, PIPE_MTE3, ::event_t(ready));
+            __gm__ int64_t *gm;
+            gm = (__gm__ int64_t *)metadata;
+            asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t *>(go),
+                                 reinterpret_cast<__ubuf__ uint8_t *>(off), 1,
+                                 (experts + 1) * uint32_t(sizeof(int64_t)), 0, 0, 0, 0);
+            asc_copy_ub2gm(gm, meta, uint32_t(((active + 1) * kMetadataFields) * sizeof(int64_t)));
         } else {
             int64_t prefix = 0;
-            for (uint32_t e = 0; e < E; ++e) {
-                go.SetValue(e, prefix);
-                prefix += h.sum.GetValue(e);
+            for (uint32_t e = 0; e < experts; ++e) {
+                go[e] = prefix;
+                prefix += h.sum[e];
             }
-            go.SetValue(E, prefix);
+            go[experts] = prefix;
         }
-        auto sv = p.FetchEventID(HardEvent::S_V);
-        SetFlag<HardEvent::S_V>(sv);
-        WaitFlag<HardEvent::S_V>(sv);
-        auto store = p.FetchEventID(HardEvent::V_MTE3);
-        SetFlag<HardEvent::V_MTE3>(store);
-        WaitFlag<HardEvent::V_MTE3>(store);
-        DataCopy(gc, h.sum, E);
+        constexpr TEventID sv = 0; // one immediately consumed token per pipe pair
+        set_flag(PIPE_S, PIPE_V, ::event_t(sv));
+        wait_flag(PIPE_S, PIPE_V, ::event_t(sv));
+        constexpr TEventID store = 0; // one immediately consumed token per pipe pair
+        set_flag(PIPE_V, PIPE_MTE3, ::event_t(store));
+        wait_flag(PIPE_V, PIPE_MTE3, ::event_t(store));
+        asc_copy_ub2gm(gc, h.sum, uint32_t((experts) * sizeof(int32_t)));
     }
-    int64_t groups = (rows + R - 1) / R, per_core = (groups + GetBlockNum() - 1) / GetBlockNum();
-    int64_t first = GetBlockIdx() * per_core * R * K;
-    int64_t end = (GetBlockIdx() + 1) * per_core * R * K;
-    if (end > rows * K)
-        end = rows * K;
-    auto ready = p.FetchEventID(HardEvent::MTE2_S);
-    auto reuse = p.FetchEventID(HardEvent::S_MTE2);
-    for (int64_t at = first; at < end; at += 256) {
-        uint32_t n = end - at < 256 ? end - at : 256;
-        DataCopyPad(id, gi[at], {1, n * 4, 0, 0, 0}, {false, 0, 0, 0});
-        DataCopyPad(rank, gr[at], {1, n * 4, 0, 0, 0}, {false, 0, 0, 0});
-        SetFlag<HardEvent::MTE2_S>(ready);
-        WaitFlag<HardEvent::MTE2_S>(ready);
+    int64_t groups = (rows + tile_rows - 1) / tile_rows,
+            per_core = (groups + ROUTER_WORKERS - 1) / ROUTER_WORKERS;
+    int64_t first = GetBlockIdx() * per_core * tile_rows * topk;
+    int64_t end = (GetBlockIdx() + 1) * per_core * tile_rows * topk;
+    if (end > rows * topk)
+        end = rows * topk;
+    constexpr TEventID ready = 0; // one immediately consumed token per pipe pair
+    constexpr TEventID reuse = 0; // one immediately consumed token per pipe pair
+    for (int64_t at = first; at < end; at += kIndexTileElements) {
+        uint32_t n = end - at < kIndexTileElements ? end - at : kIndexTileElements;
+        asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t *>(id),
+                             reinterpret_cast<__gm__ uint8_t *>((gi + (at))), 1,
+                             n * uint32_t(sizeof(int32_t)), 0, 0, 0, 0);
+        asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t *>(rank),
+                             reinterpret_cast<__gm__ uint8_t *>((gr + (at))), 1,
+                             n * uint32_t(sizeof(int32_t)), 0, 0, 0, 0);
+        set_flag(PIPE_MTE2, PIPE_S, ::event_t(ready));
+        wait_flag(PIPE_MTE2, PIPE_S, ::event_t(ready));
         for (uint32_t j = 0; j < n; ++j) {
-            int32_t e = id.GetValue(j);
+            int32_t e = id[j];
             if (e >= 0)
-                gf.SetValue(h.base.GetValue(e) + rank.GetValue(j), at + j);
+                gf[h.base[e] + rank[j]] = at + j;
         }
-        SetFlag<HardEvent::S_MTE2>(reuse);
-        WaitFlag<HardEvent::S_MTE2>(reuse);
+        set_flag(PIPE_S, PIPE_MTE2, ::event_t(reuse));
+        wait_flag(PIPE_S, PIPE_MTE2, ::event_t(reuse));
     }
     // Scalar GM writes must be published before the following DMA reader.
-    DataCacheCleanAndInvalid<int64_t, CacheLine::ENTIRE_DATA_CACHE, DcciDst::CACHELINE_OUT>(gf);
+    asc_dcci_entire_out();
+    constexpr TEventID kInputDrained = 0, kMetadataDrained = 0;
+    set_flag(PIPE_MTE2, PIPE_S, ::event_t(kInputDrained));
+    wait_flag(PIPE_MTE2, PIPE_S, ::event_t(kInputDrained));
+    set_flag(PIPE_MTE3, PIPE_S, ::event_t(kMetadataDrained));
+    wait_flag(PIPE_MTE3, PIPE_S, ::event_t(kMetadataDrained));
 }
 
-template <uint32_t E>
+#elif defined(ROUTER_COMPACT)
 __global__ __aicore__ void route_compact(GM_ADDR hist, GM_ADDR fragments, GM_ADDR offsets,
-                                         GM_ADDR order) {
+                                         GM_ADDR order, int64_t rows) {
+    constexpr uint32_t experts = ROUTER_EXPERTS, topk = ROUTER_TOP_K;
+    constexpr uint32_t tile_rows = router_layout::tile_rows(experts, topk);
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    TPipe p;
-    RouteHistogram<E> h;
-    h.Init(p, hist, -1);
-    TBuf<TPosition::VECCALC> data_;
-    p.InitBuffer(data_, 1024 * 8);
-    auto data = data_.Get<int64_t>();
-    GlobalTensor<int64_t> gf, go, gy;
-    gf.SetGlobalBuffer((__gm__ int64_t *)fragments);
-    go.SetGlobalBuffer((__gm__ int64_t *)offsets);
-    gy.SetGlobalBuffer((__gm__ int64_t *)order);
-    auto ready = p.FetchEventID(HardEvent::MTE2_MTE3);
-    auto reuse = p.FetchEventID(HardEvent::MTE3_MTE2);
+    InitSocState();
+    RouteHistogram h;
+    h.initialize(hist, -1);
+    auto data = reinterpret_cast<__ubuf__ int64_t *>(uint64_t(h.bytes));
+    __gm__ int64_t *gf, *go, *gy;
+    gf = (__gm__ int64_t *)fragments;
+    go = (__gm__ int64_t *)offsets;
+    gy = (__gm__ int64_t *)order;
+    constexpr TEventID ready = 0; // one immediately consumed token per pipe pair
+    constexpr TEventID reuse = 0; // one immediately consumed token per pipe pair
     // One writer per expert. DataCopyPad writes exactly n*8 bytes even when
     // neighboring experts share a 32-byte block in the compact output.
-    for (uint32_t e = GetBlockIdx(); e < E; e += GetBlockNum()) {
-        int64_t src = h.base.GetValue(e), dst = go.GetValue(e);
-        for (uint32_t c = 0; c < GetBlockNum(); ++c) {
-            int32_t count = h.h.GetValue(c * E + e);
-            for (int32_t at = 0; at < count; at += 1024) {
-                uint32_t n = count - at < 1024 ? count - at : 1024;
-                DataCopyPad(data, gf[src + at], {1, n * 8, 0, 0, 0}, {false, 0, 0, 0});
-                SetFlag<HardEvent::MTE2_MTE3>(ready);
-                WaitFlag<HardEvent::MTE2_MTE3>(ready);
-                DataCopyPad(gy[dst + at], data, {1, n * 8, 0, 0, 0});
-                SetFlag<HardEvent::MTE3_MTE2>(reuse);
-                WaitFlag<HardEvent::MTE3_MTE2>(reuse);
+    for (uint32_t e = GetBlockIdx(); e < experts; e += ROUTER_WORKERS) {
+        int64_t src = h.base[e], dst = go[e];
+        for (uint32_t c = 0; c < ROUTER_WORKERS; ++c) {
+            int32_t count = h.count(c, e);
+            for (int32_t at = 0; at < count; at += kCompactTileElements) {
+                uint32_t n = count - at < kCompactTileElements ? count - at : kCompactTileElements;
+                asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t *>(data),
+                                     reinterpret_cast<__gm__ uint8_t *>((gf + (src + at))), 1,
+                                     n * uint32_t(sizeof(int64_t)), 0, 0, 0, 0);
+                set_flag(PIPE_MTE2, PIPE_MTE3, ::event_t(ready));
+                wait_flag(PIPE_MTE2, PIPE_MTE3, ::event_t(ready));
+                asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t *>((gy + (dst + at))),
+                                     reinterpret_cast<__ubuf__ uint8_t *>(data), 1,
+                                     n * uint32_t(sizeof(int64_t)), 0, 0, 0, 0);
+                set_flag(PIPE_MTE3, PIPE_MTE2, ::event_t(reuse));
+                wait_flag(PIPE_MTE3, PIPE_MTE2, ::event_t(reuse));
             }
-            src += (count + 15) & ~15;
+            src += (count + kFragmentAlignment - 1) / kFragmentAlignment * kFragmentAlignment;
             dst += count;
         }
     }
+    constexpr TEventID kInputDrained = 0;
+    set_flag(PIPE_MTE2, PIPE_S, ::event_t(kInputDrained));
+    wait_flag(PIPE_MTE2, PIPE_S, ::event_t(kInputDrained));
 }
 
-extern "C" void dsv41_router_plan_launch(void *s, uint32_t b, uint8_t *x, uint8_t *bias,
-                                         uint8_t *ids, uint8_t *w, uint8_t *live, int64_t m,
-                                         uint32_t e, float factor, uint8_t *alt, uint8_t *images,
-                                         uint8_t *hist, uint8_t *ranks, uint8_t *fragments,
-                                         uint8_t *counts, uint8_t *offsets, uint8_t *order,
-                                         uint8_t *metadata) {
-    if (metadata != nullptr && m <= 8) {
-        if (e == 384)
-            router_kernel<384, 6, 8, true, true><<<1, nullptr, s>>>(
-                x, bias, ids, w, live, m, factor, alt, images, hist, ranks,
-                counts, offsets, order, metadata);
-        else
-            router_kernel<128, 3, 8, true, true><<<1, nullptr, s>>>(
-                x, bias, ids, w, live, m, factor, alt, images, hist, ranks,
-                counts, offsets, order, metadata);
-        return;
-    }
-    if (e == 384) {
-        router_kernel<384, 6, 4, true>
-            <<<b, nullptr, s>>>(x, bias, ids, w, live, m, factor, alt, images, hist, ranks);
-        route_fragments<384, 6, 4>
-            <<<b, nullptr, s>>>(ids, ranks, hist, fragments, counts, offsets, m, metadata);
-        route_compact<384><<<b, nullptr, s>>>(hist, fragments, offsets, order);
-    } else {
-        router_kernel<128, 3, 8, true>
-            <<<b, nullptr, s>>>(x, bias, ids, w, live, m, factor, alt, images, hist, ranks);
-        route_fragments<128, 3, 8>
-            <<<b, nullptr, s>>>(ids, ranks, hist, fragments, counts, offsets, m, metadata);
-        route_compact<128><<<b, nullptr, s>>>(hist, fragments, offsets, order);
-    }
-}
+#endif

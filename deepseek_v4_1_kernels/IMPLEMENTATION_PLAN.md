@@ -1,9 +1,10 @@
 # DeepSeek V4.1 / 910B 实施方案
 
-更新：2026-11-04。模型 `/mnt/models/DeepSeek-V4.1-Flash-1017`。
+更新：2026-11-07。模型 `/mnt/models/DeepSeek-V4.1-Flash-1017`。
 按用户要求先完成独立算子、设备自测、主代理复验与串联，再处理全链路替换。
-优先使用 AscendFlow；缺失能力暂用 Ascend C，不以大规模编译器修改阻塞交付。
-小 bug / 通用小特性可以在独立 compiler worktree 修复，并单独验证。
+当前将实际使用的 AF 算子迁移为提前编译的裸 Ascend C；数值、Graph、
+性能不回退与 PMU/roofline 资格见[迁移记录](docs/native_migration.md)。
+既有原生 grouped GEMM 保持不动，不迁移已弃用的 AF grouped / 单专家入口。
 
 2026-10-27 下一步专项见 [CED 与 bounded replay 实施方案](../docs/design/deepseek_v41_prefill_optimizations.md)。
 CED已接通NPU eager prefill；单卡CPU卸载入口默认同时开启CED与encoder replay。
@@ -63,15 +64,15 @@ NPU Graph 保持开启；权重/cache/workspace 地址稳定；forward 不进行
 
 详细实现和当前证据维护在[算子清单](OPERATOR_STATUS.md)，避免将计划当作完成状态。
 
-- AscendFlow：C0/C1/C2 attention、draft 非因果 attention、RMSNorm、clipped SwiGLU、
-  BF16 dense/wo_a/shared MLP、mHC projection/combine/post/head。
+- 新迁移的 Ascend C：C0/C1/C2 attention、draft 非因果 attention、RMSNorm、clipped SwiGLU、
+  BF16 dense/wo_a/shared MLP、W8A8、mHC projection/combine/post/head。
 - Ascend C：固定 arch22 QLI、RoPE/INT8 quant/cache scatter、C1/C2 pool/state、
   mHC Sinkhorn、Engram hash/history/gate/host FP8 decode、dense FP8 loader、router、CED、DSpark verify预算排序。
 - draft attention 直接读取 INT32 页表和 BF16 分页 KV，不生成 GM 窗口副本。
-  使用 AscendFlow 与独立 CPU 数值参考，已通过设备及更新输入 Graph 验证。
+  使用 Ascend C 与独立 CPU 数值参考，当前迁移资格按算子清单记录。
   旧 Ascend C 窗口算子与独立 GM gather 已移除，通用 DMA 编译器回归独立保留。
 
-早期算子由并行代理实现；当前按用户要求由主代理独立实现与自测，设备测试显式绑定物理卡。
+本轮按用户授权并行迁移，由主代理集成与复验；设备测试显式绑定物理卡。
 每项覆盖真实 shape/dtype/layout/scale/clamp、独立 CPU 参考、小 batch（含6）、较大 batch、
 边界/空输入/尾部、alias/canary、非默认 stream 以及更新输入的 Graph replay。
 新串联覆盖 compressor→RoPE/quant/QLI→attention、mHC→shared/router→post/head、
@@ -79,7 +80,8 @@ Engram hash→真实 host gather→wkv→gate；accepted prefix 排除 rejected/
 全模型调度器接线不由这些合成串联测试代替。
 
 QLI 保留上游 INT32 dot、ReLU/1024→FP16、head weight×Q scale 的 FP16 舍入、
-FP32 head reduction 再乘 K scale 的顺序。六个 vendor 头保持固定参考快照字节一致。
+FP32 head reduction 再乘 K scale 的顺序。新QLI使用项目自有Ascend C/DeepJIT，
+旧vendor只保留在独立基线归档中，不参与生产编译；新实现资格尚待完成。
 Q quant 使用 FP16-rounded scale；K codes 使用 FP32 dynamic scale，cache scale 才舍入 FP16。
 C2 pool 保留 FP32，再 BF16 handoff / norm；完成位置为 odd，RoPE anchor 为 first/even。
 mHC 使用上一连接的 pre；新 triplet.pre 属于下一连接。head 使用最后 pre，不引入旧 V4 hc_head_fn。
@@ -87,13 +89,14 @@ Engram dense FP8 scales 按32×32 block；表本身按每行32元素一组，二
 
 ## 高效构建
 
-独立源码位于本目录，编译器位于忽略的 `AscendFlow/` worktree。
-原生组件和 AscendFlow 算子/shape 分开增量缓存，默认并发2，每项300秒进程组上限。
-key 包含传递依赖、编译器/SDK身份、flags 与显式参数；只改文档/测试不重编。
-AscendFlow 追踪实际 DSL helper 依赖，并纳入整个 compiler src。
+独立源码位于本目录，CMake按native组件增量构建host/AICPU，AICore使用DeepJIT。
+bind稳定且影响代码生成的K/N、heads/head_dim、top-k、tile可为constexpr，只准备实际配置；
+live M、有效长度、路由、页表内容及实际核数/grid保留为运行参数。
+构建核验所选源码、共享头及 CMake 身份；CMake 跟踪编译依赖。
 不可覆盖的真实产物路径通过原子 symlink 发布；旧库/Graph 继续保留旧真实产物。
 不编译 vllm-ascend 全库，不在 import/forward 编译，不绑定现有 monkey-patch 包构建。
-独立 `.venv` 复用系统 Torch/TorchNPU，editable 本地 AscendFlow，不改原 compiler 环境。
+独立 `.venv` 复用系统 Torch/TorchNPU；生产构建与加载无需 AF、xDSL 或 Z3。
+忽略的 `AscendFlow/` worktree 仅供历史基线与独立编译器回归。
 命令与性能口径见[构建说明](docs/build.md)。wheel / 注册方式留到模型接线阶段确定。
 
 ## 后续模型接线
@@ -106,8 +109,9 @@ AscendFlow 追踪实际 DSL helper 依赖，并纳入整个 compiler src。
 4. CED tail-aware runner、DSpark draft/verify/accepted-prefix scheduler、任务质量与端到端性能。
 
 现有 Engram 2.06 GiB注册与跨2GiB地址证明机制可用，不能证明完整表容量。
-QLI supportFd=false 保留上游小 T 调度；candidate consumer 仍 full QK 后 mask，尚无候选内稀疏 QK。
-mHC所有token数统一为AscendFlow IEEE FP32 Cube/AIV流水线，仍需优化FP32搬运与Sinkhorn/post；
+旧QLI的小T调度与candidate consumer full-QK后mask是历史基线边界；
+新实现的调度、候选计算范围与性能须按最终代码重新验收。
+mHC所有token数迁移为原生 IEEE FP32 Cube/AIV流水线，保留两处 BF16 边界；
 wo_a已改为直接读取checkpoint布局，32K去掉2 GiB副本；BM128/BN256独立验证通过。
 大M dense仍需调优；新mHC/wo_a已通过32K server、跨块及target/draft Graph1..8回归，
 同进程仅切换wo_a的A/B吞吐提升9.6%，不将该收益归为单独mHC效果；显存预算复测见[记录](docs/mxfp4_prefill.md)。

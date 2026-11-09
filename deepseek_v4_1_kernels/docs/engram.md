@@ -150,7 +150,7 @@ ACL allocation 对照的随机 event span 为 M1 5.00、M6 8.18、M128 99.62、M
 不能把差异确定归因于 NUMA 或大页。上线可优先评估 ACL 分配与文件加载内存预算的关系，
 目前保留显式 allocation 选项，不暗中复制一份表。
 
-CPU 对照使用 `benchmarks/engram_cpu.cpp` 的 **单线程、未做 NEON gather 调优** C++
+CPU 对照使用 `tests/support/engram_cpu.cpp` 的 **单线程、未做 NEON gather 调优** C++
 软件解码，写入 pinned BF16 output，再 H2D。计时是 Python 调用的完整请求 wall time，
 包含 CPU decode、H2D、提交和同步：
 
@@ -179,11 +179,6 @@ double buffering、批量读取/相同行合并等优化空间；应先看全模
 ASCEND_RT_VISIBLE_DEVICES=2 deepseek_v4_1_kernels/.venv/bin/python \
   -m deepseek_v4_1_kernels.tests.operators.test_engram \
   --library deepseek_v4_1_kernels/build/native/libdsv41_kernels.so
-
-ASCEND_RT_VISIBLE_DEVICES=2 deepseek_v4_1_kernels/.venv/bin/python \
-  -m deepseek_v4_1_kernels.benchmarks.engram_host --numa 4 --allocation mmap \
-  --tokens 1 6 128 1024 --backing-mib 2049 --rounds 7 --launches 32 \
-  --output /tmp/engram-numa4.jsonl
 ```
 
 32 个测试项包含 host/HBM、所有 65,536 个 E4M3/E8M0 编码对、独立 CPU decoder baseline、
@@ -198,3 +193,5 @@ ASCEND_RT_VISIBLE_DEVICES=2 deepseek_v4_1_kernels/.venv/bin/python \
 
 状态：Ascend C 实现完成；910B3 单算子和 Graph 验证完成；完整 188.8 GiB 表注册、真实
 checkpoint gather、全模型集成、任务质量及最终端到端性能尚未验证。
+
+性能采集与逐组件 fixture 使用[统一 benchmark 合同](../benchmarks/README.md)；旧计时驱动不再提供。

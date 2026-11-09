@@ -20,6 +20,12 @@ def make_case(
     page_size=128,
     signed=False,
     reference_rows=None,
+    heads=32,
+    depth=128,
+    topk=512,
+    cores=None,
+    candidate_blocks=23,
+    plan_factory=None,
 ):
     torch.manual_seed(seed)
     batch, total = len(row_counts), sum(row_counts)
@@ -32,12 +38,12 @@ def make_case(
     )
     blocks = max(1, batch * per_request)
     pages = torch.randperm(blocks).reshape(batch, per_request).int()
-    q = torch.randint(-128, 128, (total, 32, 128), dtype=torch.int8)
-    k = torch.randint(-128, 128, (blocks, page_size, 128), dtype=torch.int8)
-    w = (torch.rand((total, 32)) * 0.5 + (-0.25 if signed else 0.1)).half()
-    qs = (torch.rand((total, 32)) * 0.02 + 0.001).half()
+    q = torch.randint(-128, 128, (total, heads, depth), dtype=torch.int8)
+    k = torch.randint(-128, 128, (blocks, page_size, depth), dtype=torch.int8)
+    w = (torch.rand((total, heads)) * 0.5 + (-0.25 if signed else 0.1)).half()
+    qs = (torch.rand((total, heads)) * 0.02 + 0.001).half()
     ks = (torch.rand((blocks, page_size)) * 0.02 + 0.001).half()
-    plan = QLIPlan(
+    plan = (QLIPlan if plan_factory is None else plan_factory)(
         cu,
         lengths,
         pages,
@@ -45,11 +51,12 @@ def make_case(
         residual=residual,
         page_size=page_size,
         candidate_mode=mode,
+        heads=heads, depth=depth, topk=topk, cores=cores,
         library_dir=library_dir,
     )
     device_inputs = [x.npu() for x in (q, k, w, qs, ks)]
     if padded:
-        kb = torch.empty((blocks, page_size + 16, 128), dtype=torch.int8, device="npu")
+        kb = torch.empty((blocks, page_size + 16, depth), dtype=torch.int8, device="npu")
         ksb = torch.empty((blocks, page_size + 16), dtype=torch.float16, device="npu")
         kb[:, :page_size].copy_(device_inputs[1])
         ksb[:, :page_size].copy_(device_inputs[4])
@@ -60,7 +67,7 @@ def make_case(
         # Nontrivial sparse, unsorted candidate sets; <512 reachable K exercises
         # upstream fill with reachable noncandidate positions.
         for row in range(total):
-            chosen = torch.randperm(max(1, (max(lengths, default=0) + 7) // 8))[:23]
+            chosen = torch.randperm(max(1, (max(lengths, default=0) + 7) // 8))[:candidate_blocks]
             candidate_input[row, : chosen.numel()] = chosen.int()
         candidate_device = candidate_input.npu()
     else:
@@ -81,9 +88,9 @@ def make_case(
         row_indices=reference_rows,
     )
     output_storage = torch.full(
-        (total * 512 + 128,), -1234567, dtype=torch.int32, device="npu"
+        (total * topk + 128,), -1234567, dtype=torch.int32, device="npu"
     )
-    output = output_storage[: total * 512].view(total, 512)
+    output = output_storage[: total * topk].view(total, topk)
     ws_storage = torch.full(
         (plan.workspace_bytes + 512,), 173, dtype=torch.uint8, device="npu"
     )
@@ -93,7 +100,7 @@ def make_case(
     )
     torch.npu.synchronize()
     compare(result if reference_rows is None else result[reference_rows], score, valid)
-    assert bool((output_storage[total * 512 :].cpu() == -1234567).all()), (
+    assert bool((output_storage[total * topk :].cpu() == -1234567).all()), (
         "output canary"
     )
     assert bool((ws_storage[plan.workspace_bytes :].cpu() == 173).all()), (

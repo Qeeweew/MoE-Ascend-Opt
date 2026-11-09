@@ -10,13 +10,13 @@ import numpy as np
 
 
 def run(args):
-    from ascendflow.device import health_snapshot
+    from deepseek_v4_1_kernels.runtime.health import health_snapshot
 
     args.output.mkdir(parents=True, exist_ok=False)
     health = health_snapshot(args.physical, args.output)
     import torch
     import torch_npu  # noqa: F401
-    from deepseek_v4_1_kernels.benchmarks.int4_gemm import matched_weights
+    from deepseek_v4_1_kernels.tests.support.quant_weights import matched_weights
     from deepseek_v4_1_kernels.ops.quant_grouped_gemm import NativeGroupedGemm, geometry
 
     torch.set_num_threads(4)

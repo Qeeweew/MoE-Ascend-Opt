@@ -20,14 +20,12 @@ prefix 和物理 token index 遵守分配器合同。API 无 batch 上限，较�
 支持 SWA 页回收后映射改变。没有将模型上下文缩小，也没有复用逻辑位置推断物理页。
 每8个请求由一个核拥有，以保持 CU/lengths 相邻缓存行的单核写入归属。
 
-consumer 的精确约束：`DraftAttention` 的 `copy_window_pages` 对零行 fragment
-仍读取 clamp 后的页表整数，两个列号均限制在 `[0, columns-1]`；对应
-`N.copy(valid_rows=0)` 不读取任何 KV。该保证来自 AscendFlow 的
-[零行前缀访问合同](../../AscendFlow/docs/development/memory-contracts.md)，且实际
-consumer 已用未使用表项为负 canary 的输入验证。SGLang `_bucket` 用 `torch.zeros`
+consumer 的精确约束：当前 native `DraftAttention` 的 `load_paged` 在有效行数为0时
+直接返回，先于页表和 KV 读取；非空 fragment 仅翻译实际窗口内的页。
+SGLang `_bucket` 用 `torch.zeros`
 一次性初始化**所有**页表整数，随后只原地更新有效页；因此未使用表项始终为已定义
 的0或历史值，而不是未初始化内存。请求变为 dummy 时长度0与slot−1照常更新，
-遗留表值仅允许被零行 fragment 读作元数据，不得导致 KV 访问。公共接口调用者
+遗留表值不得导致窗口外的 KV 访问。公共接口调用者
 同样须先初始化整张表；不能用 `torch.empty` 的未初始化部分代替这个前提。
 
 接口要求输出起始地址32B对齐，SGLang生产输出由Torch分配并满足此条件；每组8行的页表边界为
@@ -104,13 +102,11 @@ ASCEND_RT_VISIBLE_DEVICES=5 ASCEND_DEVICE_ID=0 TASK_QUEUE_ENABLE=0 \
   deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests.operators.test_page_metadata \
   --physical 5 --library runs/metadata/build/libdsv41_kernels.so --attention-only \
   --report runs/metadata/attention.json
-ASCEND_RT_VISIBLE_DEVICES=5 ASCEND_DEVICE_ID=0 TASK_QUEUE_ENABLE=0 \
-  deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.benchmarks.page_metadata \
-  --physical 5 --library runs/metadata/build/libdsv41_kernels.so --matrix \
-  --report runs/metadata/timing.json
 ```
 
 性能入口的 `--profile native|baseline` 发出3次 isolated eager launch。msprof op 的
 `--kernel-name='*draft_page_metadata_kernel*'` 选融合核，`--kernel-name='Index_*'`
 选旧整表翻译；`--aic-metrics=Roofline --launch-count=1` 采集 PMU。
 当前原始结果位于仓库忽略的 `runs/decode-opt-20261106/metadata/`。
+
+性能采集与逐组件 fixture 使用[统一 benchmark 合同](../benchmarks/README.md)；旧计时驱动不再提供。

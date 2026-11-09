@@ -15,14 +15,17 @@ SGLang，而不维护 SGLang 或 `sgl-kernel-npu` 的源码分叉。
   BF16 输入/输出；其他 FP8 计算改用 BF16，必要的 FP32 统计和状态保留。
   需要支持 CED，按最后 KV source 确定切点，后半段 prefill 只计算请求窗口尾部。
   详细实施方案与当前缺口见 `deepseek_v4_1_kernels/IMPLEMENTATION_PLAN.md`。
-- 当前先交付独立算子并测试，再考虑全链路替换：INT8 QLI 直接移植固定版本
-  vllm-ascend 的 arch22 代码，Engram FP8 解码 / host gather 使用 Ascend C
-  （重点参考 asc-devkit），attention 与简单浮点算子使用 AscendFlow。
-  暂不大规模扩展编译器；小 bug / 小通用特性可以修复，确有编译器问题须给最小复现并及时报告。
+- 当前先交付独立算子并测试，再考虑全链路替换：INT8 QLI 使用项目自有Ascend C实现，
+  固定版本vllm-ascend arch22只作为独立语义/性能基线，不进入生产编译依赖；Engram FP8 解码 / host gather 使用 Ascend C
+  （重点参考 asc-devkit）。当前统一重构全部 native 算子，默认使用 Ascend C C++ API，
+  Cube 可使用 CATLASS。CMake 构建 host 扩展，AICore 采用 DeepJIT；AICPU metadata 暂留 AOT。
+  既有原生 quant_grouped_gemm 也审查参数、布局和同步组织，不无故改算法；
+  已弃用的 AF grouped GEMM / 单专家验收接口不迁移、不接回生产。
   新算子接口只服务 V4.1 / 910B，不承担旧 V4 或其他芯片的兼容工作。
-- 后续独立算子继续补齐；若 AscendFlow 当前缺少必要能力，暂用 Ascend C 显式实现，
-  仍沿用 asc-devkit API 合同、独立数值参考和 Graph 验收，不以此启动大规模编译器扩展。
-- 用户当前要求不使用 subagent，由主代理实现、复核和自测。测试显式绑定物理NPU，
+- 后续独立算子使用 Ascend C，沿用 asc-devkit API 合同、独立数值参考和 Graph 验收。
+  迁移不得导致性能回退；结合 msprof op PMU 做 roofline 分析，针对实际瓶颈继续优化。
+  区分有效/补齐计算、L2 前端 GM 流量与物理 HBM 流量，不伪造不可观测的屋顶。
+- subagent 使用遵循当轮用户授权；本轮明确要求前置基础通过后并行迁移与优化，主代理负责公共层、集成、复核和自测。测试显式绑定物理NPU，
   构建与测试产物分目录，避免重编译覆盖已加载的库。
   Engram 优先验证注册 host memory 的实际设备读取和性能，不能只凭 API 成功推断可用。
 - 新镜像中的 SGLang 算子兼容性需要逐项确认。先沿实际模型调用路径定位缺失算子、
@@ -30,8 +33,17 @@ SGLang，而不维护 SGLang 或 `sgl-kernel-npu` 的源码分叉。
   Ascend 型号支持该算子，就推断 910B 可用。
 - DeepSeek V4.1 新增的 910B kernel 先独立存放在仓库根目录
   `deepseek_v4_1_kernels/`，包括按需添加的 Ascend C、Python / Triton 和
-  host launch / tiling 代码。AscendFlow算子接口统一使用工具链JIT，热循环预绑定、Graph捕获前预热；显式离线构建仅供独立验收，
-  native算子仍显式按组件增量构建。产物以不可覆盖路径原子发布；wheel与SGLang接入方式待定，
+  host launch / tiling 代码。host 显式按组件增量构建；device 使用 DeepJIT 按需准备或显式预编译，
+  bind 时已知且影响代码生成的稳定几何（如 heads/head_dim、层 K/N、tile 配置）可纳入
+  DeepJIT key，用模板/constexpr 消除运行时工作，只编译实际使用的配置，不预展开维度
+  的笛卡尔积。live 长度、路由和 page 内容保留运行时；persistent worker 数在 prepare
+  查询并确定后进入 JIT 计划、device 使用 constexpr，launch grid 必须匹配，不写死核数。
+  Cube 边界 extent 可动态。
+  热循环预绑定、Graph 捕获前预热，热路径与 replay 不编译。
+  统一规范见 `deepseek_v4_1_kernels/native/CONVENTIONS.md`、`native/JIT_HOST_API.md`，
+  全组件方案和构建设计见 `docs/native_refactor_plan.md`、`docs/deepjit_integration.md`。
+  QLI 重写需与原先已优化的上游基线比较，结合 910B PMU/roofline 审查并验证实际优化。
+  产物以不可覆盖路径原子发布；wheel与SGLang接入方式待定，
   不预先并入 `moe_ascend_npu/`。算子资格见该目录 `OPERATOR_STATUS.md`。
   调用接口统一在 `ops/`，共享运行逻辑在 `runtime/`，离线构建在 `builders/`；
   测试组与运行入口见 `deepseek_v4_1_kernels/tests/README.md`。

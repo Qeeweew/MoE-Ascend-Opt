@@ -1,48 +1,67 @@
-"""The optional compact row tile keeps the original K reduction partition."""
+"""Pure C++ host tiling across runtime dimensions and synthetic core grids."""
+
+import subprocess
+from pathlib import Path
 
 import pytest
 
-from deepseek_v4_1_kernels.ops.mhc import MHC
+
+@pytest.fixture(scope="module")
+def probe(tmp_path_factory):
+    native = Path(__file__).resolve().parents[2] / "native"
+    directory = tmp_path_factory.mktemp("mhc_host_plan")
+    source = directory / "probe.cpp"
+    source.write_text(r"""
+#include <mhc/params.h>
+#include <cstdlib>
+int main(int argc,char** argv) {
+    using namespace mhc;
+    auto rows=std::strtoull(argv[1],nullptr,10);
+    unsigned b=std::strtoul(argv[2],nullptr,10),h=std::strtoul(argv[3],nullptr,10);
+    unsigned aic=std::strtoul(argv[4],nullptr,10),aiv=std::strtoul(argv[5],nullptr,10);
+    auto p=project_plan(rows,b,h,aic,aiv);
+    if(!p.panel_k || p.panel_k%kPanelKAlignment) return 1;
+    if(rows>kStatsRowCapacity && (!p.l1_tile_k || p.l1_tile_k%kMmadK)) return 1;
+    if(p.padded_rows<rows || p.padded_rows%p.tile_rows || p.projection_columns!=b*(b+2)) return 2;
+    if(rows<=kStatsRowCapacity) {
+        if(SmallProjectionLayout(p.panel_k).bytes>arch2201::kUbBytes) return 3;
+        if(SmallProjectionLayout(2*p.panel_k).bytes<=arch2201::kUbBytes) return 3;
+    } else {
+        if(ProjectionVectorLayout(p.tile_rows,p.panel_k,p.projection_stride).bytes>arch2201::kUbBytes) return 3;
+        if(uint64_t(kSlots)*p.tile_rows*p.l1_tile_k*sizeof(float)+uint64_t(p.projection_stride)*p.panel_k*sizeof(float)>arch2201::kL1Bytes) return 4;
+    }
+    if(p.vector_groups>aiv || !p.vector_groups) return 5;
+    if(rows>kStatsRowCapacity && (!p.cube_groups || p.cube_groups>aic || p.cube_groups!=p.splits*p.row_groups)) return 6;
+    auto t=combine_tile(b,h);
+    if(!t || CombineLayout(b,h,t).bytes>arch2201::kUbBytes) return 7;
+    t=post_tile(rows?rows:1,b,h,aiv,true);
+    if(!t || PostLayout(b,h,t).bytes>arch2201::kUbBytes) return 8;
+}
+""")
+    executable = directory / "probe"
+    subprocess.run(
+        [
+            "g++",
+            "-std=c++17",
+            "-O2",
+            "-I",
+            str(native),
+            str(source),
+            "-o",
+            str(executable),
+        ],
+        check=True,
+    )
+    return executable
 
 
-@pytest.mark.parametrize("flag", [None, "0"])
-def test_default_geometry_preserves_existing_workspaces(monkeypatch, flag):
-    if flag is None:
-        monkeypatch.delenv("DSV41_MHC_PROJECT_BM64", raising=False)
-    else:
-        monkeypatch.setenv("DSV41_MHC_PROJECT_BM64", flag)
-    assert MHC.project_geometry(9) == (128, 128, 10)
-    assert MHC.project_geometry(48) == (128, 128, 10)
-    assert MHC.project_geometry(64) == (128, 128, 10)
-
-
-def test_compact_geometry_keeps_vector_and_prefill_boundaries(monkeypatch):
-    monkeypatch.setenv("DSV41_MHC_PROJECT_BM64", "1")
-    for m, expected in (
-        (0, (128, 0, 10)),
-        (1, (128, 128, 10)),
-        (8, (128, 128, 10)),
-        (9, (64, 64, 10)),
-        (48, (64, 64, 10)),
-        (64, (64, 64, 10)),
-        (65, (128, 128, 10)),
-        (96, (128, 128, 10)),
-        (128, (128, 128, 10)),
-        (257, (128, 384, 6)),
-        (1024, (128, 1024, 2)),
-        (8192, (128, 8192, 1)),
-        (131073, (128, 131200, 1)),
-    ):
-        assert MHC.project_geometry(m) == expected
-
-
-def test_geometry_opt_in_preserves_all_k_split_transitions(monkeypatch):
-    samples = list(range(0, 2049)) + [8192, 32768, 131073]
-    monkeypatch.setenv("DSV41_MHC_PROJECT_BM64", "0")
-    baseline = {m: MHC.project_geometry(m) for m in samples}
-    monkeypatch.setenv("DSV41_MHC_PROJECT_BM64", "1")
-    for m in samples:
-        geometry = MHC.project_geometry(m)
-        assert geometry[2] == baseline[m][2]
-        if not 9 <= m <= 64:
-            assert geometry == baseline[m]
+@pytest.mark.parametrize("cores", [(1, 2), (7, 14), (12, 24), (20, 40)])
+@pytest.mark.parametrize(
+    "branches,width", [(1, 128), (3, 768), (4, 5120), (5, 768), (8, 8192)]
+)
+def test_resource_bounds_and_runtime_grid(probe, cores, branches, width):
+    for rows in (0, 1, 6, 9, 33, 129, 257, 2048, 131073):
+        subprocess.run(
+            [str(probe), str(rows), str(branches), str(width), *map(str, cores)],
+            check=True,
+        )
