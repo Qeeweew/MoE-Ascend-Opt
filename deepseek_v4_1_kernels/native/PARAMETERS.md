@@ -29,8 +29,8 @@ cache/state 总容量和查询的 worker budget 继续进入 JIT，所有入口�
 | [ced](ced/README.md) | metadata window/small_map计划；copy row bytes、scatter/fill和worker预算 | batch/capacity/map/source/output rows；地址、CU/map内容、有效copy索引 |
 | [dspark_schedule](dspark_schedule/README.md) | prepare/rank、gamma、workspace columns、worker budget | rows/GM stride；地址、confidence/survival、budget/min/max/epsilon政策 |
 | [fp8_weight](fp8_weight/README.md) | 当前shard rows/cols和workers；E4M3/E8M0、32×32 scale布局派生 | 地址、codes/scales/LUT/group offsets、实际尾块 |
-| [mxfp4_weight](mxfp4_weight/README.md) | 当前K/N/panel-K/block-N/compact格式和workers | 地址、压缩codes/scales；实际尾panel |
-| [quant_grouped_gemm](quant_grouped_gemm/README.md) | K/N/experts/encoding、实际BM/BN、step/panel计划、workers | 六个地址、expert metadata与实际路由行数；Cube有效extent |
+| [mxfp4_weight](mxfp4_weight/README.md) | 当前K/N、启动UB chunk、compact格式和workers | 地址、压缩codes/scales；实际尾panel |
+| [quant_grouped_gemm](quant_grouped_gemm/README.md) | K/N/experts/encoding、实际BM/BN、workers；StepK/UB容量派生 | 六个地址、expert metadata与实际路由行数；Cube有效extent |
 | [grouped_gemm_metadata](grouped_gemm_metadata/README.md) | AICPU暂留AOT，无AICore JIT入口 | ends内容、experts/capacity、active count与输出地址 |
 
 `host_memory`提供注册/注销及存活期管理，没有device入口、JIT变体或事件池。

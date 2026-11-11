@@ -28,7 +28,7 @@ def live_dp_counts(device, ranks):
 def _projections(experts, hidden, width, device):
     from deepseek_v4_1_kernels.ops import NativeGroupedGemm
 
-    result, packing = [], []
+    result = []
     for k, n in ((hidden, 2 * width), (width, hidden)):
         result.append(
             NativeGroupedGemm(
@@ -38,14 +38,11 @@ def _projections(experts, hidden, width, device):
                 device=torch.device("npu", device),
             )
         )
-        params = result[-1].params
-        packing.append((params["PANEL_K"], params["PACK_N"]))
-    return tuple(result), tuple(packing)
+    return tuple(result)
 
 
 def projections(experts, hidden, width, policy="small"):
-    # Packing is common to decode and prefill; keep the old call contract for
-    # checkpoint adapters while preparing all native geometries on this device.
+    # Canonical NZ weights are shared by decode/prefill compute geometries.
     if policy not in ("small", "large"):
         raise ValueError("unknown expert projection policy")
     return _projections(experts, hidden, width, torch.npu.current_device())
@@ -168,16 +165,10 @@ def compact_prefill(batch):
 
 
 @cache
-def weight_packer(k, n, panel_k, block_n, device):
+def weight_packer(k, n, device):
     from deepseek_v4_1_kernels.ops import MXFP4WeightPacker
 
-    return MXFP4WeightPacker(
-        k,
-        n,
-        panel_k=panel_k,
-        block_n=block_n,
-        device=device,
-    )
+    return MXFP4WeightPacker(k, n, device=device)
 
 
 class ResidentMXFP4Method(FusedMoEMethodBase):
@@ -244,7 +235,7 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
             param.weight_loader = self.weight_loader
             layer.register_parameter(name, param)
         self.layer = layer
-        _, self.packing = projections(self.e, self.h, self.i, "small")
+        projections(self.e, self.h, self.i, "small")
 
     def create_moe_runner(self, layer, moe_runner_config):
         if (
@@ -304,26 +295,23 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
         if len(self.pending) == 6:
             c = torch.cat((self.pending[0], self.pending[2]))
             s = torch.cat((self.pending[1], self.pending[3]))
-            for pair, k, n, target, packing in (
+            for pair, k, n, target in (
                 (
                     (c, s),
                     self.h,
                     2 * self.i,
                     (self.layer.gate_up_packed, self.layer.gate_up_scales),
-                    self.packing[0],
                 ),
                 (
                     (self.pending[4], self.pending[5]),
                     self.i,
                     self.h,
                     (self.layer.down_packed, self.layer.down_scales),
-                    self.packing[1],
                 ),
             ):
                 converter = weight_packer(
                     k,
                     n,
-                    *packing,
                     self.device,
                 )
                 converter.load_cpu(
@@ -346,7 +334,7 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
 
         if self.pending or not all(all(parts) for parts in self.loaded):
             raise RuntimeError("incomplete resident MXFP4 expert weights")
-        (up, down), _ = projections(self.e, self.h, self.i, "small")
+        up, down = projections(self.e, self.h, self.i, "small")
         self.local_experts = MXFP4LocalExperts(
             up,
             down,

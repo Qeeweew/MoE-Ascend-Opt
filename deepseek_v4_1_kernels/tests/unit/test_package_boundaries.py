@@ -20,7 +20,7 @@ import deepseek_v4_1_kernels.builders.w8a8
 from deepseek_v4_1_kernels.tests.references.quant_packing import pack_experts
 import numpy as np
 pack_experts([(np.zeros((64,16), dtype=np.uint8),
-               np.full((64,1), 127, dtype=np.uint8))], n=64, k=32, count=1, panel_k=32)
+               np.full((64,1), 127, dtype=np.uint8))], n=64, k=32, count=1)
 assert 'torch' not in sys.modules
 assert 'torch_npu' not in sys.modules
 assert 'ascendflow' not in sys.modules

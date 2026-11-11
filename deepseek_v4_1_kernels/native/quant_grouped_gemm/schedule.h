@@ -10,7 +10,7 @@ struct Tile {
 };
 
 // Monotone cursor: each actor visits the compact expert table only once.
-// A global cyclic task assignment carries N-stripe imbalance across experts.
+// A global cyclic task assignment carries N-tile imbalance across experts.
 template <int TileRows, int TileColumns> struct Schedule {
     // Eight-by-eight task swizzle reuses neighboring panels across cores.
     static constexpr uint32_t kSwizzleTiles = 8;

@@ -30,9 +30,9 @@ def main(args):
     rng = np.random.default_rng(41)
     records = []
 
-    def check(codes, scales, k, n, pk, bn, label):
+    def check(codes, scales, k, n, pk, label):
         op = MXFP4WeightPacker(
-            k, n, panel_k=pk, block_n=bn, compact_scales=args.compact_scales
+            k, n, panel_k=pk, compact_scales=args.compact_scales
         )
         p = torch.empty(n * k // 8, dtype=torch.int32, device="npu:0")
         s = torch.empty(
@@ -49,8 +49,6 @@ def main(args):
             k=k,
             n=n,
             count=1,
-            panel_k=pk,
-            block_n=bn,
             compact_scales=args.compact_scales,
         )
         times = []
@@ -78,7 +76,7 @@ def main(args):
             changed_scales = (104 + (scales.astype(np.int16) - 104 + 7 * generation) % 40).astype(np.uint8)
             expected_p, expected_s = pack_experts(
                 [(changed_codes, changed_scales)], k=k, n=n, count=1,
-                panel_k=pk, block_n=bn, compact_scales=args.compact_scales,
+                compact_scales=args.compact_scales,
             )
             with torch.npu.stream(stream):
                 op.codes.copy_(torch.from_numpy(changed_codes))
@@ -93,26 +91,24 @@ def main(args):
             label=label,
             k=k,
             n=n,
-            panel_k=pk,
-            block_n=bn,
             load_ms=statistics.median(times),
         )
         records.append(record)
         print(record, flush=True)
 
-    for k, n, pk, bn in (
-        (32, 64, 32, 64),
-        (64, 64, 64, 64),
-        (96, 64, 96, 64),
-        (160, 64, 160, 64),
-        (5120, 576, 256, 64),
-        (288, 5120, 288, 128),
+    for k, n, pk in (
+        (32, 64, 32),
+        (64, 64, 64),
+        (96, 64, 96),
+        (160, 64, 160),
+        (5120, 576, 256),
+        (288, 5120, 288),
     ):
         codes = rng.integers(0, 256, (n, k // 2), dtype=np.uint8)
         scales = (
             np.arange(n * k // 32).reshape(n, k // 32) % 40 + 104
         ).astype(np.uint8)
-        check(codes, scales, k, n, pk, bn, "synthetic-all-nibbles-and-exponents")
+        check(codes, scales, k, n, pk, "synthetic-all-nibbles-and-exponents")
     if args.checkpoint:
         for expert in (0, 383):
             c13, s13 = checkpoint(args.checkpoint, [expert], "gate_up")
@@ -121,14 +117,13 @@ def main(args):
                 lo, hi = rank * 288, (rank + 1) * 288
                 c = np.concatenate((c13[0][lo:hi], c13[0][2304 + lo : 2304 + hi]))
                 s = np.concatenate((s13[0][lo:hi], s13[0][2304 + lo : 2304 + hi]))
-                check(c, s, 5120, 576, 256, 64, f"expert{expert}-rank{rank}-up")
+                check(c, s, 5120, 576, 256, f"expert{expert}-rank{rank}-up")
                 check(
                     c2[0][:, lo // 2 : hi // 2],
                     s2[0][:, lo // 32 : hi // 32],
                     288,
                     5120,
                     288,
-                    128,
                     f"expert{expert}-rank{rank}-down",
                 )
     (args.output / "result.json").write_text(

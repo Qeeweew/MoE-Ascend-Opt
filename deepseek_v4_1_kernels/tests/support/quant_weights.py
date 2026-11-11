@@ -3,7 +3,7 @@
 import numpy as np
 
 
-def matched_weights(n, k, panel_k, block_n):
+def matched_weights(n, k):
     from deepseek_v4_1_kernels.tests.references.quant_packing import pack_experts
     from deepseek_v4_1_kernels.tests.references.quant_packing import pack_int4_group32
     from deepseek_v4_1_kernels.tests.references.int4 import weight as int4_weight
@@ -11,7 +11,7 @@ def matched_weights(n, k, panel_k, block_n):
 
     codes, exponents = fixture(1, n, k)
     packed, scales = pack_experts(
-        zip(codes, exponents), k=k, n=n, count=1, panel_k=panel_k, block_n=block_n
+        zip(codes, exponents), k=k, n=n, count=1
     )
     low, high = codes[0] & 15, codes[0] >> 4
     low = np.where(low & 8, -(low & 7).astype(np.int16), low & 7)
@@ -19,7 +19,7 @@ def matched_weights(n, k, panel_k, block_n):
     int4_codes = ((low & 15) | ((high & 15) << 4)).astype(np.uint8)
     int4_scales = np.exp2(exponents[0].astype(np.int32) - 128).astype(np.float16)
     int4_packed, int4_packed_scales = pack_int4_group32(
-        int4_codes, int4_scales, panel_k=panel_k, block_n=block_n
+        int4_codes, int4_scales
     )
     np.testing.assert_array_equal(int4_packed, packed[0])
     np.testing.assert_array_equal(int4_packed_scales, scales[0])

@@ -99,6 +99,8 @@ PYTHONPATH=Int8-gemm/build/lib:moe_ascend_npu:.:"${PYTHONPATH:-}" \
 覆盖空专家、尾行、canary、非默认stream及改变输入/权重/scale/路由后的Graph。
 `--weight-format mxfp4/int4`选择压缩格式；`--block-m 16/128/256`可固定计算块；
 `--gemv`覆盖每专家0–16行，`--model`可读取真实checkpoint。
+MXFP4 用例通过 `MXFP4WeightPacker.load_cpu` 直接生成 GEMM 权重，并逐字节对照独立参考；
+需同时构建 `mxfp4_weight` 与 `quant_grouped_gemm`。权重在图外原地重新 repack 后复用旧 Graph。
 默认MXFP4为UINT8高字节scale，`--fp16-scales`仅用于显式启用该参考格式的库。
 旧AF grouped/plain入口和对应集成测试已删除，不再接收旧backend/metadata开关。
 

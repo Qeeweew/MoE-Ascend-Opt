@@ -27,26 +27,5 @@ def weight_traffic(counts, k, n, bm, *, scale_bytes=2):
 
 
 def panel_weight_traffic(counts, k, n, bm, params, *, scale_bytes=2):
-    """Include scale groups shared by the two AIVs at an unaligned K split."""
-    result = weight_traffic(counts, k, n, bm, scale_bytes=scale_bytes)
-    sk, bn = params["STEP_K"], params["BN"]
-    width = params.get("PACK_N", min(bn, 128))
-    parts = bn // width
-    split_n = parts % 2 == 0
-    rows = sk if split_n else sk // 2
-    local_parts = parts // 2 if split_n else parts
-    issued_scales = (
-        result["expert_tile_visits"]
-        * (k // sk)
-        * (n // bn)
-        * 2
-        * local_parts
-        * math.ceil(rows / 32)
-        * width
-        * scale_bytes
-    )
-    result.update(
-        issued_scale_bytes=issued_scales,
-        issued_weight_bytes=result["issued_code_bytes"] + issued_scales,
-    )
-    return result
+    """Native N16 ownership reads each K32 scale once, including odd K/32."""
+    return weight_traffic(counts, k, n, bm, scale_bytes=scale_bytes)

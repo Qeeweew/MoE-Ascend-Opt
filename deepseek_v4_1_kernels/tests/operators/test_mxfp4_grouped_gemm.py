@@ -1,4 +1,4 @@
-"""910B INT4/MXFP4 qualification: independent references, guards and Graph updates."""
+"""INT4/MXFP4 qualification: startup NPU repack, FP64 dots and Graph updates."""
 
 from __future__ import annotations
 
@@ -58,9 +58,11 @@ def run(args):
     # Initialize Torch only after the physical mapping and health check.
     import torch
     import torch_npu  # noqa: F401
+    from deepseek_v4_1_kernels.ops.mxfp4_weight import MXFP4WeightPacker
     from deepseek_v4_1_kernels.ops.quant_grouped_gemm import NativeGroupedGemm
 
     torch.npu.set_device(0)
+    torch.set_num_threads(1)
     rng = np.random.default_rng(31)
     records = []
     op = NativeGroupedGemm(
@@ -68,6 +70,10 @@ def run(args):
         weight_format=args.weight_format, block_m=args.block_m,
     )
     e, n, k = op.experts, op.n, op.k
+    packer = (
+        MXFP4WeightPacker(k, n, compact_scales=args.compact_scales)
+        if args.weight_format == "mxfp4" else None
+    )
 
     def prepare(seed=17):
         if args.weight_format == "int4":
@@ -82,11 +88,11 @@ def run(args):
             pp, ss, ww = [], [], []
             for expert in range(e):
                 c, s = int_fixture(n, k, seed=seed + expert)
-                p, scale = pack_int4_group32(c, s, panel_k=pk, block_n=bn)
+                p, scale = pack_int4_group32(c, s)
                 pp.append(p)
                 ss.append(scale)
                 ww.append(int_weight(c, s))
-            return np.stack(pp), np.stack(ss), ww
+            return np.stack(pp), np.stack(ss), ww, None
         codes, exponents = (
             fixture(e, n, k, seed=seed)
             if args.model is None or seed != 17
@@ -101,11 +107,27 @@ def run(args):
             n=n,
             k=k,
             count=e,
-            panel_k=pk,
-            block_n=bn,
             compact_scales=args.compact_scales,
         )
-        return pp, ss, [weight(c, s, k) for c, s in zip(codes, exponents)]
+        return pp, ss, [weight(c, s, k) for c, s in zip(codes, exponents)], (codes, exponents)
+
+    def upload(packed, scales, seed=17):
+        expected_p, expected_s, decoded, raw = prepare(seed)
+        if packer is None:
+            packed.copy_(torch.from_numpy(expected_p))
+            scales.copy_(torch.from_numpy(expected_s))
+        else:
+            # Production checkpoint loading writes final resident tensors in place.
+            # The NumPy pack is only an independent byte-order oracle.
+            for expert, (codes, exponents) in enumerate(zip(*raw)):
+                packer.load_cpu(
+                    torch.from_numpy(np.array(codes)),
+                    torch.from_numpy(np.array(exponents)),
+                    packed=packed[expert], s2=scales[expert],
+                )
+        np.testing.assert_array_equal(packed.cpu().numpy(), expected_p)
+        np.testing.assert_array_equal(scales.cpu().numpy(), expected_s)
+        return expected_p, expected_s, decoded
 
     native_bound = {}
     row_hints = {}
@@ -127,12 +149,12 @@ def run(args):
         values[4 : 4 + len(records)] = torch.tensor(records, dtype=torch.int64)
         return values
 
-    # Infer PK from the actual artifact, including TP K tails.
-    policy = op.params
-    pk = policy["PANEL_K"]
-    bn = policy.get("PACK_N", min(policy["BN"], 128))
-    p_host, s_host, weights = prepare()
-    p, s = torch.from_numpy(p_host).npu(), torch.from_numpy(s_host).npu()
+    p = torch.empty((e, n * k // 8), dtype=torch.int32, device="npu:0")
+    s = torch.empty(
+        (e, n * k // 32), dtype=torch.uint8 if args.compact_scales else torch.float16,
+        device="npu:0",
+    )
+    _, _, weights = upload(p, s)
     # Exercise real C++ ownership and stream isolation, replacing the old
     # Python-FFI mock. No device work is submitted by bind itself.
     probe = p.new_zeros((max(k, n),), dtype=torch.float16)
@@ -272,9 +294,7 @@ def run(args):
         addresses = [t.data_ptr() for t in (x, p, s, gl, out)]
         for number in range(7):
             # Packed codes/scales, A and routing boundaries all change.
-            ph, sh, weights = prepare(53 + number)
-            p.copy_(torch.from_numpy(ph))
-            s.copy_(torch.from_numpy(sh))
+            ph, sh, weights = upload(p, s, 53 + number)
             source = (rng.standard_normal((capacity, k)) / 8).astype(np.float16)
             x.copy_(torch.from_numpy(source))
             if args.gemv:
@@ -325,7 +345,8 @@ def run(args):
         "status": "passed",
         "weight_format": args.weight_format,
         "health": health,
-        "policy": policy,
+        "policy": op.params,
+        "packing": "ascend_c_startup" if packer is not None else "int4_reference",
         "scope": "per-expert M<=16" if args.gemv else "grouped GEMM",
         "cases": records,
         "checkpoint": str(args.model) if args.model else None,

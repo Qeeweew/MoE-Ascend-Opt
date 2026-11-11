@@ -154,7 +154,7 @@ void run(const at::Tensor &x, const at::Tensor &packed, const at::Tensor &scales
     args.routing = ptr(routing);
     args.output = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(out.data_ptr()) + alias);
     args.workspace = ptr(workspace);
-    args.config = {int(g[K]), int(g[N]), int(g[PANEL_K]), int(g[STEP_K]), int(g[K] / g[STEP_K])};
+    args.config = {int(g[K]), int(g[N])};
     args.encoding = int4                                ? WeightEncoding::Int4Fp16
                     : scales.scalar_type() == at::kByte ? WeightEncoding::Mxfp4Byte
                                                         : WeightEncoding::Mxfp4Fp16;

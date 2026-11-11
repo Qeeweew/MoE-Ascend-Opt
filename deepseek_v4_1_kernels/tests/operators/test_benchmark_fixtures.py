@@ -43,7 +43,7 @@ CASES = (
     ("mhc", "mhc:create", dict(rows=6, width=5120, branches=4, stage="combine")),
     ("mhc", "mhc:create", dict(rows=6, width=5120, branches=4, stage="post")),
     ("grouped_gemm_metadata", "metadata:create", dict(counts=[6, 0, 17, 1])),
-    ("mxfp4_weight", "weights:create", dict(k=288, n=128, panel_k=288, block_n=128)),
+    ("mxfp4_weight", "weights:create", dict(k=288, n=128, panel_k=288)),
     ("mxfp4_prefill", "prefill:create", dict(hidden=256, intermediate=96)),
     ("mxfp4_prefill", "prefill:routes", dict(tokens=6, topk=6, hidden=5120, intermediate=2304, stage="gather")),
     ("mxfp4_prefill", "prefill:routes", dict(tokens=1, topk=6, hidden=256, intermediate=96, stage="activate")),

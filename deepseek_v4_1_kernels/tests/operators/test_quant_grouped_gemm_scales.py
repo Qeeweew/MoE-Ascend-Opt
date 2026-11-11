@@ -34,14 +34,14 @@ def run(args):
     for bm in (16, 128, 256):
         op = NativeGroupedGemm(k, n, experts=experts, block_m=bm)
 
-        def pack(exponent, panel_k):
+        def pack(exponent):
             return pack_experts(
                 [(codes, exponent)] * experts,
                 k=k, n=n, count=experts,
-                panel_k=panel_k, compact_scales=True,
+                compact_scales=True,
             )
 
-        ph, sh = pack(exponents, op.params["PANEL_K"])
+        ph, sh = pack(exponents)
         packed, scales = (torch.from_numpy(v).npu() for v in (ph, sh))
         entries = [3, 120, 0, 1, 0, 0, 40, 0, 1, 40, 40, 0, 2, 80, 40, 0]
         routing = torch.tensor(entries, dtype=torch.int64, device="npu:0")
@@ -57,7 +57,7 @@ def run(args):
             bound()
         for update in range(3):
             exponent = exponents if update % 2 == 0 else exponents[:, ::-1].copy()
-            _, updated_scales = pack(exponent, op.params["PANEL_K"])
+            _, updated_scales = pack(exponent)
             scales.copy_(torch.from_numpy(updated_scales))
             sign = -1 if update == 2 else 1
             x.copy_(torch.from_numpy(source * sign))

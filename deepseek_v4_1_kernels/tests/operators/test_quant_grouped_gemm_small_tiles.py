@@ -47,7 +47,7 @@ def run(args):
             (736, 704),
         ):
             tile = geometry(k, n)
-            ph, sh, weights = matched_weights(n, k, tile["PANEL_K"], tile["PACK_N"])
+            ph, sh, weights = matched_weights(n, k)
             p = torch.from_numpy(ph).npu().expand(experts, -1).contiguous()
             x = torch.empty((capacity, k), dtype=torch.float16, device="npu:0")
             storage = x.new_full((capacity * n + 512,), 123)
@@ -62,10 +62,6 @@ def run(args):
                             values < 2**-14, -values.astype(np.float64) * 1024, values
                         ).astype(np.float16)
                         values = (tagged.view(np.uint16) >> 8).astype(np.uint8)
-                        values = (
-                            values.reshape(-1, 2, 16).transpose(0, 2, 1)
-                            .reshape(sh.shape).copy()
-                        )
                     scale_values.append(
                         torch.from_numpy(values).npu().expand(experts, -1).contiguous()
                     )
@@ -85,7 +81,10 @@ def run(args):
                     )
                     assert op.geometry_for_rows(capacity, experts) == op.params
                     assert op.geometry_for_counts([1, 6, 17]) == op.params
-                    call = op.bind(x, p, scales, routing, out=out)
+                    workspace_elements = op.cores * 2 * op.params["BN"] * op.params["STEP_K"]
+                    workspace_store = torch.full((workspace_elements+32,), 123, dtype=torch.float16, device="npu:0")
+                    workspace = workspace_store[16:-16]
+                    call = op.bind(x, p, scales, routing, out=out, workspace=workspace)
                     x.zero_()
                     routing.zero_()
                     call()
@@ -139,6 +138,7 @@ def run(args):
                             np.testing.assert_array_equal(out[valid:].cpu(), 123)
                             assert bool((storage[:256] == 123).all())
                             assert bool((storage[-256:] == 123).all())
+                            assert bool((workspace_store[:16] == 123).all() and (workspace_store[-16:] == 123).all())
                             checked += 1
                     records.append(
                         dict(
@@ -149,6 +149,8 @@ def run(args):
                             checks=checked,
                         )
                     )
+                    (args.output/"progress.json").write_text(json.dumps(records,indent=2)+"\n")
+                    print(f"PASS K{k} N{n} {fmt} BM{bm}: {checked} eager/Graph checks",flush=True)
                     del graph, call, op
     result = dict(
         status="passed",

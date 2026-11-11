@@ -142,22 +142,11 @@ template <class P> class CubePipeline {
             CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE2>(kPanel0Ready);
         else
             CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE2>(kPanel1Ready);
-        // Bound each ND2NZ packet to 256 K rows to preserve the qualified
-        // import pattern. This is a DMA scheduling capacity, not logical K.
-        constexpr int kImportRows = 256;
-        for (int start = 0; start < Shape::step_k; start += kImportRows) {
-            const int count = min(Shape::step_k - start, kImportRows);
-            for (int part = 0; part < P::Parts; ++part) {
-                const int64_t source =
-                    int64_t(core) * kSlots * Shape::workspace_panel_bytes / sizeof(half) +
-                    slot * Shape::workspace_panel_bytes / sizeof(half) +
-                    part * Shape::step_k * P::Width + start * P::Width;
-                asc_copy_gm2l1_nd2nz(weight_l1(slot) +
-                                         (part * Shape::step_k * P::Width + start * kFractalRows),
-                                     workspace_ + source, 1, uint16_t(count), uint16_t(P::Width), 0,
-                                     uint16_t(P::Width), uint16_t(Shape::step_k), 1, 0);
-            }
-        }
+        // AIV emits the complete native NZ panel; no weight ND2NZ remains.
+        const int64_t source = (int64_t(core) * kSlots + slot) *
+            Shape::workspace_panel_bytes / sizeof(half);
+        asc_copy_gm2l1(weight_l1(slot), workspace_ + source,
+                      uint32_t(Shape::workspace_panel_bytes));
         set_flag(PIPE_MTE2, PIPE_MTE1, ::event_t(slot + kRightOperandEventBase));
         if (known < 0 || generation + kSlots < known) {
             if (slot == 0)

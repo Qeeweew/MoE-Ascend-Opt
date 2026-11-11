@@ -6,11 +6,9 @@ inline constexpr uint32_t kByteBits = 8;
 inline constexpr uint32_t kCodesPerByte = kByteBits / kNibbleBits;
 inline constexpr uint32_t kNibblesPerHalfword = sizeof(uint16_t) * kByteBits / kNibbleBits;
 inline constexpr uint32_t kScaleGroup = 32;  // checkpoint E8M0 group contract
-inline constexpr uint32_t kPackColumns = 32; // four packed INT32 words per N row
+inline constexpr uint32_t kPackColumns = 32 / sizeof(uint16_t); // FP16 NZ C0, not a tile/stripe choice
 // The startup decoder's fixed UB budget supports at most 512 K elements.
 inline constexpr uint32_t kMaxPanelRows = 512;
-inline constexpr uint32_t kNarrowBlockColumns = 2 * kPackColumns;
-inline constexpr uint32_t kWideBlockColumns = 2 * kNarrowBlockColumns;
 inline constexpr uint32_t kCodesPerInt32 = sizeof(int32_t) * kCodesPerByte;
 inline constexpr uint32_t kPackedBytesPerScale = kScaleGroup / kCodesPerByte;
 inline constexpr uint32_t kAlphabet = 1U << kByteBits;
@@ -19,7 +17,7 @@ inline constexpr uint32_t kLutBytes = kLutEntries * sizeof(uint16_t);
 inline constexpr uint32_t kTableIndexOffset = kLutBytes / sizeof(uint32_t);
 constexpr uint64_t table_bytes(uint64_t panel_rows) {
     const uint64_t rank_indices = panel_rows / kCodesPerByte * (kPackColumns / kNibblesPerHalfword);
-    const uint64_t output_indices = panel_rows * (kPackColumns / kCodesPerByte);
+    const uint64_t output_indices = panel_rows * (kPackColumns / kNibblesPerHalfword);
     const uint64_t scale_indices = panel_rows / kScaleGroup * kPackColumns;
     return kLutBytes + (rank_indices + output_indices + scale_indices) * sizeof(uint32_t);
 }

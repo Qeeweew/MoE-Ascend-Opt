@@ -25,15 +25,12 @@ def create(case):
     operator = NativeGroupedGemm(
         k, n, experts=len(counts), weight_format=encoding, block_m=case.get("bm", 0)
     )
-    codes_cpu, scales_cpu, weights = matched_weights(
-        n, k, operator.params["PANEL_K"], operator.params["PACK_N"]
-    )
+    codes_cpu, scales_cpu, weights = matched_weights(n, k)
     if encoding == "mxfp4":
         # Production scale bytes: FP16 high byte, tagged subnormals, N-interleaved.
         tagged = np.where(scales_cpu < 2**-14,
                           -scales_cpu.astype(np.float64) * 1024, scales_cpu).astype(np.float16)
-        scales_cpu = ((tagged.view(np.uint16) >> 8).astype(np.uint8)
-                      .reshape(-1, 2, 16).transpose(0, 2, 1).reshape(scales_cpu.shape).copy())
+        scales_cpu = (tagged.view(np.uint16) >> 8).astype(np.uint8)
     codes = torch.from_numpy(codes_cpu).npu().expand(len(counts), -1).contiguous()
     scales = torch.from_numpy(scales_cpu).npu().expand(len(counts), -1).contiguous()
     entries = [sum(count > 0 for count in counts), rows, 0, 1]

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from math import gcd
+
 import numpy as np
 import torch
 
@@ -14,9 +16,12 @@ from deepseek_v4_1_kernels.runtime.native import (
 
 class MXFP4WeightPacker(NativeOperator):
     def __init__(
-        self, k, n, *, panel_k, block_n, device="npu:0", compact_scales=True
+        self, k, n, *, panel_k=None, device="npu:0", compact_scales=True
     ):
         super().__init__(device)
+        # Startup UB capacity only; resident NZ order is independent of this chunk.
+        if panel_k is None:
+            panel_k = k if k <= 512 else gcd(k, 512)
         if (
             k <= 0
             or n <= 0
@@ -24,13 +29,12 @@ class MXFP4WeightPacker(NativeOperator):
             or not 32 <= panel_k <= 512
             or panel_k % 32
             or k % panel_k
-            or block_n not in (64, 128)
-            or n % block_n
+            or n % 64
         ):
             raise ValueError(
                 "packing requires exact group32 panels and complete N blocks"
             )
-        self.k, self.n, self.pk, self.bn = k, n, panel_k, block_n
+        self.k, self.n, self.pk = k, n, panel_k
         self.compact = bool(compact_scales)
         self.library = load_library()
         # Tiny shape-dependent UB gather tables; checkpoint bytes stay compressed.
@@ -43,19 +47,15 @@ class MXFP4WeightPacker(NativeOperator):
         scale_lut = np.zeros(256, dtype=np.float16)
         scale_lut[104:144] = np.ldexp(np.ones(40), exponent[104:144] - 128)
         row_bytes = ((panel_k // 2 + 31) // 32) * 32
-        count = panel_k // 2 * 8
+        count = panel_k // 2 * 4
         at = np.arange(count, dtype=np.uint32)
-        source_ids = ((at % 8) * 4 * row_bytes + at // 8) * 2
-        at = np.arange(panel_k * 16, dtype=np.uint32)
-        row, col = at // 16, at % 16
-        out_ids = np.where(
-            col < 8, (row % 2 * count + row // 2 * 8 + col) * 2, 0
-        ).astype(np.uint32)
-        at = np.arange(panel_k // 32 * 32, dtype=np.uint32)
-        column = at % 32
-        if self.compact:
-            column = (column % 2) * 16 + column // 2
-        scale_ids = (column * 32 + at // 32) * 2
+        source_ids = ((at % 4) * 4 * row_bytes + at // 4) * 2
+        at = np.arange(panel_k * 4, dtype=np.uint32)
+        row, col = at // 4, at % 4
+        out_ids = ((row % 2 * count + row // 2 * 4 + col) * 2).astype(np.uint32)
+        at = np.arange(panel_k // 32 * 16, dtype=np.uint32)
+        column = at % 16
+        scale_ids = (column * 32 + at // 16) * 2
         tables = np.concatenate(
             (
                 rank_lut.view(np.uint8),
@@ -79,7 +79,7 @@ class MXFP4WeightPacker(NativeOperator):
         """Prepare the bound packing layout before Graph capture."""
         from functools import partial
 
-        args = (codes, scales, self.tables, packed, s2, self.pk, self.bn)
+        args = (codes, scales, self.tables, packed, s2, self.pk)
         self.library.prepare_mxfp4_pack(*args)
         return partial(self.library.mxfp4_pack, *args)
 
@@ -88,7 +88,7 @@ class MXFP4WeightPacker(NativeOperator):
             raise ValueError("scale output dtype differs from startup packing layout")
         args = (codes, scales, self.tables, packed, s2)
         record_inputs(self, args, torch.npu.current_stream(self.device))
-        self.library.mxfp4_pack(*args, self.pk, self.bn)
+        self.library.mxfp4_pack(*args, self.pk)
 
     def load_cpu(self, codes, scales, *, packed, s2):
         """Synchronize before reusing pinned CPU staging; final outputs stay resident.

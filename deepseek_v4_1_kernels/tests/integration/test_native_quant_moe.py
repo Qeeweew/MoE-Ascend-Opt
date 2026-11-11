@@ -24,7 +24,7 @@ def run(args):
     from deepseek_v4_1_kernels.tests.support.quant_weights import matched_weights
     from deepseek_v4_1_kernels.ops.elementwise import PackedClippedSwiGLU
     from deepseek_v4_1_kernels.ops.moe_routes import MoERoutes
-    from deepseek_v4_1_kernels.ops.quant_grouped_gemm import NativeGroupedGemm, geometry
+    from deepseek_v4_1_kernels.ops.quant_grouped_gemm import NativeGroupedGemm
     from deepseek_v4_1_kernels.ops.router import Router
     from deepseek_v4_1_kernels.paths import native_library_path
     from deepseek_v4_1_kernels.runtime.native import load_library
@@ -36,11 +36,8 @@ def run(args):
     router, routes = Router(), MoERoutes()
     rng, records = np.random.default_rng(71109), []
 
-    def weights(k, n, experts, fmt, bm, reverse=False):
-        layout = geometry(k, n, block_m=bm)
-        packed, scales, decoded = matched_weights(
-            n, k, layout["PANEL_K"], layout["PACK_N"]
-        )
+    def weights(k, n, experts, fmt, reverse=False):
+        packed, scales, decoded = matched_weights(n, k)
         # Distinct experts expose accidental expert/offset reuse. Powers of
         # two preserve exact FP16 dequantization and compact scale encoding.
         factors = np.exp2(-(np.arange(experts) % 3)).astype(np.float16)
@@ -54,12 +51,6 @@ def run(args):
                 host_scales,
             ).astype(np.float16)
             host_scales = (tagged.view(np.uint16) >> 8).astype(np.uint8)
-            host_scales = (
-                host_scales.reshape(experts, -1, 2, 16)
-                .transpose(0, 1, 3, 2)
-                .reshape(experts, -1)
-                .copy()
-            )
         device_packed = torch.from_numpy(packed).npu().expand(experts, -1).contiguous()
         device_scales = torch.from_numpy(host_scales).npu()
         oracle = decoded[fmt][None, :, :] * factors[:, None, None]
@@ -80,8 +71,8 @@ def run(args):
             down = NativeGroupedGemm(
                 intermediate, hidden, experts=experts, weight_format=fmt, block_m=bm
             )
-            pu, su, wu = weights(hidden, 2 * intermediate, experts, fmt, bm)
-            pd, sd, wd = weights(intermediate, hidden, experts, fmt, bm, reverse=True)
+            pu, su, wu = weights(hidden, 2 * intermediate, experts, fmt)
+            pd, sd, wd = weights(intermediate, hidden, experts, fmt, reverse=True)
             x = torch.empty((rows, hidden), dtype=torch.bfloat16, device="npu")
             logits = torch.empty((rows, experts), device="npu")
             live = torch.full((1,), rows, dtype=torch.int32, device="npu")

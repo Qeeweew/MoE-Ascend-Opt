@@ -25,7 +25,7 @@
 | compressor | `compressor:create` | prepare+commit，显式恢复状态；counts,width,ratio |
 | mhc | `mhc:create` | combine/collapse/mean/post/post_combine：rows,branches,width,stage；`mhc:projection_stats` project/stats/stats_post：相同几何字段 |
 | grouped_gemm_metadata | `metadata:create` | AICPU；counts |
-| mxfp4_weight | `weights:create` | compact/FP16 repack；k,n,panel_k,block_n |
+| mxfp4_weight | `weights:create` | native N16 compact/FP16 repack；k,n,panel_k（仅启动时UB分块） |
 | mxfp4_prefill | `prefill:create` | ABI4 staging decode：hidden,intermediate；`prefill:routes` gather/activate/scatter：tokens,topk,hidden,intermediate,stage |
 
 以上是代码覆盖表，不能据此声称所有入口或性能已验收。资格运行：

@@ -6,14 +6,13 @@ namespace native_host {
 namespace {
 using namespace mxfp4_weight;
 void pack(const at::Tensor &codes, const at::Tensor &scales, const at::Tensor &tables,
-          const at::Tensor &packed, const at::Tensor &s2, int64_t pk, int64_t bn) {
+          const at::Tensor &packed, const at::Tensor &s2, int64_t pk) {
     const auto device = codes.device();
     check(codes, at::kByte, device);
     TORCH_CHECK_VALUE(codes.dim() == 2 && codes.size(0) > 0 && codes.size(1) > 0 &&
                           pk >= kScaleGroup && pk <= kMaxPanelRows && pk % kScaleGroup == 0 &&
                           codes.size(1) * kCodesPerByte % pk == 0 &&
-                          (bn == kNarrowBlockColumns || bn == kWideBlockColumns) &&
-                          codes.size(0) % bn == 0,
+                          codes.size(0) % 64 == 0,
                       "packing requires group32 panels and complete N blocks");
     check(scales, at::kByte, device, {codes.size(0), codes.size(1) / kPackedBytesPerScale});
     check(packed, at::kInt, device, {codes.numel() / int64_t(sizeof(int32_t))});
@@ -33,20 +32,20 @@ void pack(const at::Tensor &codes, const at::Tensor &scales, const at::Tensor &t
         record(t, stream);
     dsv41_mxfp4_pack(stream.stream(), blocks, codes.data_ptr(), scales.data_ptr(),
                      tables.data_ptr(), packed.data_ptr(), s2.data_ptr(),
-                     codes.size(1) * kCodesPerByte, codes.size(0), pk, bn,
+                     codes.size(1) * kCodesPerByte, codes.size(0), pk,
                      s2.scalar_type() == at::kByte);
 }
 } // namespace
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.def("prepare_mxfp4_pack(Tensor codes, Tensor scales, Tensor tables, Tensor packed, "
-          "Tensor s2, int pk, int bn) -> ()",
+          "Tensor s2, int pk) -> ()",
           [](const at::Tensor &codes, const at::Tensor &scales, const at::Tensor &tables,
-             const at::Tensor &packed, const at::Tensor &s2, int64_t pk, int64_t bn) {
+             const at::Tensor &packed, const at::Tensor &s2, int64_t pk) {
               native_jit::PrepareOnlyScope prepare;
-              pack(codes, scales, tables, packed, s2, pk, bn);
+              pack(codes, scales, tables, packed, s2, pk);
           });
     m.def("mxfp4_pack(Tensor codes, Tensor scales, Tensor tables, Tensor(a!) packed, Tensor(b!) "
-          "s2, int pk, int bn) -> ()",
+          "s2, int pk) -> ()",
           &pack);
 }
 } // namespace native_host

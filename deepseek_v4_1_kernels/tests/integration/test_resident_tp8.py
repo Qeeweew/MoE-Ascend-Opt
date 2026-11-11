@@ -101,7 +101,7 @@ def worker(rank, output, checkpoint, ep):
                 width,
             )
         )
-    (up, down), _ = projections(experts, 5120, width, "small")
+    up, down = projections(experts, 5120, width, "small")
     assert isinstance(up, NativeGroupedGemm) and isinstance(down, NativeGroupedGemm)
     method.local_experts = MXFP4LocalExperts(
         up,

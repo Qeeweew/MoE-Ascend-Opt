@@ -6,22 +6,8 @@
 #include <map>
 #include <memory>
 namespace {
-// Grouped row scheduling, vector N/K ownership and decode buffering differ
-// across these bounded storage plans. Stable weights and selected workers
-// compile from actual bindings; routing contents and effective rows remain live.
-struct TileCapacity {
-    int rows, columns;
-};
-constexpr std::array<TileCapacity, 9> kCapacities{{{16, 64},
-                                                   {16, 128},
-                                                   {16, 256},
-                                                   {128, 64},
-                                                   {128, 128},
-                                                   {128, 192},
-                                                   {128, 256},
-                                                   {256, 64},
-                                                   {256, 128}}};
-using Key = std::array<int, 9>; // BM, BN, encoding, K, N, packed K, step K, experts, workers
+// Actual BM/BN resource plans only; native NZ has no stripe-capacity table.
+using Key = std::array<int, 7>; // BM, BN, encoding, K, N, experts, workers
 
 native_jit::Kernel &entry(const quant_gmm::Arguments &args) {
     static thread_local std::map<Key, std::unique_ptr<native_jit::Kernel>> entries;
@@ -29,8 +15,8 @@ native_jit::Kernel &entry(const quant_gmm::Arguments &args) {
     static thread_local native_jit::Kernel *last = nullptr;
     const auto &shape = args.config;
     const auto encoding = static_cast<int>(args.encoding);
-    const Key key{args.tile_rows, args.tile_columns, encoding,     shape.k,   shape.n,
-                  shape.packed_k, shape.step_k,      args.experts, args.cores};
+    const Key key{args.tile_rows, args.tile_columns, encoding, shape.k, shape.n,
+                  args.experts, args.cores};
     if (last && key == last_key)
         return *last;
     auto &kernel = entries[key];
@@ -38,8 +24,7 @@ native_jit::Kernel &entry(const quant_gmm::Arguments &args) {
         const auto tag = "quant_gmm_m" + std::to_string(args.tile_rows) + "_n" +
                          std::to_string(args.tile_columns) + "_encoding" +
                          std::to_string(encoding) + "_k" + std::to_string(shape.k) + "_columns" +
-                         std::to_string(shape.n) + "_pk" + std::to_string(shape.packed_k) +
-                         "_step" + std::to_string(shape.step_k) + "_experts" +
+                         std::to_string(shape.n) + "_experts" +
                          std::to_string(args.experts) + "_w" + std::to_string(args.cores);
         kernel = std::make_unique<native_jit::Kernel>(
             tag.c_str(), "quant_grouped_gemm/grouped_gemm.asc",
@@ -49,8 +34,6 @@ native_jit::Kernel &entry(const quant_gmm::Arguments &args) {
                                      "-DQUANT_GMM_ENCODING=" + std::to_string(encoding),
                                      "-DQUANT_GMM_K=" + std::to_string(shape.k),
                                      "-DQUANT_GMM_N=" + std::to_string(shape.n),
-                                     "-DQUANT_GMM_PACKED_K=" + std::to_string(shape.packed_k),
-                                     "-DQUANT_GMM_STEP_K=" + std::to_string(shape.step_k),
                                      "-DQUANT_GMM_EXPERTS=" + std::to_string(args.experts),
                                      "-DQUANT_GMM_WORKERS=" + std::to_string(args.cores)},
             args.cores);
@@ -61,9 +44,10 @@ native_jit::Kernel &entry(const quant_gmm::Arguments &args) {
 }
 } // namespace
 extern "C" void dsv41_quant_gmm_launch(const quant_gmm::Arguments &args) {
-    bool supported = false;
-    for (const auto &capacity : kCapacities)
-        supported |= capacity.rows == args.tile_rows && capacity.columns == args.tile_columns;
+    const bool supported = (args.tile_rows == 16 || args.tile_rows == 128 || args.tile_rows == 256) &&
+        args.tile_columns >= 64 && args.tile_columns <= 256 &&
+        args.tile_columns % (quant_gmm::kVectorLanesPerCube * quant_gmm::Storage::kC0Elements) == 0 &&
+        args.tile_rows * args.tile_columns * sizeof(float) <= arch2201::kL0CBytes;
     if (!supported)
         throw std::invalid_argument("unsupported grouped GEMM storage plan");
     entry(args).launch_persistent(args.stream, args.activation, args.packed, args.scales,
@@ -101,8 +85,7 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
               args.experts = int(experts);
               args.tile_rows = int(plan[BM]);
               args.tile_columns = int(plan[BN]);
-              args.config = {int(k), int(n), int(plan[PANEL_K]), int(plan[STEP_K]),
-                             int(k / plan[STEP_K])};
+              args.config = {int(k), int(n)};
               args.encoding = format;
               entry(args).prepare();
           });

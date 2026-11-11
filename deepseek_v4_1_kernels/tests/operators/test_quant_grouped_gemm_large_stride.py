@@ -34,7 +34,7 @@ def run(args):
             raise AssertionError(f"host accepted ND2NZ source stride K={rejected_k}")
     for k in (65504,):
         policy = geometry(k, n)
-        ph, sh, decoded = matched_weights(n, k, policy["PANEL_K"], policy["PACK_N"])
+        ph, sh, decoded = matched_weights(n, k)
         packed = torch.from_numpy(ph).npu().expand(experts, -1).contiguous()
         x = torch.empty((capacity, k), dtype=torch.float16, device="npu")
         storage = x.new_full((capacity * n + 512,), 123)
@@ -45,7 +45,6 @@ def run(args):
             if fmt == "mxfp4":
                 tagged = np.where(sh < 2**-14, -sh.astype(np.float64) * 1024, sh).astype(np.float16)
                 scale = (tagged.view(np.uint16) >> 8).astype(np.uint8)
-                scale = scale.reshape(-1, 2, 16).transpose(0, 2, 1).reshape(sh.shape).copy()
             scales = torch.from_numpy(scale).npu().expand(experts, -1).contiguous()
             for bm in (16, 128, 256):
                 op = NativeGroupedGemm(k, n, experts=experts, weight_format=fmt, block_m=bm)

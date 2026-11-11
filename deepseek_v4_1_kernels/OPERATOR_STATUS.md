@@ -67,7 +67,7 @@ UB指针计算地址并在C++操作边界建立view；24工作负载×eager/Grap
 | DSpark verify预算 | Ascend C；严格FP32 survival、向量排名、position/request稳定平局、32B安全输出 | 主代理5469+30项通过；[接口](docs/dspark_schedule.md) |
 | CPU MXFP4 MoE | packed4bit、单字节重编码scale、group32激活、内部NUMA TP、4×20 worker | GEMM/MoE/真实checkpoint验证见外层CPU MoE文档；新增有界packed export |
 | NPU 流式 MXFP4 MoE | packed ABI4；NUMA注册pinned ring、CPU压缩rank重排、双缓冲tile解码、FP32 scale广播及BF16专家GEMM | 全nibble/E0..254与负零、CPU TP1/2/4/8完整/尾tile逐位解码、真实3专家M1/6/33、ring/跨engine、原语及C++桥接Graph、真实SGLang适配器通过；当前ABI的HTTP性能未复测；[合同](docs/mxfp4_prefill.md) |
-| Ascend C MXFP4 / INT4 group32 grouped GEMM | BM/BN由CMake宏固定，共9个编译单元；唯一WeightEncoding模板默认18个mixed kernel，格式在host选择。只接受紧凑metadata，删除GroupList开关。UB固定双缓冲、单个micro-K及constexpr地址，超容量panel分块输出；删除单槽回退/地址切换。step、任务计数与坐标使用32位整数、普通除法/取余，无panel/block游标类。普通Torch算子、统一库ABI15，UINT8 scale合同不变、无scale查表；FP4+FP16 scale默认不编译 | 当前统一库2.689MiB，设备GEMM不变。此前768项小矩阵、40指数18项逐位/Graph、224项真实尺寸独立参考/canary/Graph通过，当前569项CPU/arena通过。性能按物理NPU5的msprof op中位数验收，见合同。此前八卡EP8/TP8真实六专家、HCCL与动态DP Graph通过；当前EP8 Python串联与历史HTTP范围见Resident行；任务质量未验收。[合同与性能](docs/quant_grouped_gemm.md) |
+| Ascend C MXFP4 / INT4 group32 grouped GEMM | 裸 Ascend C / DeepJIT；原生 FP16 NZ C0=16，去掉 Width、存储 panel 参数与旧 BN 容量表；常驻权重4bit，完整128-lane解码和scale广播；UB输出容量独立，双槽均衡与C/V重叠；Cube普通GM→L1，整K FP32累加、FP16输出 | `a8155ad4cf5d103f`产物CPU67项、48配置768项eager/变更Graph、全部40个scale指数18项逐位/异步Graph、K65504边界48项通过；启动repack compact/FP16各14例通过，可执行源码未变。普通msprof六组为四项加速、两项1%内持平；真实gate/up 83.390→80.142µs、down 73.634→70.912µs。旧权重须重新repack；Resident启动repack已接入，补验CPU99项、MXFP4链路110项、INT4回归28项、compact repack14组及TP/专家编号四个投影通过；整模型HTTP/质量/多卡未重跑。[合同、身份与逐项结果](native/quant_grouped_gemm/README.md) |
 
 EPLB 初始化曾因物理NPU7的设备侧 AICPU 库缺失而报 `PadV3` 507018；TSD仍按
 包校验值跳过加载。刷新包缓存并重新下发原始签名包后，默认环境下八卡32项INT64

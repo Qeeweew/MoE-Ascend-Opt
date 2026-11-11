@@ -14,37 +14,25 @@ from deepseek_v4_1_kernels.ops.quant_grouped_gemm import (
     "k,n", [(5120, 4608), (2304, 5120), (5120, 576), (288, 5120), (320, 256), (512, 256)]
 )
 def test_native_geometries_fit_real_arch22_budgets(k, n):
-    previous_pack = None
-    for bm in (16, 128, 256):
-        p = geometry(k, n, block_m=bm)
-        pk, sk, bn, ck = [p[key] for key in ("PANEL_K", "STEP_K", "BN", "CK")]
-        assert previous_pack in (None, pk)
-        previous_pack = pk
-        assert 4 * sk * (bm + bn) <= 512 * 1024
-        assert 4 * ck * max(bm, bn) <= 64 * 1024
-        assert 4 * bm * bn <= 128 * 1024
-        width = p["PACK_N"]
-        parts = bn // width
-        rows = sk // 2 if parts % 2 else sk
-        parts = parts if parts % 2 else parts // 2
-        mk = p["MICRO_K"]
-        code_bytes = parts * rows * width // 2
-        scale_bytes = parts * math.ceil(rows / 32) * width * 2
-        # Minimum live output is one microtile or the whole short panel.
-        # The full fixed address map is also checked by device static_assert.
-        decoded = min(parts * rows * width * 2, 2 * mk * width)
-        assert 2 * code_bytes + 2 * scale_bytes + 2 * decoded + 2 * mk * width + 512 <= 192 * 1024 - 256
-        assert mk >= 32 and mk % 32 == 0
+    for bm in (16,128,256):
+        p=geometry(k,n,block_m=bm)
+        sk,bn,ck=p["STEP_K"],p["BN"],p["CK"]
+        assert k%sk==0 and sk%32==0 and n%bn==0
+        assert 4*sk*(bm+bn)<=512*1024-256
+        assert 4*ck*max(bm,bn)<=64*1024
+        assert 4*bm*bn<=128*1024
+        local=p["LOCAL_ELEMENTS"]
+        fixed=local+local//8+local//16+768
+        assert fixed+2*p["OUTPUT_BYTES"]+2*p["MICRO_ELEMENTS"]<=192*1024
+        assert p["OUTPUT_BYTES"]%1024==0 and p["MICRO_ELEMENTS"]%512==0
+        assert p["MICRO_ELEMENTS"]//128<=255
+        assert "PACK_N" not in p and "PANEL_K" not in p
 
 
 def test_joined_compute_panel_preserves_storage_and_fits_l1():
     small = geometry(5120, 576)
-    assert (small["BM"], small["BN"], small["PANEL_K"], small["STEP_K"]) == (
-        16,
-        64,
-        512,
-        1024,
-    )
+    assert small["BM"] == 16 and 576 % small["BN"] == 0
+    assert small["BN"] * small["STEP_K"] <= 2 * small["LOCAL_ELEMENTS"]
     for k, n, bm in (
         (0, 64, 16), (48, 64, 16), (32, 96, 16), (32, 64, 17),
         (32, 64, 32), (32, 64, 64),
@@ -53,12 +41,12 @@ def test_joined_compute_panel_preserves_storage_and_fits_l1():
             geometry(k, n, block_m=bm)
 
 
-def test_odd_group32_k_split_counts_shared_scale_reads():
+def test_native_n_split_reads_every_scale_once():
     traffic = panel_weight_traffic([1, 0], 288, 128, 256, dict(STEP_K=288, BN=128))
     assert traffic["unique_scale_bytes"] == 9 * 128 * 2
-    assert traffic["issued_scale_bytes"] == 2 * 5 * 128 * 2
+    assert traffic["issued_scale_bytes"] == 9 * 128 * 2
     assert traffic["unique_weight_bytes"] == 20736
-    assert traffic["issued_weight_bytes"] == 20992
+    assert traffic["issued_weight_bytes"] == 20736
 
 
 @pytest.mark.parametrize(
@@ -73,7 +61,7 @@ def test_generic_policy_preserves_storage_and_resource_limits(k, n):
     for bm in (16, 128, 256):
         p = geometry(k, n, block_m=bm)
         assert n % p["BN"] == 0
-        assert p["BN"] % p["PACK_N"] == 0
+        assert p["BN"] % 32 == 0
         assert 4 * p["BM"] * p["BN"] <= 128 * 1024
         assert 4 * p["STEP_K"] * (p["BM"] + p["BN"]) <= 512 * 1024
 
@@ -193,7 +181,4 @@ def test_low_expert_occupancy_reuses_panels_without_changing_storage(k):
     short = select_geometry(k, 8192, rows=256, mean=256, bound=256, cores=20)
     steady = select_geometry(k, 8192, rows=393216, mean=512, bound=512, cores=20)
     assert short["BM"] == 256 and steady["BM"] == 128
-    assert (short["PACK_N"], short["PANEL_K"]) == (
-        steady["PACK_N"],
-        steady["PANEL_K"],
-    )
+    assert (short["K"],short["N"])==(steady["K"],steady["N"])

@@ -7,11 +7,11 @@ _FIELDS = (
     "N",
     "BM",
     "BN",
-    "PACK_N",
-    "PANEL_K",
     "STEP_K",
     "CK",
-    "MICRO_K",
+    "LOCAL_ELEMENTS",
+    "OUTPUT_BYTES",
+    "MICRO_ELEMENTS",
 )
 
 
@@ -41,7 +41,8 @@ class NativeGroupedGemm:
 
     block_m=0 selects tiling from caller-known row bounds. Keep tensors alive
     during Graph replay, and warm the workspace on the capture stream.
-    MXFP4 scales use startup-packed uint8 interleaved FP16 high bytes,
+    Weights use native NZ C0=16 compressed order, independent of BM/BN.
+    MXFP4 scales use startup-packed uint8 natural-order FP16 high bytes,
     with sign-tagged subnormals. FP16 S/2 requires a reference build. Signed INT4
     retains arbitrary FP16 scales. Routing is always compact INT64 metadata:
     [active, valid_rows, 0, 1] followed by [expert, begin, rows, 0].
