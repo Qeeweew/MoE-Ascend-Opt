@@ -1,7 +1,34 @@
 """Prepare finite variants and explicitly requested geometry through DeepJIT."""
 
 import json
+from contextlib import contextmanager
 from pathlib import Path
+from threading import local
+
+
+_batch_state = local()
+
+
+@contextmanager
+def prepare_batch(operators=None):
+    """Compile independent prepare/bind entries together, then load on exit.
+
+    Only use with preparation calls: execution cannot consume a handle until
+    this scope finishes. Inner batches share the outer producer/worker budget.
+    """
+    if getattr(_batch_state, "active", False):
+        yield
+        return
+    if operators is None:
+        from .native import load_library
+        operators = load_library()
+    operators.begin_prepare_batch()
+    _batch_state.active = True
+    try:
+        yield
+    finally:
+        _batch_state.active = False
+        operators.end_prepare_batch()
 
 
 def _configuration_calls(operators, components, configurations):
@@ -55,6 +82,6 @@ def precompile(directory, configurations=None):
     operators = load_library(publication["library"])
     components = [name for name in publication["components"] if backends[name] == "jit"]
     calls = _configuration_calls(operators, components, configurations)
-    for component, function, geometry in calls:
-        function(**geometry)
-        print(f"Prepared {component}: {geometry}", flush=True)
+    with prepare_batch(operators):
+        for _, function, geometry in calls:
+            function(**geometry)

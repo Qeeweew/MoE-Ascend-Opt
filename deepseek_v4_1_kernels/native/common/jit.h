@@ -16,15 +16,22 @@ void configure(const std::string &source_root, const std::string &signature,
 // Reuses an operator's checked host launch path to prepare kernels without
 // executing device work. Used by bind() and explicit precompilation only.
 bool preparing_only();
+class PreparationBatch;
 class PrepareOnlyScope {
     bool previous_;
+    int exceptions_;
+    std::unique_ptr<PreparationBatch> batch_;
 
   public:
     PrepareOnlyScope();
-    ~PrepareOnlyScope();
+    ~PrepareOnlyScope() noexcept(false);
     PrepareOnlyScope(const PrepareOnlyScope &) = delete;
     PrepareOnlyScope &operator=(const PrepareOnlyScope &) = delete;
 };
+
+// Python-owned outer scope; operator PrepareOnlyScope instances join it.
+void begin_prepare_batch();
+void end_prepare_batch();
 
 // Declare operator entries static thread_local. A warm launch performs one
 // device-slot access, with no runtime lock, source hashing or disk-cache lookup.
@@ -32,10 +39,14 @@ class PrepareOnlyScope {
 // configurations actually used; live lengths and routing stay dynamic.
 // Persistent entries bind a queried worker plan and launch that exact grid.
 class Kernel {
+    friend class PreparationBatch;
+    struct DeviceSlot {
+        std::shared_ptr<deep_jit::ascend::Kernel> handle;
+    };
     std::string tag_;
     std::string source_;
     std::vector<std::string> flags_;
-    std::vector<std::shared_ptr<deep_jit::ascend::Kernel>> devices_;
+    std::vector<std::shared_ptr<DeviceSlot>> devices_;
     uint32_t workers_;
 
   public:

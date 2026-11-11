@@ -8,6 +8,7 @@
 #include <deep_jit/backend/ascend/device.hpp>
 #include <deep_jit/backend/ascend/kernel.hpp>
 #include <deep_jit/backend/ascend/options.hpp>
+#include <deep_jit/backend/ascend/pch.hpp>
 #include <deep_jit/runtime/config.hpp>
 #include <deep_jit/runtime/runtime.hpp>
 #include <deep_jit/utils/command.hpp>
@@ -116,7 +117,7 @@ public:
             "-o",
             relocatable_path.string(),
         });
-        const auto bisheng_command = str::join(bisheng_args);
+        const auto bisheng_command = str::shell_join(bisheng_args);
 
         std::vector<std::string> linker_args = {toolkit.ld_lld.string()};
         const auto linker_flags = options.get_linker_flags();
@@ -126,11 +127,31 @@ public:
             "-o",
             binary_path.string(),
         });
-        const auto linker_command = str::join(linker_args);
+        const auto linker_command = str::shell_join(linker_args);
 
         // Compile and link
-        const auto cd_command = "cd " + dir.string() + " && ";
-        call_external_command(cd_command + bisheng_command, print_compiler_command);
+        const auto cd_command = "cd " + str::shell_quote(dir.string()) + " && ";
+        std::string compile_command = cd_command + bisheng_command;
+        if (not aicpu and env.get<bool>("JIT_USE_PCH", true)) {
+            std::vector<std::string> defines;
+            auto pch_base = base_bisheng_args;
+            for (const auto& flag : options.extra_bisheng_flags) {
+                if (not flag.starts_with("-D")) continue;
+                DJ_HOST_ASSERT(flag.size() > 2, "component defines must use -DNAME=value");
+                const auto position = std::ranges::find(pch_base, flag);
+                DJ_HOST_ASSERT(position != pch_base.end());
+                pch_base.erase(position);
+                defines.push_back(flag);
+            }
+            auto identity = compiler_info.get_hash() + config.extra_signature +
+                            std::filesystem::canonical(toolkit.bisheng).string();
+            for (const auto* name : {"CPATH", "CPLUS_INCLUDE_PATH", "C_INCLUDE_PATH", "GCC_EXEC_PREFIX"})
+                identity += get_env<std::string>(name);
+            compile_command = ascend::SdkPch::compile(pch_base, defines, identity, env, source_path,
+                                                       relocatable_path, toolkit.ld_lld, print_compiler_command);
+        } else {
+            call_external_command(compile_command, print_compiler_command);
+        }
         call_external_command(cd_command + linker_command, print_compiler_command);
 
         // Dump assembly
@@ -143,13 +164,13 @@ public:
                 "-o",
                 (asm_dir / (aicpu ? "kernel.s" : "kernel.rel.o")).string(),
             });
-            call_external_command("cd " + asm_dir.string() + " && " + str::join(asm_args),
+            call_external_command("cd " + str::shell_quote(asm_dir.string()) + " && " + str::shell_join(asm_args),
                                   print_compiler_command);
         }
 
         // Validate outputs and finish writes in one IO task.
         const json metadata = json::object_t {
-            {"command", bisheng_command + " && " + linker_command},
+            {"command", compile_command + " && " + cd_command + linker_command},
             {"config", config.to_json()},
             {"compiler_info", compiler_info.to_json()},
             {"compiler_options", options.to_json()},

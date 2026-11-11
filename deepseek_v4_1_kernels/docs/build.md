@@ -25,7 +25,9 @@ python -m deepseek_v4_1_kernels.build --components quant_grouped_gemm \
 ```
 
 `--components` 与该构建目录此前选中的组件取并集。`--jobs` 限制 host 构建并行度；
-显式 device 预编译逐个准备登记的有限入口，不按输入尺寸生成笛卡尔积。
+显式 device 预编译将实际入口放入有界编译队列，不按输入尺寸生成笛卡尔积。
+`DSV41_JIT_COMPILE_THREADS` 控制该队列并发，默认 8；主线程在编译完成后加载 handle。
+编译队列进度默认静默，显式设置 `DSV41_JIT_DEBUG=1` 才打印。
 需要稳定几何的组件通过 `--precompile-config path/to/geometry.json` 指定实际配置。
 JSON 将组件名映射到具名参数对象的列表，例如：
 
@@ -43,7 +45,9 @@ JSON 将组件名映射到具名参数对象的列表，例如：
 所有所选组件的必需参数在开始准备前一起检查，缺失实际几何时明确报错；不猜模型尺寸。
 无几何参数的组件仍可省略配置。通过算子 `bind/prepare` 提供真实输入同样会提前准备
 实际入口，无需另写配置文件。
-Host使用共用Torch/DeepJIT预编译头，减少重复解析；device和AICPU不使用该PCH。
+Host 使用共用 Torch/DeepJIT 预编译头。AICore 在 DeepJIT 后端另行缓存 Cube/Vector
+各自的 SDK PCH，第一次准备后供不同项目几何宏复用；AICPU 保留原编译路径。
+`DSV41_JIT_USE_PCH=0` 显式关闭 device PCH，供编译 A/B 使用。
 `--physical` 将指定物理卡映射到逻辑0。编译/加载需要可用的 NPU 上下文，不能将
 `compile_without_load()` 描述为无设备编译。
 

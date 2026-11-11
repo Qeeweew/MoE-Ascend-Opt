@@ -1,5 +1,20 @@
 # 重构期间的统一 JIT host 接口
 
+## 冷准备加速合同
+
+- AICore 在 DeepJIT 后端复用 SDK PCH，Cube/Vector 分开；SDK 内容签名、编译器、
+  安装路径和有效编译选项共同决定 PCH 身份。组件 `extra_bisheng_flags` 中的 `-D`
+  仅控制项目源码，不得改变 SDK 头的条件编译；这些宏在加载 PCH 时注入。
+- PCH、驱动命令计划和固定前导源码复用 DeepJIT 的临时目录、原子发布和磁盘缓存。
+  编译器的两遍命令由无 SDK 头的小入口探测一次，不硬编码内部 cc1 选项。
+- `PrepareOnlyScope` 收集实际经过的入口，以有界 DeepJIT 队列编译；主线程检查参数、
+  生成 key，工作线程仅编译和发布，全部完成后由主线程加载 handle。
+  相同 digest 的跨进程锁仍生效；不新增 shape 枚举，不执行 device 运算。
+- Python `runtime.precompile.prepare_batch()` 可合并多个 prepare/bind 调用；退出时等待
+  所有已提交任务并传播异常。`DSV41_JIT_COMPILE_THREADS` 控制并发，默认 8。
+  进度日志默认关闭，`DSV41_JIT_DEBUG=1` 显式开启。
+  热调用和 Graph replay 不进入队列；捕获内不允许冷准备。
+
 代码与命名遵循 [Ascend C 代码标准](CONVENTIONS.md)。
 本文件描述现有共享 host 接口；参数进度表和旧设计中的状态不是本轮验收结论。
 device 默认裸 C API，通用算子编译宏按操作命名；已有 `DSV41_*` device 宏属于待整改项。
@@ -35,8 +50,9 @@ entry->launch_persistent(stream, input_ptr, weight_ptr, output_ptr, rows);
 ```
 
 `Kernel` 必须是 `static thread_local`：warm 路径只有按当前 device 取 handle，
-不锁、不 hash、不读源码/磁盘。cold `prepare()` 在正确 NPU context 下串行调用 DeepJIT，
-并拒绝在 Graph capture 内首次准备。也可显式取得 `entry.prepare()` 返回的 handle。
+不锁、不 hash、不读源码/磁盘。cold `prepare()` 在正确 NPU context 下生成 key 和加载 handle；
+准备 scope 内先排队编译，退出 scope 后 handle 才可用，scope 外保持同步准备。
+拒绝在 Graph capture 内首次准备。同步准备后也可显式取得 `entry.prepare()` 返回的 handle。
 不要每次调用重新构造 Kernel。heads、head_dim、层 K/N、top-k、persistent worker 数和 tile 等稳定几何
 可作为编译选项并在 device 端变为模板/constexpr；只按需准备实际使用的配置。
 有效长度、路由、页表内容不进入 JIT key。Persistent worker/grid 在 prepare 查询并
@@ -49,7 +65,7 @@ entry->launch_persistent(stream, input_ptr, weight_ptr, output_ptr, rows);
 不读取设备动态值，不预枚举几何笛卡尔积。
 显式预编译由 `build --precompile-device --physical <id>` 使用，和生产共用缓存。
 需要实际配置时使用 `--precompile-config <json>`：组件名映射到实际 kwargs 对象列表。
-runtime 先按 Torch schema 检查全部组件的必需参数，再逐项准备；不在公共层设置模型
+runtime 先按 Torch schema 检查全部组件的必需参数，再批量准备；不在公共层设置模型
 shape 默认值，不预枚举组合。算子的 bind/prepare 与离线调用使用同一入口选择。
 
 bind 若需只准备实际所选变体，可在 binding 增加对应 prepare 入口，利用
@@ -80,8 +96,9 @@ CATLASS identity 头由 builder 写进不可覆盖的源快照，不在工作树
 改造前 Python/host/device 源快照位于
 `build/refactor_baseline_20261107/source/deepseek_v4_1_kernels/`。
 基线测试通过单独进程、该快照的 PYTHONPATH/cwd 与显式旧 `DSV41_NATIVE_DIR` 运行，
-当前 loader 要求 ABI18：MXFP4 startup repack 删除了 `bn` 参数，grouped GEMM 的
-geometry 字段改为原生 NZ 资源计划。ABI17 及更早版本必须重建，旧权重必须重新 repack。
+当前 loader 要求 ABI19，新增批量准备入口，ABI18 及更早版本必须重建。
+ABI18 的 MXFP4 startup repack 删除了 `bn` 参数，grouped GEMM 的
+geometry 字段改为原生 NZ 资源计划；ABI17 及更早版本的旧权重必须重新 repack。
 ABI17 曾更换项目自有 QLI 的 Config/workspace；旧库测试使用匹配的冻结 loader。
 可用的统一旧库目录是
 `build/native_migration_final_20261107/`；已存的各组调优候选也可作额外对照。

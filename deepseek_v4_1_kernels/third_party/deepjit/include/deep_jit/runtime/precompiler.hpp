@@ -30,12 +30,15 @@ class Precompiler {
     std::condition_variable cv;
     std::deque<Job> jobs;
     std::vector<std::thread> workers;
+    const bool report_progress;
     bool stopping = false;
+    bool finished = false;
     size_t num_completed = 0;
     std::chrono::steady_clock::time_point start_time;
 
     // Called with mutex held, or after all workers have joined.
     void print_progress() const {
+        if (not report_progress) return;
         const auto elapsed = static_cast<long long>(
             std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::steady_clock::now() - start_time).count());
@@ -83,7 +86,8 @@ class Precompiler {
     }
 
 public:
-    explicit Precompiler(const int num_workers) {
+    explicit Precompiler(const int num_workers, const bool report_progress = false)
+        : report_progress(report_progress) {
         if (num_workers <= 0)
             throw std::invalid_argument("precompiler worker count must be positive");
         try {
@@ -139,14 +143,21 @@ public:
 
     // Call once: join all workers, then report the first error in submission order.
     void finish() {
+        if (finished) return;
         stop_and_join();
-        for (auto& result: results)
-            result.get();
-        if (not results.empty()) {
+        std::exception_ptr failure;
+        for (auto& result: results) {
+            try { result.get(); }
+            catch (...) { if (not failure) failure = std::current_exception(); }
+        }
+        if (report_progress and not results.empty()) {
             print_progress();
             std::fputc('\n', stderr);
             std::fflush(stderr);
         }
+        finished = true;
+        results.clear();
+        if (failure) std::rethrow_exception(failure);
     }
 };
 

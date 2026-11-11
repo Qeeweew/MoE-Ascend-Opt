@@ -37,7 +37,39 @@ DeepJIT 不负责 tiling、精度或流水。代码标准见 [CONVENTIONS.md](..
 
 项目只补少量 host 接入代码：配置/获取每 device/context 的 runtime，准备 handle，
 以及预编译入口。每个算子保留自己的参数与调用代码，不增加通用 kernel 框架或新 DSL。
-DeepJIT 的内存缓存/解析器没有内部互斥；准备阶段在 host 串行或加锁，热路径不进入它们。
+DeepJIT 的内存缓存/解析器没有内部互斥；主线程在准备锁内访问它们。
+`PrepareOnlyScope` 和 Python `runtime.precompile.prepare_batch()` 收集实际入口，
+复用 DeepJIT `Precompiler` 有界队列。工作线程只调用不加载的编译入口；退出 scope 时
+先 join 全部任务，再由主线程在对应 context 下加载 handle。异常会在全部任务退休后传播。
+`DSV41_JIT_COMPILE_THREADS` 默认 8；热路径不进入编译队列。
+
+### SDK PCH
+
+AICore 后端默认启用 SDK PCH。Bisheng 对 Cube/Vector 的实际 cc1 参数由无 SDK 头的
+小入口探测一次，分别生成 PCH；不手工维护编译器内部选项。PCH key 包含 SDK 内容签名、
+编译器与路径、有效编译选项和 include 路径；auto-sync 等不同计划不混用。
+组件 `extra_bisheng_flags` 的 `-DNAME=value` 在加载 PCH 时注入，仅允许控制项目源码，
+不得改变 SDK 头的条件编译。稳定源码、驱动计划和 PCH 均复用 DeepJIT DiskCache 原子发布。
+PCH 依赖同一缓存中的固定前导源码，清理时将对应缓存整体清理，不单独删除前导源码。
+PCH 同样按 key 加跨进程锁。`DSV41_JIT_USE_PCH=0` 可显式关闭以进行编译 A/B；
+不因 PCH 编译失败自动切换编译路径。AICPU 沿用既有路径。
+
+`build --precompile-device --physical <id> --precompile-config <json>` 的实际配置会放入
+同一个准备 scope，退出后全部可用。Python 也可以在捕获前合并独立 bind/prepare：
+
+```python
+from deepseek_v4_1_kernels.runtime.precompile import prepare_batch
+
+with prepare_batch():
+    first = first_operator.bind(first_input, first_weight, first_scales)
+    second = second_operator.bind(second_input, second_weight, second_scales)
+# 执行和 Graph capture 放在 scope 退出后。
+first()
+second()
+```
+
+仅放入没有 device 运算的准备调用，不用该 scope 包裹模型 forward。
+W8A8 bind 已将量化/GEMM 的独立准备合并；此机制不枚举新的几何或资源计划。
 
 ## 编译变体与源码组织
 
@@ -71,7 +103,8 @@ device表达式；把成员改成`const`或把布局函数声明为`constexpr`�
 各进程分别加载自己的设备 handle；不同 digest 可以并行。锁文件保留，关闭 fd 或
 进程退出释放锁；失败不发布产物，下一进程可以重试。已准备入口的热调用不获取锁。
 使用同一可写本机共享 cache root 的八个 rank，因而可复用相同配置的产物。
-未修改 DeepJIT 源码或新增编译/cache 后端。CPU 多进程测试覆盖八进程去重、不同配置
+共享编译锁现在位于 DeepJIT cache 层，供 kernel 和 PCH 共用；仍使用原 DiskCache。
+CPU 多进程测试覆盖八进程去重、不同配置
 并行、失败重试和编译进程被杀后的重试；实际设备启动资格另行记录。
 
 DeepJIT 当前要求每份加载产物只有一个逻辑入口，混合 AIC/AIV 两段属于同一入口。
@@ -101,7 +134,8 @@ JIT 首次只编译实际使用的变体，可减少不必要的编译；**全�
 ## UB、设备能力和 AICPU
 
 UB 查询不是接入门槛。项目不依赖 DeepJIT 的 UB 返回值；布局容量使用 arch2201 SDK/CATLASS
-的资源定义并检查预算，实际 AIC/AIV 数仍查询并缓存。固定版本仅带一个上游补丁：移除初始化时未使用的 UB 容量查询。
+的资源定义并检查预算，实际 AIC/AIV 数仍查询并缓存。本地补丁记录在
+`third_party/deepjit/SOURCE.json`，包括移除初始化时未使用的 UB 容量查询和 SDK PCH 支持。
 布局直接采用 SDK 合同；没有 fallback 容量，也不为通过断言伪造查询结果。
 
 AICPU bootstrap 的包部署失败单独处理，不阻塞 AICore 接入；当前保留已经使用的

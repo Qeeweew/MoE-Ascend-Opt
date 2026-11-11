@@ -1,6 +1,6 @@
 #pragma once
 
-// Host preparation only. DeepJIT still owns cache lookup and atomic publication.
+// Shared cold-compile exclusion. DiskCache still owns lookup and publication.
 #include <cerrno>
 #include <filesystem>
 #include <stdexcept>
@@ -9,7 +9,7 @@
 #include <sys/file.h>
 #include <unistd.h>
 
-namespace native_jit {
+namespace deep_jit {
 
 class CompileLock {
     int fd_ = -1;
@@ -38,4 +38,4 @@ class CompileLock {
     ~CompileLock() { ::close(fd_); }
 };
 
-} // namespace native_jit
+} // namespace deep_jit

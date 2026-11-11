@@ -58,7 +58,7 @@ public:
         if (env.get<bool>("JIT_DRY_RUN", false)) {
             const auto num_cpus = std::thread::hardware_concurrency();
             const int num_workers = env.get<int>("JIT_COMPILE_THREADS", num_cpus == 0 ? 1 : static_cast<int>(num_cpus));
-            precompiler = std::make_unique<Precompiler>(num_workers);
+            precompiler = std::make_unique<Precompiler>(num_workers, env.get<bool>("JIT_DEBUG", false));
         }
     }
 

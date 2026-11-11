@@ -3,8 +3,8 @@
 namespace mxfp4_prefill {
 std::shared_ptr<native_jit::Kernel> make_decode_entry(const std::vector<int64_t> &layout,
                                                uint32_t workers) {
-    // A CPU-validated actual layout. Shell quotes keep its aggregate one macro argument.
-    std::string definition = "-DMXFP4_PREFILL_LAYOUT='{", separator;
+    // A CPU-validated actual layout. DeepJIT quotes each complete argv value.
+    std::string definition = "-DMXFP4_PREFILL_LAYOUT={", separator;
     for (size_t i = 0; i < layout.size(); i += 7) {
         definition += separator + "{";
         for (size_t j = 0; j < 7; ++j)
@@ -12,7 +12,7 @@ std::shared_ptr<native_jit::Kernel> make_decode_entry(const std::vector<int64_t>
         definition += "}";
         separator = ",";
     }
-    definition += "}'";
+    definition += "}";
     // Preserve this component's existing compiler auto-sync policy.
     return std::make_shared<native_jit::Kernel>(
         "mxfp4_decode", "mxfp4_prefill/mxfp4_prefill.asc",

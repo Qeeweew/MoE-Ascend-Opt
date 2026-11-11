@@ -13,7 +13,7 @@ def compiler_probe(tmp_path_factory):
     directory = tmp_path_factory.mktemp("deepjit_process_cache")
     source = directory / "probe.cpp"
     source.write_text(r'''
-#include <common/jit_compile_lock.h>
+#include <deep_jit/cache/compile_lock.hpp>
 #include <deep_jit/cache/disk.hpp>
 #include <chrono>
 #include <iostream>
@@ -32,9 +32,9 @@ int main(int argc, char** argv) {
         hit = initial.hit;
         root_index = initial.root_index;
     }
-    std::unique_ptr<native_jit::CompileLock> lock;
+    std::unique_ptr<deep_jit::CompileLock> lock;
     if (!hit)
-        lock = std::make_unique<native_jit::CompileLock>(cache.paths[root_index], key);
+        lock = std::make_unique<deep_jit::CompileLock>(cache.paths[root_index], key);
     // This is DeepJIT's lookup after the integration lock, before compilation.
     auto entry = cache.entry("probe", key);
     if (!entry.hit) {

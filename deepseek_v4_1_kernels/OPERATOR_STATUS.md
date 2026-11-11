@@ -1,7 +1,9 @@
 # V4.1 / 910B 算子交付清单
 
-当前统一扩展 ABI18：MXFP4 repack 删除 `bn` 参数，GEMM geometry 改用原生 NZ
-资源字段。部署须重建默认 native 产物并重新 repack；下文 ABI17 及更早记录属于对应历史产物。
+当前统一扩展 ABI19，新增 PCH 与批量准备；ABI18 及更早 host 库须重建。
+本轮 JIT 改动的设备执行/Graph 与完整启动耗时尚未验收；以下旧产物的资格不能替代它。
+ABI18 曾删除 MXFP4 repack 的 `bn` 参数，GEMM geometry 改用原生 NZ
+资源字段；ABI17 及更早的权重须重新 repack。下文历史记录属于对应产物。
 
 本轮完成20组件的裸Ascend C/DeepJIT、动态请求extent、固定persistent预算和框架接入。
 完整候选34个设备程序通过，六组件补修后的8个复验程序通过；14组热运行/Graph跟踪

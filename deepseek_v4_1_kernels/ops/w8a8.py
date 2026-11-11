@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from contextlib import nullcontext
 
 
 def w8a8_policy(
@@ -207,9 +208,15 @@ class W8A8Group:
                 macro,
             )
 
-        native.prepare_w8a8_quantize(activation, q, scale, self.group_size)
-        native.prepare_w8a8(q, weight, scale, weight_scales, out, workspace,
-                            self.group_size, p["BM"], p["BN"], p["PACK"], macro)
+        from deepseek_v4_1_kernels.runtime.precompile import prepare_batch
+
+        # The two independent entry compilations can overlap. Both handles
+        # are loaded before returning this binding or executing quantization.
+        batch = nullcontext() if torch.npu.is_current_stream_capturing() else prepare_batch(native)
+        with batch:
+            native.prepare_w8a8_quantize(activation, q, scale, self.group_size)
+            native.prepare_w8a8(q, weight, scale, weight_scales, out, workspace,
+                                self.group_size, p["BM"], p["BN"], p["PACK"], macro)
         # Only the returned binding owns call tensors. Layer operators outlive
         # eager prefills and must not retain their last activation/output.
         return PreparedW8A8(activation, q, scale, out, quant, gemm)
