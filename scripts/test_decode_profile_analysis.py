@@ -6,10 +6,26 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from analyze_dsv41_decode_profile import summarize_events, summarize_trace, union_us
+from analyze_dsv41_decode_profile import family, summarize_events, summarize_trace, union_us
 
 
 class TimingAnalysisTest(unittest.TestCase):
+    def test_native_mangled_names_keep_compute_separate_from_quantization(self):
+        # Names observed in the 910B DeepJIT kernel_details.csv exports.
+        expected = {
+            "_Z11w8a8_kernelN4w8a87SourcesE": "dense_shared_w8a8_gemm",
+            "_Z19w8a8_rolling_kernelPhS_S_S_S_S_l": "dense_shared_w8a8_gemm",
+            "_Z20w8a8_quantize_kernelN4w8a815QuantizeSourcesE": "w8a8_activation_quantization",
+            "_Z16attention_kernelN9attention7SourcesE": "attention_indexer",
+            "_Z16attention_kernelN9attention13DirectSourcesE": "attention_indexer",
+            "_Z17mhc_project_smallPhS_S_S_mm": "mhc",
+            "quant_grouped_gemm_kernel": "routed_mxfp4_gemm",
+            "hcom_allGather_": "communication",
+        }
+        for name, group in expected.items():
+            with self.subTest(name=name):
+                self.assertEqual(family(name), group)
+
     def test_native_metadata_prefix_belongs_to_the_following_draft(self):
         rows = [
             ("4294967295", 0, "UncapturedPreparation"),

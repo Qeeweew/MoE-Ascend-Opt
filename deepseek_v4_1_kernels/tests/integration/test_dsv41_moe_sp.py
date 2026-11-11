@@ -337,6 +337,17 @@ def worker(rank, directory, dp_size):
             dict(mode="MAX_LEN", rows=rows, eager=True, old_and_new_exact=True)
         )
 
+    # Attention retains odd row counts. Only HCCL payloads may contain holes;
+    # the exact row-dependent reference catches DP/shard reordering.
+    for rows in (1, 3, 5, 7, 33, 129, 8193):
+        expected = configure([rows] * dp_size, DpPaddingMode.MAX_LEN, stride=rows)
+        os.environ["MOE_DSV41_MOE_SP"] = "1"
+        output = invoke()
+        assert output.shape == source.shape
+        torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+        assert deferred[-1]
+        records.append(dict(mode="MAX_LEN", rows=rows, odd_rows=True, independent_reference=True))
+
     # Returned model outputs remain live across subsequent MoE calls.
     expected = configure([6] * dp_size, DpPaddingMode.MAX_LEN, stride=6)
     os.environ["MOE_DSV41_MOE_SP"] = "1"
@@ -350,44 +361,42 @@ def worker(rank, directory, dp_size):
 
     # Replay changes real counts and poison padding, without changing the
     # captured collective sizes, addresses or host branch decisions.
-    expected = configure([6] * dp_size, DpPaddingMode.MAX_LEN, stride=6)
-    for sp in (False, True):
-        os.environ["MOE_DSV41_MOE_SP"] = str(int(sp))
-        stream = torch.npu.Stream()
-        stream.wait_stream(torch.npu.current_stream())
-        with torch.npu.stream(stream):
-            invoke()
-        stream.synchronize()
-        graph = torch.npu.NPUGraph()
-        with torch.npu.graph(graph, stream=stream):
-            output = invoke()
-        pointer = output.data_ptr()
-        for counts in (
-            [6] * dp_size,
-            [0, 1, 6, 3] * (dp_size // 4),
-            [0] * dp_size,
-            [6] + [0] * (dp_size - 1),
-        ):
-            local_live.copy_(torch.arange(6, device=device) < counts[dp])
-            global_live.copy_(
-                torch.cat([torch.arange(6, device=device) < count for count in counts])
+    for rows in (1, 5, 6, 33):
+        expected = configure([rows] * dp_size, DpPaddingMode.MAX_LEN, stride=rows)
+        for sp in ((True,) if rows % tp_width else (False, True)):
+            os.environ["MOE_DSV41_MOE_SP"] = str(int(sp))
+            stream = torch.npu.Stream()
+            stream.wait_stream(torch.npu.current_stream())
+            with torch.npu.stream(stream):
+                invoke()
+            stream.synchronize()
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph, stream=stream):
+                output = invoke()
+            pointer = output.data_ptr()
+            for counts in (
+                [rows] * dp_size,
+                [0, 1, rows, rows // 2] * (dp_size // 4),
+                [0] * dp_size,
+                [rows] + [0] * (dp_size - 1),
+            ):
+                local_live.copy_(torch.arange(rows, device=device) < counts[dp])
+                global_live.copy_(
+                    torch.cat([torch.arange(rows, device=device) < count for count in counts])
+                )
+                source.copy_((2.0 ** (dp + torch.arange(rows, device=device) % 4))[:, None])
+                source[~local_live] = float("nan")
+                graph.replay()
+                reference = expected.clone()
+                reference[counts[dp] :] = 0
+                torch.testing.assert_close(output.cpu(), reference, rtol=0, atol=0)
+                assert output.data_ptr() == pointer
+            records.append(
+                dict(
+                    mode="MAX_LEN", rows=rows, sp=sp,
+                    graph=True, dynamic_counts=True, stable_address=True,
+                )
             )
-            source.copy_((2.0 ** (dp + torch.arange(6, device=device) % 4))[:, None])
-            source[~local_live] = float("nan")
-            graph.replay()
-            reference = expected.clone()
-            reference[counts[dp] :] = 0
-            torch.testing.assert_close(output.cpu(), reference, rtol=0, atol=0)
-            assert output.data_ptr() == pointer
-        records.append(
-            dict(
-                mode="MAX_LEN",
-                sp=sp,
-                graph=True,
-                dynamic_counts=True,
-                stable_address=True,
-            )
-        )
 
     (directory / f"rank-{rank}.json").write_text(json.dumps(records, indent=2) + "\n")
     dist.barrier()

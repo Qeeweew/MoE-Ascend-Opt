@@ -27,6 +27,20 @@
    绝对坐标重建，并重新计算后续请求的batch偏移。缓存仍按媒体hash隔离；不放开
    上游dense embedding / 位置替换的前缀缓存限制。
 
+### MoE-SP 奇数行与单请求 Graph
+
+TP2 的等长通信约束仅作用于 MoE 内部 payload，不再要求 attention 输入或请求数为偶数。
+本地 N 行分为 ceil(N/2) 和 floor(N/2) 行，短分片仅为通信补一行；EP8 gather 后去掉
+每个 DP 的通信补齐行，MoE 继续使用原 N 行 stride、真实路由计数和 input ID 顺序。
+reduce-scatter 前按相反布局补零，TP2 gather 后返回原 N 行。shared experts 只计算各
+分片实际拥有的行。偶数行沿用现有路径；workspace 继续按 stream 复用并保留 Graph 代际。
+DSpark resident DP4/TP2 + MoE-SP 的 Graph 桶允许本地 batch1..16，关闭 SP 时保留原对齐策略。
+2026-11-11八卡独立参考覆盖1/3/5/7/33/129/8193行、空peer、NaN padding、变更真实计数与
+稳定地址Graph replay，均通过。完整模型37项文本、18项图像缓存/replay以及4/8/12/64并发
+冒烟通过；八卡各4步trace核对draft5行、target6行，每卡344次routed GEMM完整。
+同进程切换最小Graph桶1/2，4K/16K/32K单请求forward延迟降低5.46%–6.32%；
+测量合同、Graph存储增量和边界见[专项报告](../deepseek_v41_dp4_dp8_retest.md)。
+
 ## 参考
 
 - SGLang：`models/deepseek_common/decoder_swa_bounded_replay.py`、

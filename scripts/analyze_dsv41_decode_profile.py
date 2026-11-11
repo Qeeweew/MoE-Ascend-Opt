@@ -23,19 +23,21 @@ def family(kind):
         return "routed_mxfp4_gemm"
     if kind.startswith("hcom_"):
         return "communication"
-    if kind in ("w8a8_group", "w8a8_batched"):
-        return "dense_shared_w8a8_gemm"
     if kind.startswith("quantize_bf16") or "w8a8_quantize" in kind:
         return "w8a8_activation_quantization"
+    # DeepJIT exports C++-mangled device names (blocked/rolling/macro).
+    # Check quantization first: it shares the w8a8 prefix with GEMM.
+    if "w8a8" in kind:
+        return "dense_shared_w8a8_gemm"
     if "draft_page_metadata" in kind:
         return "page_metadata"
     if any(k in kind for k in ("route_", "router_kernel", "swiglu", "Swiglu")):
         return "moe_routing_activation"
-    if any(k in kind for k in ("sparse_mla", "swa_mla", "draft_swa", "qli_kernel")):
+    if any(k in kind for k in ("sparse_mla", "swa_mla", "draft_swa", "qli_kernel", "attention_kernel")):
         return "attention_indexer"
     if "engram" in kind:
         return "engram"
-    if kind.startswith("mhc_"):
+    if "mhc_" in kind:
         return "mhc"
     if kind in ("MatMulV2", "dense_projection"):
         return "other_dense_matmul"

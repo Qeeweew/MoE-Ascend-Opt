@@ -42,6 +42,8 @@ def main():
                         help="Collect a complete unprofiled cohort for matched forward-latency A/B")
     parser.add_argument("--prime-cache-min-concurrency", type=int, default=64,
                         help="Prime Radix prefixes from this concurrency (default 64); 0 keeps cold inputs")
+    parser.add_argument("--reuse-primed-cache", action="store_true",
+                        help="Prime the largest cohort once, retaining its fixed prefixes between decode rounds")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if min(args.concurrency) < 1 or args.rounds < 1 or args.num_profile_steps < 1:
@@ -61,14 +63,22 @@ def main():
     has_events = any(s.get("dspark_info_record") for s in info["internal_states"])
     if args.events_only and not has_events:
         parser.error("--events-only requires server SGLANG_DSPARK_DEBUG_DUMP=all")
+    shared_priming = None
+    if args.reuse_primed_cache:
+        flush_cache(args.url)
+        shared_priming = prime_cache(args.url, prompts, dp_size)
+        (args.output / "priming.json").write_text(json.dumps(shared_priming, indent=2) + "\n")
     for concurrency in args.concurrency:
         for iteration in range(1, args.rounds + 1):
             dest = args.output / f"c{concurrency}.r{iteration}"
             dest.mkdir(exist_ok=False)
-            flush_cache(args.url)
-            priming = prime_cache(args.url, prompts[:concurrency], dp_size) if (
+            if not args.reuse_primed_cache:
+                flush_cache(args.url)
+            priming = shared_priming
+            if priming is None and (
                 args.prime_cache_min_concurrency > 0 and concurrency >= args.prime_cache_min_concurrency
-            ) else None
+            ):
+                priming = prime_cache(args.url, prompts[:concurrency], dp_size)
             if has_events:
                 request(args.url, "/set_internal_state", {
                     "server_args": {"dspark_clear_info_records": 1}
@@ -98,7 +108,7 @@ def main():
                     if time.monotonic() > deadline:
                         raise TimeoutError("no full-batch steady decode window")
                 assert not any(f.done() for f in futures), "ragged profile start"
-                if has_events:
+                if has_events and not args.events_only:
                     # This readback finishes BEFORE profiler initialization. It
                     # contains only unprofiled decode steps for event analysis.
                     state = request(args.url, "/server_info")
@@ -125,6 +135,7 @@ def main():
                 input_tokens=args.input_tokens, output_tokens=args.tokens,
                 priming=priming,
                 events_only=args.events_only,
+                reuse_primed_cache=args.reuse_primed_cache,
                 requested_profile=profile, profile_response=response,
                 profile_started_unix_ns=started_ns, profile_returned_unix_ns=ended_ns,
                 completion_tokens_before_profile=before_counts,

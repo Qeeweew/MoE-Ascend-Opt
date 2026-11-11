@@ -64,7 +64,7 @@ def test_attention_topology_graph_capacity(launcher, dp, ep, dspark, requests):
         ("--ep-size", ep),
         (
             "--chunked-prefill-size",
-            ((4096 if dp == 8 else 2048) if dspark and ep == 8 else 8192) * dp,
+            32768 if dspark and ep == 8 else 8192 * dp,
         ),
     ):
         assert command[command.index(flag) + 1] == str(value)
@@ -72,7 +72,8 @@ def test_attention_topology_graph_capacity(launcher, dp, ep, dspark, requests):
     end = next(i for i in range(start, len(command)) if command[i].startswith("--"))
     buckets = [int(x) for x in command[start:end]]
     tp = 8 // dp
-    assert min(buckets) == tp and all(x % tp == 0 for x in buckets)
+    step = 1 if dspark and dp == 4 and ep == 8 else tp
+    assert buckets == list(range(step, max(buckets) + 1, step))
     assert max(buckets) >= (requests + dp - 1) // dp
     assert "--disable-cuda-graph" not in command
     if dp in (4, 8) and ep == 8:
@@ -93,10 +94,18 @@ def test_command_line_request_override_extends_graph(launcher):
     assert int(command[end - 1]) == 16
 
 
-def test_default_dp8_keeps_both_bounded_modes_and_graph(launcher):
-    result = launcher("serve_dsv41_8npu.sh")
+def test_disabling_moe_sp_retains_aligned_graph_buckets(launcher):
+    result = launcher("serve_dsv41_8npu.sh", DSV41_ATTN_DP_SIZE=4, MOE_DSV41_MOE_SP=0)
     command = json.loads(result.stdout.splitlines()[-1])
-    assert command[command.index("--attn-dp-size") + 1] == "8"
+    start = command.index("--cuda-graph-bs-decode") + 1
+    assert command[start : start + 8] == [str(n) for n in range(2, 17, 2)]
+
+
+@pytest.mark.parametrize("dp", [4, 8])
+def test_default_prefill_budget_keeps_both_bounded_modes_and_graph(launcher, dp):
+    result = launcher("serve_dsv41_8npu.sh", DSV41_ATTN_DP_SIZE=dp)
+    command = json.loads(result.stdout.splitlines()[-1])
+    assert command[command.index("--attn-dp-size") + 1] == str(dp)
     assert command[command.index("--ep-size") + 1] == "8"
     assert "--enable-decoder-swa-bounded-replay" in command
     assert "--enable-encoder-swa-bounded-replay" in command

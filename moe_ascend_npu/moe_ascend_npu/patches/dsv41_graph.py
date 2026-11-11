@@ -31,7 +31,30 @@ def apply():
         return
 
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.runtime_context import get_exec, get_parallel
+    from sglang.srt.model_executor.runner import decode_cuda_graph_runner
+    from moe_ascend_npu.patches.dsv41_moe_sp import topology_enabled
+
+    original_sizes = decode_cuda_graph_runner.get_batch_sizes_to_capture
+
+    @wraps(original_sizes)
+    def capture_sizes(model_runner, captured_req_width=1, *, gathered_buffer_required=None):
+        # This resident path pads only the MoE collectives, preserving odd
+        # attention rows. Other backends still require the upstream alignment.
+        if (
+            os.environ.get("MOE_DSV41_NPU_EXPERTS") == "1"
+            and model_runner.model_config.hf_config.model_type == "deepseek_v41"
+            and model_runner.spec_algorithm.is_dspark()
+            and topology_enabled(get_parallel())
+            and not get_exec().overlap.enable_two_batch_overlap
+        ):
+            gathered_buffer_required = False
+        return original_sizes(
+            model_runner, captured_req_width,
+            gathered_buffer_required=gathered_buffer_required,
+        )
+
+    decode_cuda_graph_runner.get_batch_sizes_to_capture = capture_sizes
 
     def refresh_counts(forward_batch, runner):
         if (os.environ.get("MOE_DSV41_NPU_EXPERTS") == "1"

@@ -3,9 +3,10 @@
 八张 Ascend 910B3，共八个 rank。启动参数为 `--tp-size 8 --attn-dp-size 8
 --dp-size 1 --ep-size 8`；路由专家按 EP8 分布，MoE TP1。入口为 `scripts/serve_dsv41_8npu.sh`。
 
-同一版本kernel的DP4/DP8对照见[性能报告](deepseek_v41_dp4_dp8_performance.md)：
-64并发decode提升13.8%，4K×64与32K×8的prefill吞吐分别提升22.7%与26.7%；
-部分低并发prefill回退，长文本输出跨拓扑数值一致性尚未验收。
+2026-11-11重新启动两种拓扑、统一全局chunk32768并开启MoE-SP的对照见
+[当前性能报告](deepseek_v41_dp4_dp8_retest.md)：DP4在64并发下的单轮draft+target延迟
+比DP8高8.5%–9.5%，高并发prefill差距更大；模型注册存储较少，但自动KV下实测HBM占用更高。
+长文本输出跨拓扑数值一致性尚未验收。
 
 ```bash
 # 首次启动/更新 native 源码后显式构建 native 组件。
@@ -43,18 +44,19 @@ ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash scripts/serve_dsv41_8npu.sh
 | `DSV41_ENABLE_CED` | DP8/TP1 与 DP4/TP2 + EP8 默认 `1`，晚层 prefill 仅保留每请求 prompt 尾140行 |
 | `DSV41_ENABLE_ENCODER_REPLAY` | DP8/TP1 与 DP4/TP2 + EP8 默认 `1`，target 使用请求私有 BF16 SWA ring与合并replay |
 
-DSpark + EP8 默认 DP8 每卡chunk4096行、全局32768；DP4 保持每卡2048、全局8192。
+DSpark + EP8 默认全局chunk均为32768：DP8每个DP为4096行，DP4每个DP为8192行。
 可显式设置 `DSV41_PREFILL_CHUNK_SIZE` 覆盖部署预算。
 可用 `DSV41_ENABLE_DSPARK=0` 切换普通 decode。Radix 和 NPU Graph 保持开启；
-默认 target/draft 捕获本地 batch1..8（DP4 为2、4、6、8、10、12、14、16），覆盖均衡的全局64并发。
+默认 target/draft 捕获本地 batch1..8；DP4 + MoE-SP 为batch1..16，
+关闭MoE-SP时DP4保留2、4、6、8、10、12、14、16。覆盖均衡的全局64并发。
 这些是服务部署预算，kernel 接口没有 batch 上限。
 
 ### 自动 KV 与显存预算
 
-当前ABI15由Python提交MoE算子，使用阶段复用、本地路由容量、稳定arena和小全局batch
+ABI15阶段由Python提交MoE算子，使用阶段复用、本地路由容量、稳定arena和小全局batch
 计数跳过。全局chunk32768 / 每卡4096，target/draft Graph保持开启。更新需要增量构建
 native `moe_routes`组件并重启。569项CPU检查、八卡真实专家数值/HCCL/eager/Graph replay
-通过；当前Python安全容量组合的完整模型性能未重新测量。
+通过；当前构建DP4/DP8的完整模型性能重测见[新报告](deepseek_v41_dp4_dp8_retest.md)。
 
 `MOE_DSV41_MOE_NO_SYNC_TOKENS=4096`指每步MoE的全局token数，独立于prompt总长。
 预算内使用最坏路由容量，其他大batch按准确本地行数缩容。该策略可能为小请求多保留
@@ -76,7 +78,8 @@ allocated窗口不含启动峰值及CANN/HCCL框架外分配。ABI13 chunk32768�
 最少物理余量1.883 GiB。这是执行与显存冒烟，不代表长上下文decode、任务质量或跨batch
 数值一致性。完整分项对照、同步代价和固定版本CUDA调研见
 [MoE显存优化报告](design/deepseek_v41_ep8_moe_memory.md)。原始数据在本地忽略的
-`runs/moe-memory-opt/`与`runs/dp8-auto-kv-chunk2048/`；以上预算在DP8验收，DP4需另测。
+`runs/moe-memory-opt/`与`runs/dp8-auto-kv-chunk2048/`；上述近1M×8结果仅在DP8验收。
+DP4当前chunk32768的prefill、decode与显存边界见[2026-11-11重测](deepseek_v41_dp4_dp8_retest.md)。
 
 CED 与 encoder replay 可分别设 `0` 关闭，便于四组合对照；其他可选拓扑默认使用
 原分页路径。两项采用近似 bounded replay 语义。主 KV / Indexer 缓存命中后，
@@ -105,6 +108,9 @@ MoE-local SP 适用于 Attention DP4/TP2、MoE EP8、CP1、无 A2A 后端的
 `MAX_LEN` 批次：本地切分复制的 attention 行，EP8 all-gather，专家计算，
 EP8 reduce-scatter，再以 TP2 all-gather 恢复 attention 行。shared expert
 仅计算本地分片，在专家规约完成后累加一次。复用现有通信组。
+奇数行采用ceil/floor分片，只给HCCL短分片补一行；进入routed MoE前去除通信补齐行，
+返回时只保留原本地行数。attention与DSpark请求不因MoE通信增加dummy请求，
+Graph batch1的draft/target分别保留5/6行。真实DP路由计数与input ID顺序保持原合同。
 非均匀 `SUM_LEN` prefill 保留紧凑 gather、专家求和与本地切片，避免额外 padding。
 设置 `MOE_DSV41_MOE_SP=0` 使用原通信路径，Graph 仍开启。
 

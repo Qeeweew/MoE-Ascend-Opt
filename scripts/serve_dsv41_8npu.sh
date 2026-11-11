@@ -54,10 +54,8 @@ if [[ "${DSV41_ENABLE_DSPARK}" == 1 ]]; then
     fi
     DSV41_SPECULATIVE_ARGS+=(--enable-dp-lm-head)
     if [[ "${DSV41_MOE_EP_SIZE}" == 8 ]]; then
-        DSV41_LOCAL_PREFILL=2048
-        if [[ "${DSV41_ATTN_DP_SIZE}" == 8 ]]; then
-            DSV41_LOCAL_PREFILL=4096
-        fi
+        # Both supported attention topologies use the same global token budget.
+        DSV41_LOCAL_PREFILL=$((32768 / DSV41_ATTN_DP_SIZE))
     fi
 fi
 DSV41_KV_CAP_ARGS=()
@@ -70,7 +68,12 @@ dsv41_positive_integer max-running-requests "${DSV41_REQUESTS}"
 DSV41_LOCAL_REQUESTS=$(((DSV41_REQUESTS + DSV41_ATTN_DP_SIZE - 1) / DSV41_ATTN_DP_SIZE))
 DSV41_GRAPH_MAX=$(((DSV41_LOCAL_REQUESTS + DSV41_ATTN_TP_SIZE - 1) / DSV41_ATTN_TP_SIZE * DSV41_ATTN_TP_SIZE))
 DSV41_GRAPH_BATCHES=()
-for ((batch=DSV41_ATTN_TP_SIZE; batch<=DSV41_GRAPH_MAX; batch+=DSV41_ATTN_TP_SIZE)); do
+DSV41_GRAPH_STEP=${DSV41_ATTN_TP_SIZE}
+if [[ "${DSV41_ENABLE_DSPARK}" == 1 && "${DSV41_ATTN_DP_SIZE}" == 4 && "${DSV41_MOE_EP_SIZE}" == 8 && "${MOE_DSV41_MOE_SP}" == 1 ]]; then
+    # MoE-SP handles odd token rows inside its HCCL payloads.
+    DSV41_GRAPH_STEP=1
+fi
+for ((batch=DSV41_GRAPH_STEP; batch<=DSV41_GRAPH_MAX; batch+=DSV41_GRAPH_STEP)); do
     DSV41_GRAPH_BATCHES+=("${batch}")
 done
 # DSpark inherits refill batching: at local capacity 8 it otherwise waits for

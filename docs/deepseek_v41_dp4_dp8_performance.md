@@ -1,5 +1,8 @@
 # DeepSeek V4.1：DP4 与 DP8 性能对照
 
+当前构建、两组全局chunk32768、MoE-SP开启的完整重测见
+[2026-11-11报告](deepseek_v41_dp4_dp8_retest.md)。以下为旧构建和不同预算的历史结果。
+
 2026-11-05，在同一组八张 Ascend 910B3 上比较 Attention DP4/TP2 与 DP8/TP1，
 MoE 均为 EP8。DP8 的 decode 吞吐在本组固定负载下提升 3.0%–14.0%；
 64 并发提升 13.8%。高并发 prefill 的代表结果为 4K×64 提升 22.7%、
