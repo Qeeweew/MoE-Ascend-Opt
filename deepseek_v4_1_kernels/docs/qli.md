@@ -114,7 +114,7 @@ and the selected worker budget enter the bind-time DeepJIT key. Query tile
 rows and K partitions are derived at compile time from that plan. Cu, valid
 lengths, page IDs, compression residual and candidate contents remain runtime.
 The device receives thirteen addresses; the 56-byte Config is host-only.
-The current host extension requires ABI17; old device packets are incompatible.
+The current unified host extension requires ABI18; old device packets are incompatible.
 
 Resource formulas derive the actual Cube key tile. When both task-invariant
 left operands fit, Q and diagonal head weights remain in disjoint A0 spans;

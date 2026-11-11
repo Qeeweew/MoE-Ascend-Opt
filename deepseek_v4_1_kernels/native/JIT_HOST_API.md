@@ -80,8 +80,9 @@ CATLASS identity 头由 builder 写进不可覆盖的源快照，不在工作树
 改造前 Python/host/device 源快照位于
 `build/refactor_baseline_20261107/source/deepseek_v4_1_kernels/`。
 基线测试通过单独进程、该快照的 PYTHONPATH/cwd 与显式旧 `DSV41_NATIVE_DIR` 运行，
-不要让新 ABI17 loader 加载 ABI15/16 旧库；旧库测试使用匹配的冻结 loader。
-ABI17 更换了项目自有 QLI 的 Config/workspace，不能把新参数传给旧入口。
+当前 loader 要求 ABI18：MXFP4 startup repack 删除了 `bn` 参数，grouped GEMM 的
+geometry 字段改为原生 NZ 资源计划。ABI17 及更早版本必须重建，旧权重必须重新 repack。
+ABI17 曾更换项目自有 QLI 的 Config/workspace；旧库测试使用匹配的冻结 loader。
 可用的统一旧库目录是
 `build/native_migration_final_20261107/`；已存的各组调优候选也可作额外对照。
 旧源码与旧统一库未必是同一性能候选，报告须注明实际二进制路径和 SHA。

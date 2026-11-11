@@ -10,7 +10,7 @@
 ```bash
 # 首次启动/更新 native 源码后显式构建 native 组件。
 deepseek_v4_1_kernels/.venv/bin/python -m \
-  deepseek_v4_1_kernels.build --components quant_grouped_gemm moe_routes
+  deepseek_v4_1_kernels.build --components mxfp4_weight quant_grouped_gemm moe_routes
 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash scripts/serve_dsv41_8npu.sh --check-only
 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash scripts/serve_dsv41_8npu.sh
 ```
@@ -112,11 +112,13 @@ Engram 在主机保留共享的 FP8 codes 和 E8M0 scales，通过注册 host me
 读取命中行并解码为 BF16。各 rank 映射同一 backing，以 inode/PSS 核对共享存储，
 不能相加 RSS 推断物理内存复制。
 
-AscendFlow 算子使用工具链 JIT，在 Graph 捕获前预热。native 组件按需增量构建，
+Ascend C 算子通过 DeepJIT 按实际绑定几何准备，在 Graph 捕获前预热。native 组件按需增量构建，
 启动脚本将 `DSV41_NATIVE_DIR` 解析为不可变版本目录，后续构建发布不覆盖已加载的库。
 `--check-only` 检查 native 入口和 JIT 依赖，允许放在参数任意位置。
-native GEMM 的 K/N 是运行时参数，改变 `DSV41_MOE_EP_SIZE` 无需重新构建；
-推理进程不编译 native GEMM。接口与性能口径见[原生 grouped GEMM](../deepseek_v4_1_kernels/docs/quant_grouped_gemm.md)。
+GEMM 的 K/N、专家数和资源计划进入 DeepJIT key，实际行数和路由保留运行时；
+加载和预热准备实际入口，热循环与 Graph replay 不编译。
+当前统一扩展要求 ABI18，旧库必须重建，并在启动时重新 repack 权重。
+接口与性能口径见[原生 grouped GEMM](../deepseek_v4_1_kernels/docs/quant_grouped_gemm.md)。
 公共环境与 native 构建命令见[部署指南](deepseek_v41.md)。
 通过 `--max-running-requests` 覆盖并发时，默认 Graph 桶也会相应扩展。
 默认开启 cache report；Radix 缓存按 attention DP rank 独立管理，前缀复用需要命中

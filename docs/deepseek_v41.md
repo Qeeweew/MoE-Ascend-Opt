@@ -74,6 +74,8 @@ Host与暂留AICPU在启动前显式构建；AICore通过DeepJIT按实际绑定�
 加载权重或warmup可以产生缓存miss。Graph捕获前完成准备和预热，捕获与replay不编译。
 `DSV41_JIT_CACHE_DIR`固定device缓存位置并在八个rank间共享；冷准备仍需要CANN编译器。
 native源码或ABI变化后重建并发布新的不可覆盖源快照，不能沿用缺少组件的旧二进制。
+当前扩展为 ABI18，包含原生 NZ GEMM 与对应的 MXFP4 启动 repack；旧 ABI17 库会在
+启动检查时拒绝加载。更新后重启服务，让 loader 将 checkpoint 重新 repack 到新布局。
 
 八卡默认入口的HTTP冒烟可重复执行如下，服务另开终端启动，保持Graph、CED与DSpark：
 
