@@ -102,33 +102,81 @@ def moe_routes(case):
 def partition(case):
     """EP local IDs/counts/order, while preserving all global route weights."""
     import torch
-    from deepseek_v4_1_kernels.ops.router import Router
     from deepseek_v4_1_kernels.ops.moe_routes import MoERoutes
+    from deepseek_v4_1_kernels.ops.router import Router
     from deepseek_v4_1_kernels.tests.references.grouped_metadata import reference
 
     rows, experts = case["rows"], case["experts"]
     first, local_experts = case["first"], case["local_experts"]
-    routing = Router().grouped(torch.randn(rows, experts, device="npu"))
+    logits = torch.randn(rows, experts, device="npu")
+    pattern = case.get("pattern", "uniform")
+    if pattern == "owned":
+        logits.fill_(-20)
+        logits[:, first : first + 6] = 20
+    elif pattern not in ("uniform", "empty"):
+        raise ValueError("partition pattern must be uniform, owned or empty")
+    live = torch.tensor(
+        [0 if pattern == "empty" else rows], dtype=torch.int32, device="npu"
+    )
+    routing = Router().grouped(logits, valid_rows=live)
     operator = MoERoutes()
     out = operator.partition(routing, first, local_experts)
-    from functools import partial
-    invoke = partial(operator.partition, routing, first, local_experts, out=out)
+    invoke = operator.bind_partition(routing, first, local_experts, out=out)
     ids, offsets = routing.ids.cpu(), routing.offsets.cpu()
     owned = (ids >= first) & (ids < first + local_experts)
     expected_ids = torch.where(owned, ids - first, -1)
-    expected_offsets = offsets[first:first + local_experts + 1] - offsets[first]
+    expected_offsets = offsets[first : first + local_experts + 1] - offsets[first]
     expected_counts = expected_offsets.diff().int()
-    expected_order = routing.order.cpu()[offsets[first]:offsets[first + local_experts]]
-    expected_metadata = torch.from_numpy(reference(expected_offsets[1:].numpy(), ids.numel()))
+    expected_order = routing.order.cpu()[
+        offsets[first] : offsets[first + local_experts]
+    ]
+    expected_metadata = torch.from_numpy(
+        reference(expected_offsets[1:].numpy(), ids.numel())
+    )
     active_words = (int((expected_counts > 0).sum()) + 1) * 4
 
     def validate():
-        for actual, expected in ((out.ids, expected_ids), (out.counts, expected_counts),
-                                 (out.offsets, expected_offsets)):
+        for actual, expected in (
+            (out.ids, expected_ids),
+            (out.counts, expected_counts),
+            (out.offsets, expected_offsets),
+        ):
             torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
-        torch.testing.assert_close(out.order.cpu()[:len(expected_order)], expected_order, rtol=0, atol=0)
-        torch.testing.assert_close(out.metadata.cpu()[:active_words], expected_metadata[:active_words], rtol=0, atol=0)
+        torch.testing.assert_close(
+            out.order.cpu()[: len(expected_order)], expected_order, rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            out.metadata.cpu()[:active_words],
+            expected_metadata[:active_words],
+            rtol=0,
+            atol=0,
+        )
         assert out.weights.data_ptr() == routing.weights.data_ptr()
 
-    return Workload((Variant("native", (Stage("partition", invoke, (Task("*route_partition*"),)),),
-                             validate, (*routing, *out)),))
+    # Minimum logical payload; scalar cache accesses and physical HBM bytes
+    # are different quantities and require separately observed PMU data.
+    logical_bytes = (
+        ids.numel() * 2 * ids.element_size()
+        + len(expected_order) * 2 * routing.order.element_size()
+        + (local_experts + 1) * 2 * offsets.element_size()
+        + expected_counts.numel() * expected_counts.element_size()
+        + active_words * out.metadata.element_size()
+    )
+    return Workload(
+        (
+            Variant(
+                "native",
+                (Stage("partition", invoke, (Task("*route_partition*"),)),),
+                validate,
+                (*routing, *out),
+            ),
+        ),
+        ledger=dict(
+            tokens=rows,
+            topk=ids.shape[1],
+            local_experts=local_experts,
+            local_route_rows=len(expected_order),
+            active_experts=active_words // 4 - 1,
+            logical_payload_bytes=logical_bytes,
+        ),
+    )

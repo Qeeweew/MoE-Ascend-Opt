@@ -63,7 +63,8 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
               TORCH_CHECK(workers > 0 && workers <= native_host::core_count(c10_npu::current_device()),
                           "invalid actual worker plan");
               if (stage == "partition") {
-                  TORCH_CHECK(slots >= 0 && first >= 0 && experts > 0, "invalid EP geometry");
+                  TORCH_CHECK(workers > 1 && slots >= 0 && first >= 0 && experts > 0,
+                              "EP partition needs a metadata actor and at least one route actor");
                   entry(Stage::Partition, slots, first, experts, workers).prepare();
               } else {
                   TORCH_CHECK((stage == "gather" || stage == "combine") && rows > 0 && hidden > 0 &&

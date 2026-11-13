@@ -79,6 +79,8 @@ void partition(const at::Tensor &ids, const at::Tensor &offsets, const at::Tenso
     disjoint({local_ids, counts, local_offsets, local_order, metadata}, {ids, offsets, order});
 
     const int64_t blocks = core_count(ids.get_device());
+    TORCH_CHECK_VALUE(blocks > 1,
+                      "EP partition needs a metadata actor and at least one route actor");
 
     c10_npu::NPUGuard guard(ids.device());
     auto stream = c10_npu::getCurrentNPUStream(ids.get_device());

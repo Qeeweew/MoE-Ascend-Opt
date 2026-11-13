@@ -17,7 +17,7 @@
 | w8a8 | `dense:w8a8` | quantize+GEMM 两阶段；rows,k,n，可选 batches/group_size/layout |
 | W8A8 固定 AF/native 对照 | `frozen_w8a8:create` | `cases`列表；每项name/case及quantize/gemm的ready路径、ready SHA256；加载原AF二进制，全部张量和workspace地址共享 |
 | router | `routing:router` | top-k / grouped；rows,experts；grouped 需声明 pipeline=local/multi |
-| moe_routes | `routing:moe_routes` | gather/combine：rows,width,stage；`routing:partition`：rows,experts,first,local_experts |
+| moe_routes | `routing:moe_routes` | gather/combine：rows,width,stage；`routing:partition`：rows,experts,first,local_experts，可选 pattern=uniform/owned/empty |
 | engram | `state:engram` | 注册 host 实际读取 / HBM；rows,width,vocab,residency |
 | engram_ops | `state:engram_gate` | gate：rows,branches,width；`state:engram_history` hash/commit：counts,history_tokens,heads,layers,stage |
 | position_quant | `state:position_quant` | RoPE/query/key：rows,heads,width,stage；`state:position_cache` gather/scatter_bf16/scatter_index：rows,width,stage |

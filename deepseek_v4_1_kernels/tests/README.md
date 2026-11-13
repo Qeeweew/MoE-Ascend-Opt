@@ -228,5 +228,9 @@ deepseek_v4_1_kernels/.venv/bin/python scripts/check_dsv41_bounded_replay.py \
 
 `operators/test_moe_routes_widths.py`独立验证任意向量尾宽的BF16→FP16 gather与FP32逐slot累加，
 覆盖1/6/33行、H1/17/63/64/65/127/129/513/2049、top-k2/7及三代eager/Graph更新与canary。
+`operators/test_moe_routes_partition.py --physical N --output FILE.json` 用独立 CPU 稳定排序与
+prefix 参考检查 EP partition，覆盖 0/1/6/43/48/1024/4096/32768 token、48/96/192 本地专家、
+首尾 rank、全本地/全非本地/空路由/DP 空洞；eager 和改变路由后的 Graph replay 同时核对
+metadata/order 未使用后缀、所有输出 canary 和地址稳定性。
 
 性能采集与逐组件 fixture 使用[统一 benchmark 合同](../benchmarks/README.md)；旧计时驱动不再提供。
