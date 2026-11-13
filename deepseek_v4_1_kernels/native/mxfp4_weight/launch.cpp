@@ -28,7 +28,7 @@ extern "C" void dsv41_mxfp4_pack(void *stream, uint32_t blocks, void *codes, voi
                                  void *tables, void *packed, void *scale_output, int64_t k,
                                  int64_t n, int64_t panel_k, bool compact) {
     entry(k, n, panel_k, compact, blocks)
-        .launch_persistent(stream, codes, scales, tables, packed, scale_output);
+        .launch_persistent(stream, uint64_t(k / panel_k) * (n / mxfp4_weight::kPackColumns), codes, scales, tables, packed, scale_output);
 }
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.def(

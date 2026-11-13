@@ -127,10 +127,14 @@ Kernel &state_entry(const StateParams &p, uint32_t workers, Flow flow, bool init
 extern "C" void dsv41_mhc_project_launch(void *stream, uint32_t blocks, uint8_t *r, uint8_t *fn,
                                          uint8_t *p, uint8_t *s, uint8_t *inputs, uint8_t *products,
                                          mhc::ProjectParams plan, bool vector) {
+    const uint64_t row_tiles = (plan.rows + plan.tile_rows - 1) / plan.tile_rows;
+    const uint64_t jobs = plan.rows == 0 ? 0 : vector
+        ? uint64_t(plan.panel_count) * ((plan.projection_columns + kBlockFloats - 1) / kBlockFloats)
+        : plan.splits * std::min<uint64_t>(plan.row_groups, row_tiles);
     if (vector)
-        project_entry(plan, blocks, true).launch_persistent(stream, r, fn, p, s, plan.rows, plan.padded_rows);
+        project_entry(plan, blocks, true).launch_persistent(stream, jobs, r, fn, p, s, plan.rows, plan.padded_rows);
     else
-        project_entry(plan, blocks, false).launch_persistent(stream, r, fn, p, s, inputs, products,
+        project_entry(plan, blocks, false).launch_persistent(stream, jobs, r, fn, p, s, inputs, products,
             plan.rows, plan.padded_rows);
 }
 extern "C" void dsv41_mhc_stats_launch(void *stream, uint32_t blocks, uint8_t *p, uint8_t *s,
@@ -138,11 +142,13 @@ extern "C" void dsv41_mhc_stats_launch(void *stream, uint32_t blocks, uint8_t *p
                                        uint8_t *comb, uint8_t *x, uint8_t *r, uint8_t *out,
                                        mhc::StatsParams plan, bool fused) {
     auto &kernel = stats_entry(plan, blocks, fused);
+    const uint64_t jobs = fused ? plan.rows * plan.post_column_tiles
+                                : (plan.rows + plan.tile_rows - 1) / plan.tile_rows;
     if (fused)
-        kernel.launch_persistent(stream, p, s, scale, base, pre, post, comb, x, r, out,
+        kernel.launch_persistent(stream, jobs, p, s, scale, base, pre, post, comb, x, r, out,
                       plan.epsilon, plan.rows, plan.padded_rows);
     else
-        kernel.launch_persistent(stream, p, s, scale, base, pre, post, comb,
+        kernel.launch_persistent(stream, jobs, p, s, scale, base, pre, post, comb,
                       plan.epsilon, plan.rows, plan.padded_rows);
 }
 extern "C" void dsv41_mhc_combine_launch(void *stream, uint32_t blocks, uint8_t *r, uint8_t *pre,
@@ -151,22 +157,24 @@ extern "C" void dsv41_mhc_combine_launch(void *stream, uint32_t blocks, uint8_t 
                                          bool normalize) {
     auto &kernel = state_entry(
         plan, blocks, !initial && !normalize ? Flow::Collapse : Flow::Combine, initial, normalize);
+    const uint64_t jobs = !initial && !normalize ? plan.rows * plan.column_tiles : plan.rows;
     if (!initial && !normalize)
-        kernel.launch_persistent(stream, r, pre, out, plan.rows);
+        kernel.launch_persistent(stream, jobs, r, pre, out, plan.rows);
     else
-        kernel.launch_persistent(stream, r, pre, weight, out, plan.rows);
+        kernel.launch_persistent(stream, jobs, r, pre, weight, out, plan.rows);
 }
 extern "C" void dsv41_mhc_post_launch(void *stream, uint32_t blocks, uint8_t *x, uint8_t *r,
                                       uint8_t *pre, uint8_t *postp, uint8_t *comb, uint8_t *weight,
                                       uint8_t *updated, uint8_t *out, mhc::StateParams plan,
                                       bool fused) {
     auto &kernel = state_entry(plan, blocks, fused ? Flow::PostCombine : Flow::Post);
+    const uint64_t jobs = fused ? plan.rows : plan.rows * plan.column_tiles;
     if (fused)
-        kernel.launch_persistent(stream, x, r, pre, postp, comb, weight, updated, out, plan.rows);
+        kernel.launch_persistent(stream, jobs, x, r, pre, postp, comb, weight, updated, out, plan.rows);
     else
-        kernel.launch_persistent(stream, x, r, postp, comb, updated, plan.rows);
+        kernel.launch_persistent(stream, jobs, x, r, postp, comb, updated, plan.rows);
 }
 extern "C" void dsv41_mhc_mean_launch(void *stream, uint32_t blocks, uint8_t *r, uint8_t *out,
                                       mhc::StateParams plan) {
-    state_entry(plan, blocks, Flow::Mean).launch_persistent(stream, r, out, plan.column, plan.rows);
+    state_entry(plan, blocks, Flow::Mean).launch_persistent(stream, plan.rows * plan.column_tiles, r, out, plan.column, plan.rows);
 }

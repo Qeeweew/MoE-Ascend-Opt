@@ -2,6 +2,7 @@
 #include "jit.h"
 #include <compressor/params.h>
 #include <array>
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <torch/library.h>
@@ -43,7 +44,7 @@ extern "C" void dsv41_compressor_prepare_launch(void *stream, uint32_t blocks, u
                                                 uint8_t *starts, int64_t tokens, int64_t batches,
                                                 int64_t slots, int64_t ratio, int64_t width) {
     entry({ratio, width, slots, blocks}, false)
-        .launch_persistent(stream, kv, scores, gamma,
+        .launch_persistent(stream, std::max(tokens, batches), kv, scores, gamma,
             cu, requests, pending, lengths, pooled,
                            latent, positions, rope_positions, starts, tokens, batches);
 }
@@ -55,7 +56,7 @@ extern "C" void dsv41_compressor_commit_launch(void *stream, uint32_t blocks, ui
                                                int64_t batches, int64_t slots, int64_t ratio,
                                                int64_t width) {
     entry({ratio, width, slots, blocks}, true)
-        .launch_persistent(stream, kv, scores, cu, requests, starts,
+        .launch_persistent(stream, batches, kv, scores, cu, requests, starts,
             accepted, pending, lengths,
                            positions, rope_positions, status, batches);
 }

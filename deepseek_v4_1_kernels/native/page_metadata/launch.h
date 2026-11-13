@@ -1,5 +1,9 @@
 #pragma once
 #include <cstdint>
+namespace page_metadata {
+// One arch2201 32-byte INT32 output line belongs to a request group.
+inline constexpr uint32_t kRequestsPerGroup = 32 / sizeof(int32_t);
+}
 
 extern "C" void dsv41_draft_page_metadata_launch(
     void *stream, uint32_t blocks, uint8_t *req_to_token, uint8_t *full_to_swa, uint8_t *requests,

@@ -1,5 +1,74 @@
 # Native 重构验收
 
+## Persistent blockDim
+
+2026-11-13：19 个 AICore 组件改用[统一发射合同](../native/JIT_HOST_API.md#persistent-blockdim-合同)。
+prepare 选定的最大 worker 预算继续作为 constexpr；实际 blockDim 按运行时任务槽数裁剪，
+不进入 JIT key。删除 21 处 host 可排除的空闲核 return，保留设备 live prefix、空路由及无效 slot 的必要判断。
+mHC mixed 压紧发射索引后恢复原逻辑 group/ring 地址，保持 AIC+2AIV 配对；router 只读取本次生产的 histogram 槽。
+数值顺序、调度步长、workspace pitch/容量与静态事件生命周期不变。
+
+本轮不可覆盖产物位于仓库根 `runs/persistent_blockdim_20261113/build/versions/`，
+release 为 `f891a6a2564693945e2e2f095cbfaa51c1aa01262f25291fdf06bd976fec0a9b`，
+host SHA256 为 `334acdd73cd17fd4c3937d882745cfc285cd683ac97dd88773a2e0b75c523c96`。
+该版本与已验候选 `e091a932…` 的 host 库及全部 137 个 native 代码文件相同；后续整理仅改文档。
+旧候选的 gather 发射曾误用输入 token 行数；最终按输出路由容量计算，162 项复验通过。
+
+| 范围 | 本轮结果 |
+|---|---|
+| 构建 / CPU | 20 组件 host 构建、462 项相关 CPU 检查通过；含真实 launcher 模板的 ABI、零任务和分片覆盖检查 |
+| 数值 / Graph | 独占物理 NPU7，25 个设备测试模块通过；覆盖 router、W8A8、mHC、elementwise、position、attention、MoE routes、CED、Engram、compressor、DSpark、metadata、projection、QLI 与权重/格式转换 |
+| 重点覆盖 | router plan 130、grouped 68、W8A8 GEMM 72、mHC 476（含 144 项 state Graph）、attention state 114、partition 480、gather/combine 162、projection 582；Engram 包含实际注册 host memory 读取 |
+| QLI 补验 | 完整 31 个数值案例、3 种 Graph 模式、device metadata 更新、空/非空 K、6-token 几何和多种 worker 预算通过 |
+| JIT 复用 | 空 cache 下 27 组 extent 变化，共 30 个实际入口；改变 extent 及 W8A8 M40/42/48 bind 无新增产物；已初始化 NPU context 后准备/加载累计 33.45 秒 |
+| 验收边界 | GMM device 流水及完整预算未改，未重复其数值/性能全套；AICPU metadata 未改；未重测全模型、质量或端到端性能 |
+
+旧 `test_attention_elementwise` CLI 的参数签名错误仍未修复，由 family geometry/native state 测试覆盖。
+测试环境首次丢失 TBE 搜索路径导致的 W8A8 失败已修正环境后重跑，原始失败记录保留。
+
+性能基线从任务开始时的 HEAD 快照构建，51 个相关 native 文件逐项匹配；基线 release 为
+`1a57f0573921f4b2b1a264106b6c27ed4e7ec3e662ce6394fc8a1b15530a7a29`。
+物理 NPU7、CANN 9.1.0，普通 `msprof --task-time=on`，按 device/stream/task/name/type 关联设备任务。
+首次 A1/B1/B2/A2 跨进程对照各项 32 样本，逐轮比较，不跨入口或跨轮平均。
+
+| 入口 | Block Num 旧→新 | 两轮 Task Duration 变化% |
+|---|---|---|
+| M6 K5120 量化 | 40→20 | -20.21 / -23.49 |
+| M6 mHC stats | 40→6 | -22.02 / -23.45 |
+| M6 mHC combine | 40→6 | -25.46 / -27.78 |
+| M48 mHC project | 20→10 | -4.70 / -1.43 |
+| B1 target histogram/top-k | 40→12 | -48.84 / -40.97 |
+| B1 target compact | 40→40，减少 histogram 读取 | -29.83 / -24.48 |
+| B1 target partition | 40→3 | -68.75 / -64.47 |
+| B64 target partition | 40→10 | -62.25 / -55.50 |
+
+首次跨进程对照也出现正差。对连续变慢的 5 个满核入口复核，旧/新设备指令、常量和元数据段完全相同，
+实际均为 40 核。同进程、同 stream、同输入/输出/workspace 地址交替 A/B，预热 20 次，
+3 轮各 128 样本，按 AB/BA 配对并反转中间一轮用例顺序，得到以下变化：
+
+| 入口 | 第 1 / 2 / 3 轮 Task Duration 变化% |
+|---|---|
+| M40 mHC combine | -0.18 / -0.18 / 0.00 |
+| M48 mHC post_combine | -0.06 / +0.13 / +0.15 |
+| B64 target gather | +0.25 / -0.18 / -0.19 |
+| B64 target combine | -0.43 / -0.67 / +0.47 |
+| B64 draft prefix SwiGLU | +0.32 / +0.04 / -0.20 |
+
+同 handle 的 mHC A/A 与未修改的官方 shared M6 控制均在 ±1% 内；M6 combine 仍改善约 26%。
+另测完整路由流水，显式关闭 PMU 并让相同设备段复用同一个加载 handle 后，大差异消失；
+完整流水 A/A 各项各轮均在 ±1% 内。注意此 SDK 的 `msprof` 默认开启 PipeUtilization，
+省略 `--aic-metrics` 不会关闭 PMU；无 PMU 对照显式使用 `--task-time=on --ai-core=off`。
+
+上述结果支持将原来明显的满核正差归为测量上下文偏差，未确认对应的 device 实现回退。
+代码加载/缓存与 PMU 的各自影响尚未单独量化。完整流水的 draft prefix SwiGLU 仍保留
+`+1.24 / -0.36 / +1.26%`（正差约 0.12µs），不宣称全入口统一 ≤1% 或全模型性能通过。
+
+原始命令、逐次产物身份、样本、全部正差和失败记录在仓库根
+`runs/persistent_blockdim_20261113/` 的 `checks/`、`perf-matched/` 与 `noise-check/`；
+测试与生产代码均不导入这些本地记录。以下为旧重构的验收，不能直接覆盖本轮修改。
+
+## 先前 Native 重构
+
 本轮交付为20组件的 DeepJIT / 裸 Ascend C 迁移、统一 benchmark 和框架接入。
 请求 batch/M/T 已恢复为运行时参数；性能复测和八卡启动的最终状态见下文。
 独立算子资格不代表任务质量、跨 batch 数值一致性或完整 encoder replay 验收。

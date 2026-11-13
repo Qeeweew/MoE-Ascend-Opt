@@ -1,3 +1,12 @@
+# W8A8 / arch2201
+
+## Persistent blockDim 合同
+
+quant 按 ceil(M/QROWS)×(K/G)×weight_batches；GEMM 按原 blocked/split/rolling/macro 的任务数，保留 tail-wave 计划。
+最大 worker 预算保持 constexpr，实际 blockDim 不进入 JIT key。通用规则见
+[发射合同](../JIT_HOST_API.md#persistent-blockdim-合同)，本轮资格见
+[验收记录](../../docs/native_refactor_validation.md#persistent-blockdim)。
+
 W8A8 uses bare Ascend C APIs and DeepJIT on Ascend 910B. `launch.cpp` prepares
 only actual configurations. The stable key contains K/N, independent weight
 batches, group size, ND/NZ layout, the selected physical tile/pack/dataflow and
@@ -7,9 +16,8 @@ activation/scale GM pitch remain runtime. The blocked path computes its 8-row br
 M42/M48 share the same BM48 kernel. A runtime branch inside the BM128 binary
 selects full tiles or row subtiles; full tiles use constant instruction extents
 without adding a macro, JIT key, or request-size specialization. Worker
-budgets come from the queried device. Every persistent launch uses that fixed
-budget, as do the cyclic job stride and bridge layout. Workers with no job exit
-before initializing events or accessing tensor data.
+budgets come from the queried device. The maximum budget determines the cyclic job stride and bridge layout.
+Host task counts bound blockDim; no idle-worker return is needed for those entries.
 
 `W8A8Group.bind()` prepares the selected quantizer/GEMM before Graph capture.
 Only the returned `PreparedW8A8` owns the bound input/output and quantization
@@ -157,4 +165,4 @@ wq_a约+1.98%（+1.38μs）、shared down约+2.13%（+2.85μs），其他项持�
 align版本正确性/固定输入Graph通过，变更激活的prefill Graph由相同最终产物验证。
 原始记录在 `runs/perf_fix_20261109/perf/r12_shared/w8a8_prefill/`；所有阶段和顺序均保留。
 
-固定worker预算后，rolling/blocked选择按实际N tile数是否占满预算判断，不能继续比较恒等的workers与Arguments.cores。保持已有两条流水与固定persistent发射；对应数值/Graph和性能已复验，原始正差及范围见[最终验收](../../docs/native_refactor_validation.md)。
+固定worker预算后，rolling/blocked选择按实际N tile数是否占满预算判断，不能继续比较恒等的workers与Arguments.cores。保持已有两条流水与constexpr最大worker预算，实际blockDim按任务槽数裁剪；对应数值/Graph和性能已复验，原始正差及范围见[最终验收](../../docs/native_refactor_validation.md)。

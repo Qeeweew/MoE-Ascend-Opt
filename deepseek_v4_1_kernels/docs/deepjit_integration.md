@@ -28,7 +28,7 @@ DeepJIT 不负责 tiling、精度或流水。代码标准见 [CONVENTIONS.md](..
    头，统一 `DJ_DISABLE_GIL=1` 供 `torch.ops` 路径使用。现有 AICPU metadata 继续 AOT。
 2. **Prepare/bind**：在正确 device/context 下选择 dtype/真实流水与稳定几何，调用 DeepJIT compile/load，
    计算 host tiling、验证资源布局并准备稳定 workspace。此阶段可以首次编译。
-3. **Eager 热路径**：持有准备好的 kernel，直接 `Kernel::launch_persistent`；只传运行时参数，发射核数由准备计划持有，
+3. **Eager 热路径**：持有准备好的 kernel，直接 `Kernel::launch_persistent`；显式传任务槽数和运行时参数，blockDim按任务数限制在最大worker预算内，
    每次取当前 stream。不重新解析源码、算 hash、查磁盘或调用 compile。
 4. **Graph**：首次编译、加载和预热在捕获前完成；Graph 生命周期内保留 kernel 与 workspace。
    replay 更新设备元数据，不能触发编译或把 stream 固定为先前的值。
@@ -80,7 +80,7 @@ bind 时稳定且影响代码生成的 heads/head_dim、层 K/N、top-k、layout
 允许 M/batch 选择真正改变指令或资源的有限计划；同一计划复用相同产物。
 权重 batch/group 和 cache/state 总容量属于稳定模型布局，与请求数区分。
 Persistent worker 数在 prepare 查询并选定后进入 JIT 计划，device 使用 constexpr；
-persistent 发射核数固定为该计划预算，不能按请求规模裁剪。不写死物理核数，也不预枚举核数组合。
+persistent 最大worker预算为编译常量，实际blockDim按请求任务槽数裁剪且不形成新JIT产物。不写死物理核数，也不预枚举核数组合。
 边界 Copy/MMAD/Fixpipe 使用实际 extent；并不要求所有 Cube 参数都模板化。
 
 JIT本身不会把参数结构的运行时字段变为常量。几何必须进入编译选项/模板并实际用于
@@ -94,8 +94,8 @@ device表达式；把成员改成`const`或把布局函数声明为`constexpr`�
 请求行数和 batch 不构成编译轴。W8A8 的 activation/scale GM pitch、attention/QLI
 请求边界、mHC padded GM pitch、metadata 行循环均由运行时 extent 推导。W8A8 保留
 8行广播粒度等有限指令计划，attention/QLI 保留既有 tile/K-split，mHC 保留真实 mixed
-资源计划；所有入口以 prepare 选定预算固定 persistent 发射，空 worker 安全退出，
-不得按请求 batch/M/T 或 job 数裁剪发射核数。
+资源计划；所有入口保留 prepare 选定的constexpr最大worker预算，blockDim按运行时任务槽数裁剪；
+host保证已发射actor有工作，删除冗余device空闲核return。
 
 固定版本 DeepJIT 提供共享磁盘缓存与原子发布，未提供跨进程编译互斥。
 项目在 `native/common/jit.cpp` 的冷准备流程按 DeepJIT 完整源/选项 digest 获取

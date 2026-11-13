@@ -102,10 +102,12 @@ extern "C" void dsv41_position_quant_launch(void *stream, uint32_t blocks, uint8
                                             uint32_t rotary_dim) {
     auto key = position_key(heads, dim, rotary_dim, mode, inverse, x == y, cos != nullptr, blocks);
     key = plan_rows(key, rows);
+    const uint64_t jobs = mode == 0 ? position_quant::rope_plan(rows, heads, blocks).jobs
+        : (rows + position_quant::kScaleGroupRows - 1) / position_quant::kScaleGroupRows;
     if (mode == 0)
-        entry(key).launch_persistent(stream, x, cos, sin, y, tables, rows);
+        entry(key).launch_persistent(stream, jobs, x, cos, sin, y, tables, rows);
     else
-        entry(key).launch_persistent(stream, x, cos, sin, y, scales, tables, rows);
+        entry(key).launch_persistent(stream, jobs, x, cos, sin, y, scales, tables, rows);
 }
 extern "C" void dsv41_cache_scatter_launch(void *stream, uint32_t blocks, uint8_t *values,
                                            uint8_t *scales, uint8_t *slots, uint8_t *cache,
@@ -119,7 +121,11 @@ extern "C" void dsv41_cache_scatter_launch(void *stream, uint32_t blocks, uint8_
     key.with_scales = cache_scales != nullptr;
     key.workers = blocks;
     key = plan_rows(key, rows);
-    entry(key).launch_persistent(stream, values, scales, slots, cache, cache_scales, rows);
+    // Ownership follows destination cache lines, not source row ordinals.
+    const uint64_t owners = key.with_scales
+        ? (capacity + position_quant::kScaleGroupRows - 1) / position_quant::kScaleGroupRows
+        : capacity;
+    entry(key).launch_persistent(stream, owners, values, scales, slots, cache, cache_scales, rows);
 }
 extern "C" void dsv41_rope_cache_gather_launch(void *stream, uint32_t blocks, uint8_t *cos,
                                                uint8_t *sin, uint8_t *positions,
@@ -134,7 +140,8 @@ extern "C" void dsv41_rope_cache_gather_launch(void *stream, uint32_t blocks, ui
     key.with_slots = input_slots != nullptr;
     key.workers = blocks;
     key = plan_rows(key, rows);
-    entry(key).launch_persistent(stream, cos, sin, positions, input_slots, cos_out, sin_out,
+    entry(key).launch_persistent(stream,
+        (rows + position_quant::kGatherGroupRows - 1) / position_quant::kGatherGroupRows, cos, sin, positions, input_slots, cos_out, sin_out,
                                  valid_out, slots_out, rows);
 }
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {

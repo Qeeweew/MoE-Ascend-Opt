@@ -34,8 +34,9 @@
    heads/depth、top-k、固定物理 stride、dtype/layout、tile/slot 配置和 persistent worker 计划。
    请求 batch/M/T 及其 GM pitch 使用 runtime 值，不能直接加入模板或 JIT key，固定 Graph
    行容量也不例外。允许按 batch/M 选择真正不同的有限 tile、指令或资源计划；同计划
-   必须复用产物，不把精确 M 藏进 padded M 或裁剪 worker 数。所有 AICore 入口为 persistent，
-   发射核数固定为 prepare 选定的 worker 预算；不得按请求规模裁剪，空 worker 安全退出。
+   必须复用产物，不把精确 M 藏进 padded M 或编译期 worker 数。所有 AICore 入口为 persistent，
+   最大 worker 预算保持 constexpr；实际 blockDim 按任务槽数裁剪且不进入 JIT key，
+   保持任务覆盖、mixed配对及跨kernel槽有效性；host排除空闲核，删除冗余device return。
    不依赖 device 参数包中重复传入的同值字段。
 3. **只编译实际使用的配置。** 不预枚举 shape、核数或布尔开关的笛卡尔积。
    派生量从编译常量计算；模板只表达真正不同的指令/流水，不能使编译组合爆炸。

@@ -39,13 +39,15 @@ extern "C" void dsv41_rms_norm_launch(void *stream, uint32_t blocks, uint8_t *in
                                       uint8_t *weight, uint8_t *output, int64_t rows,
                                       uint32_t width, float epsilon) {
     entry(Operation::Rms, rows, width, blocks)
-        .launch_persistent(stream, input, weight, output, epsilon, rows);
+        .launch_persistent(stream, rows, input, weight, output, epsilon, rows);
 }
 extern "C" void dsv41_swiglu_launch(void *stream, uint32_t blocks, uint8_t *gate, uint8_t *up,
                                     uint8_t *count, uint8_t *output, int64_t capacity,
                                     uint32_t width, float limit, bool packed, bool fp16) {
+    const uint32_t tile_rows = elementwise::tile_rows(capacity, width, blocks);
     entry(Operation::SwiGlu, capacity, width, blocks, packed, fp16, count != nullptr)
-        .launch_persistent(stream, gate, up, count, output, limit, capacity);
+        .launch_persistent(stream,
+            (capacity + tile_rows - 1) / tile_rows, gate, up, count, output, limit, capacity);
 }
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.def("precompile_elementwise(str operation, int rows, int width, int workers, bool "

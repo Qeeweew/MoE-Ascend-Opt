@@ -1,7 +1,11 @@
 # V4.1 / 910B 算子交付清单
 
+2026-11-13：persistent 发射已分离 constexpr 最大 worker 预算与运行时 blockDim，
+删除 host 可排除的空闲核 return。构建、数值/Graph、JIT 复用及性能复测结论见
+[本轮验收](docs/native_refactor_validation.md#persistent-blockdim)；本轮未重新验收全模型。
+
 当前统一扩展 ABI19，新增 PCH 与批量准备；ABI18 及更早 host 库须重建。
-本轮 JIT 改动的设备执行/Graph 与完整启动耗时尚未验收；以下旧产物的资格不能替代它。
+完整模型启动耗时本轮未重新验收；以下旧产物的资格不能替代本轮顶部记录。
 ABI18 曾删除 MXFP4 repack 的 `bn` 参数，GEMM geometry 改用原生 NZ
 资源字段；ABI17 及更早的权重须重新 repack。下文历史记录属于对应产物。
 

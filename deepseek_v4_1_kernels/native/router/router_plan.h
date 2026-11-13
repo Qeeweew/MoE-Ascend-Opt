@@ -117,6 +117,7 @@ struct RouteHistogram {
         5 * vector_bytes; // end of the histogram arena; the caller places staging after it
     __ubuf__ int32_t *h, *sum, *pad, *own, *tmp, *base;
     __gm__ int32_t *source;
+    uint32_t active_cores;
     __aicore__ inline int32_t count(uint32_t core, uint32_t expert) {
         return cached_all ? h[core * experts + expert] : source[core * experts + expert];
     }
@@ -141,7 +142,10 @@ struct RouteHistogram {
             asc_add(own, own, tmp, uint8_t(1), 1, 1, 1, 8, 8, 8);
         pipe_barrier(PIPE_V);
     }
-    __aicore__ inline void initialize(GM_ADDR address, int32_t owner) {
+    __aicore__ inline void initialize(GM_ADDR address, int32_t owner, int64_t rows) {
+        // Producer retains the constexpr partition width but launches only
+        // nonempty partitions. Unlaunched histogram slots may contain old data.
+        active_cores = task_blocks(rows, experts, ROUTER_TOP_K, cores);
         h = reinterpret_cast<__ubuf__ int32_t *>(uint64_t(0));
         sum = reinterpret_cast<__ubuf__ int32_t *>(uint64_t(input_bytes));
         pad = reinterpret_cast<__ubuf__ int32_t *>(uint64_t(input_bytes + vector_bytes));
@@ -150,7 +154,7 @@ struct RouteHistogram {
         base = reinterpret_cast<__ubuf__ int32_t *>(uint64_t(input_bytes + 4 * vector_bytes));
         source = (__gm__ int32_t *)address;
         if (cached_all)
-            asc_copy_gm2ub(h, source, uint32_t((cores * experts) * sizeof(int32_t)));
+            asc_copy_gm2ub(h, source, uint32_t((active_cores * experts) * sizeof(int32_t)));
         constexpr TEventID load = 0; // one immediately consumed token per pipe pair
         set_flag(PIPE_MTE2, PIPE_V, ::event_t(load));
         wait_flag(PIPE_MTE2, PIPE_V, ::event_t(load));
@@ -169,10 +173,10 @@ struct RouteHistogram {
         // arithmetic nor its UB address needs a repeated cache-policy branch.
         if (cached_all) {
             uint32_t at = 0;
-            for (uint32_t c = 0; c < cores; ++c, at += experts)
+            for (uint32_t c = 0; c < active_cores; ++c, at += experts)
                 accumulate_core(h + at, c, owner);
         } else {
-            for (uint32_t c = 0; c < cores; ++c) {
+            for (uint32_t c = 0; c < active_cores; ++c) {
                 set_flag(PIPE_V, PIPE_MTE2, ::event_t(histogram_reuse));
                 wait_flag(PIPE_V, PIPE_MTE2, ::event_t(histogram_reuse));
                 asc_copy_gm2ub(h, (source + (c * experts)), uint32_t((experts) * sizeof(int32_t)));
@@ -203,7 +207,7 @@ __global__ __aicore__ void route_fragments(GM_ADDR ids, GM_ADDR ranks, GM_ADDR h
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     InitSocState();
     RouteHistogram h;
-    h.initialize(hist, GetBlockIdx());
+    h.initialize(hist, GetBlockIdx(), rows);
     constexpr uint32_t kIndexBytes = kIndexTileElements * sizeof(int32_t);
     auto id = reinterpret_cast<__ubuf__ int32_t *>(uint64_t(h.bytes));
     auto rank = reinterpret_cast<__ubuf__ int32_t *>(uint64_t(h.bytes + kIndexBytes));
@@ -292,7 +296,7 @@ __global__ __aicore__ void route_compact(GM_ADDR hist, GM_ADDR fragments, GM_ADD
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     InitSocState();
     RouteHistogram h;
-    h.initialize(hist, -1);
+    h.initialize(hist, -1, rows);
     auto data = reinterpret_cast<__ubuf__ int64_t *>(uint64_t(h.bytes));
     __gm__ int64_t *gf, *go, *gy;
     gf = (__gm__ int64_t *)fragments;
@@ -304,7 +308,7 @@ __global__ __aicore__ void route_compact(GM_ADDR hist, GM_ADDR fragments, GM_ADD
     // neighboring experts share a 32-byte block in the compact output.
     for (uint32_t e = GetBlockIdx(); e < experts; e += ROUTER_WORKERS) {
         int64_t src = h.base[e], dst = go[e];
-        for (uint32_t c = 0; c < ROUTER_WORKERS; ++c) {
+        for (uint32_t c = 0; c < h.active_cores; ++c) {
             int32_t count = h.count(c, e);
             for (int32_t at = 0; at < count; at += kCompactTileElements) {
                 uint32_t n = count - at < kCompactTileElements ? count - at : kCompactTileElements;

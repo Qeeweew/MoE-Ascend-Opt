@@ -1,5 +1,12 @@
 # CED tail metadata and row copy
 
+## Persistent blockDim 合同
+
+metadata 保留一个核；copy 按 ceil(owner_rows/row_group)，scatter 的 owner_rows 为 output_rows。
+最大 worker 预算保持 constexpr，实际 blockDim 不进入 JIT key。通用规则见
+[发射合同](../JIT_HOST_API.md#persistent-blockdim-合同)，本轮资格见
+[验收记录](../../docs/native_refactor_validation.md#persistent-blockdim)。
+
 `ops/ced.py` bind → checked prepare → DeepJIT；直接地址、裸 C API、静态事件。
 Metadata 为单 AIV，copy 按完整 32B row group 分配 writer，worker 数在 prepare 查询并确定。
 

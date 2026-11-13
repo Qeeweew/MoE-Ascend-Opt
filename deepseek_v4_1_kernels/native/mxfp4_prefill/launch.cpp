@@ -1,4 +1,5 @@
 #include "launch.h"
+#include "format.h"
 #include "actual_entry.h"
 namespace mxfp4_prefill {
 std::shared_ptr<native_jit::Kernel> make_decode_entry(const std::vector<int64_t> &layout,
@@ -45,17 +46,20 @@ extern "C" void dsv41_mxfp4_gather_launch(void *stream, uint32_t blocks, uint8_t
                                           uint8_t *out, int64_t first, int64_t rows, int64_t hidden,
                                           int64_t topk) {
     route_entry(Stage::Gather, hidden, topk, blocks)
-        .launch_persistent(stream, x, order, out, first, rows);
+        .launch_persistent(stream, uint64_t(rows) * ((hidden + mxfp4_prefill::kRowCapacityElements - 1) /
+            mxfp4_prefill::kRowCapacityElements), x, order, out, first, rows);
 }
 extern "C" void dsv41_mxfp4_activate_launch(void *stream, uint32_t blocks, uint8_t *gu,
                                             uint8_t *out, int64_t rows, int64_t inter,
                                             float limit) {
-    route_entry(Stage::Activate, inter, 0, blocks).launch_persistent(stream, gu, out, rows, limit);
+    route_entry(Stage::Activate, inter, 0, blocks).launch_persistent(stream, uint64_t(rows) * ((inter + mxfp4_prefill::kActivationCapacityElements - 1) /
+            mxfp4_prefill::kActivationCapacityElements), gu, out, rows, limit);
 }
 extern "C" void dsv41_mxfp4_scatter_launch(void *stream, uint32_t blocks, uint8_t *x,
                                            uint8_t *order, uint8_t *weights, uint8_t *out,
                                            int64_t first, int64_t rows, int64_t hidden,
                                            int64_t topk) {
     route_entry(Stage::Scatter, hidden, topk, blocks)
-        .launch_persistent(stream, x, order, weights, out, first, rows);
+        .launch_persistent(stream, uint64_t(rows) * ((hidden + mxfp4_prefill::kRowCapacityElements - 1) /
+            mxfp4_prefill::kRowCapacityElements), x, order, weights, out, first, rows);
 }

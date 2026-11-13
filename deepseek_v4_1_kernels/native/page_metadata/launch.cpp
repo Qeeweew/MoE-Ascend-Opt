@@ -42,7 +42,8 @@ dsv41_draft_page_metadata_launch(void *stream, uint32_t blocks, uint8_t *req_to_
                                  int64_t request_rows, int64_t context, int64_t /* columns */,
                                  int64_t mapping_size, int64_t page_rows, int64_t window_rows) {
     entry({request_rows, context, mapping_size, page_rows, window_rows, blocks, block})
-        .launch_persistent(stream,
+        .launch_persistent(stream, std::max<int64_t>(1, (batch + page_metadata::kRequestsPerGroup - 1) /
+                                       page_metadata::kRequestsPerGroup),
                 req_to_token, full_to_swa, requests, prefix, full_slots, cu,
                 lengths, table, slots, routed_rows, int32_t(batch));
 }

@@ -2,6 +2,7 @@
 
 // Host-only DeepJIT integration. Device pipelines must not include this header.
 #include <cstdint>
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
@@ -37,7 +38,8 @@ void end_prepare_batch();
 // device-slot access, with no runtime lock, source hashing or disk-cache lookup.
 // Flags describe dataflow/encoding and bind-stable geometry. Compile only the
 // configurations actually used; live lengths and routing stay dynamic.
-// Persistent entries bind a queried worker plan and launch that exact grid.
+// Persistent entries bind a queried maximum worker plan. Launch occupancy is
+// runtime-only; it does not change code generation or workspace capacity.
 class Kernel {
     friend class PreparationBatch;
     struct DeviceSlot {
@@ -54,15 +56,19 @@ class Kernel {
            uint32_t workers = 0);
     const std::shared_ptr<deep_jit::ascend::Kernel> &prepare();
 
-    // The prepared persistent plan owns the launch grid; callers cannot clip it.
-    template <class... Args> void launch_persistent(void *stream, const Args &...args) {
+    // task_blocks covers every potentially active worker index. Cyclic jobs use
+    // the job count, contiguous partitions use their nonempty partition count.
+    // Keep constexpr scheduling strides: once cyclic jobs fill the budget the
+    // entire grid must launch. Empty-output metadata stages explicitly pass 1.
+    template <class... Args>
+    void launch_persistent(void *stream, uint64_t task_blocks, const Args &...args) {
         TORCH_CHECK(workers_ > 0, "bind a worker plan before persistent launch");
         const auto &handle = prepare();
-        if (preparing_only())
+        if (preparing_only() || task_blocks == 0)
             return;
         deep_jit::ascend::LaunchOptions options;
         options.stream = stream;
-        options.num_blocks = static_cast<int>(workers_);
+        options.num_blocks = static_cast<int>(std::min<uint64_t>(workers_, task_blocks));
         options.num_ubuf_bytes = 0;
         options.num_launch_timeout_secs = 0;
         handle->launch(options, args...);

@@ -50,7 +50,9 @@ extern "C" void dsv41_quant_gmm_launch(const quant_gmm::Arguments &args) {
         args.tile_rows * args.tile_columns * sizeof(float) <= arch2201::kL0CBytes;
     if (!supported)
         throw std::invalid_argument("unsupported grouped GEMM storage plan");
-    entry(args).launch_persistent(args.stream, args.activation, args.packed, args.scales,
+    // Routing metadata is device-resident; its job count cannot be inferred
+    // from activation capacity without excluding possible expert/tile owners.
+    entry(args).launch_persistent(args.stream, args.cores, args.activation, args.packed, args.scales,
                                   args.routing, args.output, args.workspace);
 }
 

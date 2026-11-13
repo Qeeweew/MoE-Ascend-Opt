@@ -1,11 +1,13 @@
 #include "torch.h"
 #include "launch.h"
+#include "format.h"
 #include "jit.h"
 
 namespace native_host {
 namespace {
 class DecodePlan : public torch::CustomClassHolder {
     int64_t hidden_, intermediate_, bytes_, segments_;
+    uint64_t task_blocks_ = 0;
     int device_;
     std::shared_ptr<native_jit::Kernel> kernel_;
 
@@ -43,6 +45,8 @@ class DecodePlan : public torch::CustomClassHolder {
                             "down must cover complete column shards");
                 coverage[1].emplace_back(base, base + k);
             }
+            task_blocks_ = std::max(task_blocks_, uint64_t(n / mxfp4_prefill::kDecodeRows) *
+                ((k + mxfp4_prefill::kDecodeColumns - 1) / mxfp4_prefill::kDecodeColumns));
             bytes_ = int64_t(__int128(so) + __int128(n) * k / 32);
         }
         for (int dest = 0; dest < 2; ++dest) {
@@ -77,7 +81,7 @@ class DecodePlan : public torch::CustomClassHolder {
         auto stream = c10_npu::getCurrentNPUStream(device_);
         for (const auto &tensor : {packed, gateup, down})
             record(tensor, stream);
-        kernel_->launch_persistent(stream.stream(), ptr(packed), ptr(gateup), ptr(down));
+        kernel_->launch_persistent(stream.stream(), task_blocks_, ptr(packed), ptr(gateup), ptr(down));
     }
 };
 void mxfp4_gather(const at::Tensor &x, const at::Tensor &order, const at::Tensor &out,
@@ -216,6 +220,7 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
 
 #include "torch.h"
 #include "launch.h"
+#include "format.h"
 namespace native_host {
 namespace {
 // Submit one complete expert while the GIL is released by the dispatcher.

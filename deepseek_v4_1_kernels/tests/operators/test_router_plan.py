@@ -134,6 +134,9 @@ def main():
             outputs, guards = buffers(op, m, e)
             for live in sorted({0, m, max(0, m - 1)}):
                 valid = torch.tensor([live], dtype=torch.int32, device="npu")
+                # Unlaunched per-worker histogram slots are deliberately dirty.
+                # Consumers must not include them, including zero-row plans.
+                outputs["workspace"].counts.fill_(12345)
                 result = op.route(x, b, valid_rows=valid, **outputs)
                 check(result, x, b, live, guards)
                 cases += 1
@@ -172,6 +175,7 @@ def main():
             alt.normal_(0, 0.2)
             mask.copy_(1 - mask)
             valid.fill_(live)
+            outputs["workspace"].counts.fill_(12345)
             torch.npu.synchronize()
             g.replay()
             torch.npu.synchronize()

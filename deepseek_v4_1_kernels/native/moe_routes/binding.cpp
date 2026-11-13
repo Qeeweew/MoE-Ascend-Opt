@@ -33,7 +33,8 @@ void gather(const at::Tensor &x, const at::Tensor &order, const at::Tensor &meta
     for (const auto &t : {x, order, metadata, sorted, inverse})
         record(t, stream);
     dsv41_route_gather(stream.stream(), blocks, x.data_ptr(), order.data_ptr(), metadata.data_ptr(),
-                       sorted.data_ptr(), inverse.data_ptr(), x.size(0), x.size(1), topk);
+                       sorted.data_ptr(), inverse.data_ptr(), x.size(0), x.size(1), topk,
+                       sorted.size(0));
 }
 void combine(const at::Tensor &values, const at::Tensor &inverse, const at::Tensor &ids,
              const at::Tensor &weights, const at::Tensor &output) {

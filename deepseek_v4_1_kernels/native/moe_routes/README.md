@@ -1,5 +1,12 @@
 # MoE route boundaries
 
+## Persistent blockDim 合同
+
+gather 按输出路由行容量×ceil(hidden/转换容量)，combine 按输出 token 行数×列tile；输入 token 行数不能代替 gather 路由容量。partition 为 metadata actor 加 ceil(slots/route_chunk)。
+最大 worker 预算保持 constexpr，实际 blockDim 不进入 JIT key。通用规则见
+[发射合同](../JIT_HOST_API.md#persistent-blockdim-合同)，本轮资格见
+[验收记录](../../docs/native_refactor_validation.md#persistent-blockdim)。
+
 本轮按真实调用保留 gather/combine/EP partition，删除仅供已弃用 AF GMM 使用的
 `RouteTilePlans` host/device 接口及 descriptor 头；native GMM 直接消费 grouped metadata。
 不迁移或重新接回 AF 路径。
@@ -15,7 +22,7 @@ EP partition 按连续 expert 范围平移 ID、offset/order，并发布本地 c
 | hidden,topk,worker budget,capacity计划（conversion） | JIT 输入 | 实际绑定物理 shape、stride 和 worker 计划 |
 | experts,worker budget（partition） | JIT 输入 | 固定 EP 范围与容量 |
 | tiling,row/column step,layout offsets | 编译期派生 | 保留原 rows>=4*workers 的 2048/8192 容量选择；不单独形成轴 |
-| rows/slots/first、GM 地址、order/inverse/ids/weights/metadata 内容 | runtime 输入 | 地址稳定、内容可变 |
+| rows/slots/first、gather output_rows、GM 地址、order/inverse/ids/weights/metadata 内容 | runtime 输入 | 地址稳定、内容可变 |
 | live total、路由位置、实际 tile tail | runtime 派生 | 有效 metadata 与循环坐标决定 |
 
 令 E=align16(capacity)。下表保留原 UB 布局，均 32B 对齐，无 L1/L0 或 GM workspace。
@@ -62,7 +69,7 @@ partition 保留既有 256-element chunk 和单核紧凑扫描，将 offsets 一
 在 UB 生成 counts/offsets/metadata 后批量导出；IDs 用整数 Vector 平移、截断与符号掩码
 实现相同范围判断。不增加 kernel、跨核同步或 GM workspace，不改变 gather/combine。
 block 0 只生成 metadata，其余 `workers-1` 个 actor 并行处理
-IDs/order；block 0 与路由核无依赖，在 kernel 边界一起发布。固定发射预算不变，
+IDs/order；block 0 与路由核无依赖，在 kernel 边界一起发布。最大 worker 预算不变，实际按 metadata actor 加 route chunk 数裁剪，
 prepare/bind 拒绝少于两个 worker 的 partition 计划。
 
 device 入口只负责初始化和按 block ID 分工。同一 `.asc` 内的两个私有完整阶段

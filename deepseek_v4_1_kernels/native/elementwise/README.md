@@ -1,5 +1,12 @@
 # V4.1 / 910B elementwise
 
+## Persistent blockDim 合同
+
+RMS 按 rows；SwiGLU 按 ceil(capacity/tile_rows)。
+最大 worker 预算保持 constexpr，实际 blockDim 不进入 JIT key。通用规则见
+[发射合同](../JIT_HOST_API.md#persistent-blockdim-合同)，本轮资格见
+[验收记录](../../docs/native_refactor_validation.md#persistent-blockdim)。
+
 `elementwise.asc` 使用裸 C API、typed UB/GM 地址和显式静态事件。
 RMSNorm、BF16/FP16 SwiGLU 使用实际绑定几何的 DeepJIT；single-tile/streaming
 由原有tile policy派生，prepare只准备实际配置，device仅接收地址与可变政策标量。

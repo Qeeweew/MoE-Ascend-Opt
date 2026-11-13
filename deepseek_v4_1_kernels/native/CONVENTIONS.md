@@ -76,9 +76,13 @@ persistent worker 数在 prepare 查询和选择后是该计划的编译常量�
 区分 device 总容量、选定 worker 预算、AIC/AIV actor 比例、实际 launch grid 和 workspace pitch。
 host 发射与计划一致；不能让 device 循环步长使用一个核数，而 workspace 按另一个核数布局。
 
-所有 AICore 入口使用 persistent launch：prepare 选定的 worker 预算同时决定固定发射核数、
-调度步长与 workspace 布局。不得按请求 batch/M/T 或 job 数裁剪发射核数。无工作 actor
-在发起 DMA/同步前退出，或按已审查的空任务流水完成；混合 AIC/AIV 的退出条件必须一致。
+所有 AICore 入口使用 persistent launch：prepare 选定的最大 worker 预算决定 constexpr
+调度步长与 workspace 容量；实际 blockDim 可按运行时任务槽数裁剪，不加入 JIT key。
+循环映射只省去首波无任务核，有后续波时保留完整预算；连续分片按非空分片数发射。
+不能任意缩小 blockDim 后仍沿用最大预算步长而漏算任务。跨kernel只读取本次生产的槽；
+设备路由决定归属时保留安全上界。host可确定的无任务actor不发射，删除device空闲核return；
+普通零任务跳过发射，空元数据入口显式保留writer。混合AIC/AIV按完整组发射；
+稀疏的逻辑group压紧为发射索引，并保持原workspace映射。接口见 JIT_HOST_API.md。
 
 Cube 分配容量、调度 tile 与实际有效 extent 分开。稳定 BM/BN/BK 可以编译进去；
 尾块 M/N/K 可以动态 Copy/MMAD。除非数据流、资源或调度真正不同，不为每种有效 extent

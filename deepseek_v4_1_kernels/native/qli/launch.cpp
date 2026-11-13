@@ -36,9 +36,9 @@ extern "C" void dsv41_qli_launch(void *stream, uint32_t blocks, const qli::Confi
         uintptr_t(ks),       uintptr_t(cu),         uintptr_t(lengths), uintptr_t(residual),
         uintptr_t(pages),    uintptr_t(candidates), uintptr_t(indices), uintptr_t(candidate_out),
         uintptr_t(workspace), config->rows, config->batch};
-    entry(*config, blocks, false).launch_persistent(stream, sources);
+    entry(*config, blocks, false).launch_persistent(stream, uint64_t(config->rows) * config->key_splits, sources);
     if (config->key_splits > 1)
-        entry(*config, blocks, true).launch_persistent(stream, sources);
+        entry(*config, blocks, true).launch_persistent(stream, config->rows, sources);
 }
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.def("precompile_qli(int rows, int batch, int heads, int depth, int topk, int mode, int "

@@ -790,8 +790,6 @@ template <bool SplitTail> class BlockedPipeline {
         output_ = (__gm__ bfloat16_t *)sources.out;
     }
     __aicore__ inline void run() {
-        if (!jobs_)
-            return;
         InitSocState();
         // Float IEEE mode is part of the old entry contract; do not inherit it.
         SetSaturationFlag<SaturationMode::FLOAT>(false);

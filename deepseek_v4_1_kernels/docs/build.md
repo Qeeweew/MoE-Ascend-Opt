@@ -109,7 +109,8 @@ Torch 注册为进程全局；同一进程只加载一版扩展。切换版本�
 
 bind 时稳定的几何/stride/tile 配置可按实际使用进入 DeepJIT key并用constexpr实现；
 编译数量和并发有界，不预展开尺寸组合。live行数/长度、路由、page内容保留运行时。
-persistent worker数由prepare查询确定并用于constexpr，launch grid与该计划一致。
+persistent最大worker预算由prepare查询确定并用于constexpr；blockDim由运行时任务数裁剪，
+不加入JIT key，调度步长和workspace容量保持最大预算合同。
 Cube Copy/MMAD/Fixpipe 的边界使用实际 extent，具体参数分类见统一规范。
 device 默认裸 C API；不增加 `Await` / `Signal` 等指令同义词包装。
 CATLASS 仅在简化实际 Cube 段且保持资源/事件单一所有权时局部使用。

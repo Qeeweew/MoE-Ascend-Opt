@@ -29,7 +29,8 @@ extern "C" void dsv41_dspark_schedule_prepare_launch(void *stream, uint32_t bloc
                                                      int64_t rows, int64_t gamma, int64_t columns,
                                                      int64_t /* stride */, float eps) {
     entry(Stage::Prepare, gamma, columns, blocks)
-        .launch_persistent(stream, confidence, survival, eps, rows);
+        .launch_persistent(stream, (rows + dspark_schedule::kRequestGroup - 1) /
+                                       dspark_schedule::kRequestGroup, confidence, survival, eps, rows);
 }
 extern "C" void dsv41_dspark_schedule_finish_launch(void *stream, uint32_t blocks,
                                                     uint8_t *survival, uint8_t *output,
@@ -37,7 +38,8 @@ extern "C" void dsv41_dspark_schedule_finish_launch(void *stream, uint32_t block
                                                     int64_t /* stride */, int64_t budget,
                                                     int64_t minimum, int64_t maximum) {
     entry(Stage::Rank, 0, columns, blocks)
-        .launch_persistent(stream, survival, output,
+        .launch_persistent(stream, (rows + dspark_schedule::kRequestGroup - 1) /
+                                       dspark_schedule::kRequestGroup, survival, output,
                 budget, minimum, maximum, rows);
 }
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {

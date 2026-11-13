@@ -1,5 +1,12 @@
 # DSpark device page metadata / arch2201
 
+## Persistent blockDim 合同
+
+按 ceil(batch/kRequestsPerGroup)，零 batch 仍保留 metadata writer。
+最大 worker 预算保持 constexpr，实际 blockDim 不进入 JIT key。通用规则见
+[发射合同](../JIT_HOST_API.md#persistent-blockdim-合同)，本轮资格见
+[验收记录](../../docs/native_refactor_validation.md#persistent-blockdim)。
+
 一个 DeepJIT 入口 `draft_page_metadata`，使用直接 UB/GM 指针和裸 C API，显式管理同步。
 固定 allocator 的 request rows、context 物理 stride、mapping 容量、page/window 政策与
 实际 worker 计划进入 key；page shift 与 columns 由固定布局推导。固定 draft proposal block 进入 key，请求 batch 保持 runtime；prefix/length、active request、页和 slot 内容保持 runtime。

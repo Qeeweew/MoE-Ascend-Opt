@@ -35,24 +35,29 @@ native_jit::Kernel &entry(Stage stage, uint64_t rows, uint64_t hidden, uint64_t 
 } // namespace
 extern "C" void dsv41_route_gather(void *stream, uint32_t blocks, void *x, void *order, void *meta,
                                    void *out, void *inverse, int64_t rows, int64_t hidden,
-                                   int64_t topk) {
+                                   int64_t topk, int64_t output_rows) {
+    const uint64_t capacity = rows >= 4 * blocks
+        ? moe_routes::kBandwidthCapacity : moe_routes::kLatencyCapacity;
     if (hidden)
         entry(Stage::Gather, rows, hidden, topk, blocks)
-            .launch_persistent(stream, x, order, meta, out, inverse, rows);
+            .launch_persistent(stream, uint64_t(output_rows) * ((hidden + capacity - 1) / capacity), x, order, meta, out, inverse, rows);
 }
 extern "C" void dsv41_route_combine(void *stream, uint32_t blocks, void *x, void *inverse,
                                     void *ids, void *weights, void *out, int64_t rows,
                                     int64_t hidden, int64_t topk) {
+    const uint64_t capacity = rows >= 4 * blocks
+        ? moe_routes::kBandwidthCapacity : moe_routes::kLatencyCapacity;
     if (hidden)
         entry(Stage::Combine, rows, hidden, topk, blocks)
-            .launch_persistent(stream, x, inverse, ids, weights, out, rows);
+            .launch_persistent(stream, uint64_t(rows) * ((hidden + capacity - 1) / capacity), x, inverse, ids, weights, out, rows);
 }
 extern "C" void dsv41_route_partition(void *stream, uint32_t blocks, void *ids, void *offsets,
                                       void *order, void *local_ids, void *counts,
                                       void *local_offsets, void *local_order, void *metadata,
                                       int64_t slots, int64_t first, int64_t experts) {
     entry(Stage::Partition, slots, first, experts, blocks)
-        .launch_persistent(stream, ids, offsets, order, local_ids, counts, local_offsets,
+        .launch_persistent(stream, 1 + (slots + moe_routes::kRouteChunkElements - 1) /
+                                       moe_routes::kRouteChunkElements, ids, offsets, order, local_ids, counts, local_offsets,
                            local_order, metadata, slots, first);
 }
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {

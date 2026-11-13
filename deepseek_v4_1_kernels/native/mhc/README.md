@@ -1,5 +1,12 @@
 # mHC / arch2201
 
+## Persistent blockDim 合同
+
+small project 按 panel_count×ceil(projection_columns/8)，mixed project 压紧 live row-group 的发射索引，仍使用原逻辑 group 与最大预算 ring 布局；stats 按行tile，stats_post 按行×列tile；combine/post_combine 按行，其余 state 按行×列tile。
+最大 worker 预算保持 constexpr，实际 blockDim 不进入 JIT key。通用规则见
+[发射合同](../JIT_HOST_API.md#persistent-blockdim-合同)，本轮资格见
+[验收记录](../../docs/native_refactor_validation.md#persistent-blockdim)。
+
 host由CMake构建，AICore通过已有DeepJIT按真实几何准备；裸C API和直接指针，静态事件。
 `MHC.prepare(residual)`只准备当前stream的稳定GM rings；捕获前在实际stream上完整预热
 所需调用。每个调用通过对应`prepare_mhc_*`共享已检查的host路径，只准备观察到的配置；

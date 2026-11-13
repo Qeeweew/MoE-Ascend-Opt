@@ -1,5 +1,12 @@
 # MXFP4 启动 repack，FP16 NZ C0=16
 
+## Persistent blockDim 合同
+
+按 (K/panel_k)×(N/kPackColumns)。
+最大 worker 预算保持 constexpr，实际 blockDim 不进入 JIT key。通用规则见
+[发射合同](../JIT_HOST_API.md#persistent-blockdim-合同)，本轮资格见
+[验收记录](../../docs/native_refactor_validation.md#persistent-blockdim)。
+
 `MXFP4WeightPacker(k,n,compact_scales=True)` 将 checkpoint UINT8
 `[N,K/2]` 与 UE8M0 `[N,K/32]` 转成压缩 rank codes `[N/16,K,8]` 和 scale
 `[N/16,K/32,16]`，供 native quant_grouped_gemm 使用。GM 权重保持4bit，

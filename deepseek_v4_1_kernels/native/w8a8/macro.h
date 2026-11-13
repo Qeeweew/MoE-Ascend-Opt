@@ -379,8 +379,6 @@ class MacroPipeline {
         output_ = (__gm__ bfloat16_t *)sources.out;
     }
     __aicore__ inline void run() {
-        if (!count_)
-            return;
         asc_init();
         asc_set_ctrl(asc_get_ctrl() | kFloatIeeeControl);
         if ASC_IS_AIC {

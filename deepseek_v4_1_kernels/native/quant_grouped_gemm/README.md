@@ -1,5 +1,12 @@
 # MXFP4 / INT4 × FP16 grouped GEMM，910B
 
+## Persistent blockDim 合同
+
+实际任务来自设备路由 metadata，保留完整 worker 预算；不按 activation 容量猜有效核数。
+最大 worker 预算保持 constexpr，实际 blockDim 不进入 JIT key。通用规则见
+[发射合同](../JIT_HOST_API.md#persistent-blockdim-合同)，本轮资格见
+[验收记录](../../docs/native_refactor_validation.md#persistent-blockdim)。
+
 FP16 activation/output、whole-K FP32 accumulation。原生 FP16 NZ 布局只含硬件
 C0=16（32字节），不含 Width、PACK_N 或 packed-panel-K。压缩权重保持4bit；
 新旧 flat Tensor 的形状相同、顺序不同，**旧权重必须在启动时重新 repack**。

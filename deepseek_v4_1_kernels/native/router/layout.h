@@ -100,4 +100,15 @@ __aicore__
         rows /= 2;
     return rows;
 }
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+    constexpr uint32_t task_blocks(int64_t rows, uint32_t experts, uint32_t topk, uint32_t workers) {
+    const int64_t tile = tile_rows(experts, topk);
+    const int64_t groups = (rows + tile - 1) / tile;
+    if (groups == 0)
+        return 1; // The histogram/metadata writer must publish an empty plan.
+    const int64_t groups_per_worker = (groups + workers - 1) / workers;
+    return uint32_t((groups + groups_per_worker - 1) / groups_per_worker);
+}
 } // namespace router_layout

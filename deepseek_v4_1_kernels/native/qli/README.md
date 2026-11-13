@@ -1,5 +1,12 @@
 # Project-owned INT8 lightning indexer / arch2201
 
+## Persistent blockDim 合同
+
+score 按 rows×key_splits 的安全上界发射完整 AIC+2AIV 组，不读回 CU；merge 按 rows。
+最大 worker 预算保持 constexpr，实际 blockDim 不进入 JIT key。通用规则见
+[发射合同](../JIT_HOST_API.md#persistent-blockdim-合同)，本轮资格见
+[验收记录](../../docs/native_refactor_validation.md#persistent-blockdim)。
+
 生产实现只使用项目自有 score/rank/merge 与既有 DeepJIT；固定版本 vllm-ascend
 只保留为独立语义/性能对照，不进入编译依赖。
 

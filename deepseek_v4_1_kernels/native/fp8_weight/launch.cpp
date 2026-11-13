@@ -1,4 +1,5 @@
 #include "launch.h"
+#include "format.h"
 #include "actual_entry.h"
 #include "torch.h"
 namespace {
@@ -22,7 +23,9 @@ native_jit::Kernel &entry(int64_t rows, int64_t cols, uint32_t workers) {
 extern "C" void dsv41_fp8_weight_launch(void *stream, uint32_t blocks, uint8_t *codes,
                                         uint8_t *scales, uint8_t *output, uint8_t *lut,
                                         uint8_t *groups, int64_t rows, int64_t cols) {
-    entry(rows, cols, blocks).launch_persistent(stream, codes, scales, output, lut, groups);
+    const uint64_t jobs = uint64_t((rows + fp8_weight::kTileRows - 1) / fp8_weight::kTileRows) *
+                          ((cols + fp8_weight::kTileColumns - 1) / fp8_weight::kTileColumns);
+    entry(rows, cols, blocks).launch_persistent(stream, jobs, codes, scales, output, lut, groups);
 }
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.def("precompile_fp8_weight(int rows, int cols, int workers) -> ()",

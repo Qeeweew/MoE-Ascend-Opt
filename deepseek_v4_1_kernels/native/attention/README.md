@@ -1,5 +1,12 @@
 # BF16 paged attention / arch2201
 
+## Persistent blockDim 合同
+
+按 tokens 发射完整 AIC+2AIV 组，保留 constexpr worker 步长和最大预算 workspace。
+最大 worker 预算保持 constexpr，实际 blockDim 不进入 JIT key。通用规则见
+[发射合同](../JIT_HOST_API.md#persistent-blockdim-合同)，本轮资格见
+[验收记录](../../docs/native_refactor_validation.md#persistent-blockdim)。
+
 Window、sparse C1/C2、draft 共用项目自有 DeepJIT 流水，采用裸 C API 和显式地址。
 Q 是连续 BF16 `[T,H,D]`，KV 是 BF16 `[P,page_rows,1,D]`，sink 是 FP32 `[H]`；
 page table、CU、长度、selected IDs 和窗口是 INT32。H 是16的倍数且不超过64，D 是16
@@ -38,7 +45,7 @@ Load3D 的 half 位解释、fill 的 uint16 位解释和现有矩阵寄存器状
 | tokens/batch、Sources 地址、CU/length/window/indices/page/sink/KV 内容 | runtime 输入 | Graph 地址固定、内容原地更新 |
 | request cursor、可见区间、有效 selected IDs、tail extent、actor 任务数 | runtime 派生 | 设备 metadata 与 actor 坐标决定 |
 
-worker budget 同时决定 persistent 固定发射核数、任务步长和 GM workspace pitch。
+最大 worker budget 决定任务步长和 GM workspace pitch；blockDim 按 tokens 裁剪。
 不按 tokens/batch 裁剪发射；没有任务的 AIC 和配对 AIV 使用相同判定退出。
 QK/PV 的有效 Cube Copy/MMAD extent 继续允许动态；只编译实际调用配置。
 

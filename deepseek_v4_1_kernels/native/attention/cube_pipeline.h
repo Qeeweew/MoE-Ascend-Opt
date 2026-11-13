@@ -336,8 +336,6 @@ class CubePipeline {
                      : (max(0, sources_.tokens - core_) + kWorkerBudget - 1) / kWorkerBudget;
     }
     __aicore__ __attribute__((always_inline)) void run() {
-        if (!tasks_)
-            return;
         asc_set_l0c_copy_params(1, 0, 0);
         {
             set_flag(PIPE_S, PIPE_FIX, ::event_t(kImmediateEvent));

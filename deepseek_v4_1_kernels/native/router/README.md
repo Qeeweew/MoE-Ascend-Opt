@@ -1,5 +1,12 @@
 # Router
 
+## Persistent blockDim 合同
+
+top-k/histogram/fragments 按原连续分片的非空分片数；compact 按 experts。只归约本次发射的 histogram 槽，保留最大预算的 UB/GM 容量。
+最大 worker 预算保持 constexpr，实际 blockDim 不进入 JIT key。通用规则见
+[发射合同](../JIT_HOST_API.md#persistent-blockdim-合同)，本轮资格见
+[验收记录](../../docs/native_refactor_validation.md#persistent-blockdim)。
+
 五个有限JIT entry：top-k、top-k+histogram、单core本地bucket、跨core fragments、compact。各数据流按experts/top-k与worker预算编译，rows和DP pitch保留runtime，tile rows由计划派生。专家轴按一个FP32 vector repeat对齐；容量由UB预算检查，不固定128/384。旧调用的top-k默认值保留，其他专家数显式传topk。
 
 主阶段为稳定sqrt(softplus)分数、带correction选top-k、原始分数归一化、可选局部rank/histogram。跨核bucket由三个有序kernel发布，不使用隐含全核fence。fragment按cache line对齐；每个expert由单writer压紧，保证expert内原始slot顺序。小histogram保留UB缓存，大histogram逐core流式规约。

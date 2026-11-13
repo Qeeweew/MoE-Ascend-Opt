@@ -1,5 +1,12 @@
 # Dense E4M3FN / E8M0 weight decode
 
+## Persistent blockDim 合同
+
+按 ceil(rows/kTileRows)×ceil(cols/kTileColumns)。
+最大 worker 预算保持 constexpr，实际 blockDim 不进入 JIT key。通用规则见
+[发射合同](../JIT_HOST_API.md#persistent-blockdim-合同)，本轮资格见
+[验收记录](../../docs/native_refactor_validation.md#persistent-blockdim)。
+
 `FP8Weight.convert`→`fp8_weight`。连续 codes `[N,K]` UINT8，scales
 `[ceil(N/32),ceil(K/32)]` UINT8，每个 32×32 tile 共享 E8M0 scale；输出 BF16。
 与 Engram 的每行 group32 scale 合同不同。软件 LUT 解码，不依赖 910B 原生 FP8 cast。

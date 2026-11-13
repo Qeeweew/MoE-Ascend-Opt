@@ -1,5 +1,12 @@
 # Engram E4M3FN / E8M0 gather-decode
 
+## Persistent blockDim 合同
+
+按 rows。
+最大 worker 预算保持 constexpr，实际 blockDim 不进入 JIT key。通用规则见
+[发射合同](../JIT_HOST_API.md#persistent-blockdim-合同)，本轮资格见
+[验收记录](../../docs/native_refactor_validation.md#persistent-blockdim)。
+
 `EngramTable.bind`→`prepare_engram`→`engram_gather`；codes `[vocab,width]` UINT8，
 scales `[vocab,width/32]` UINT8，ids INT64，out `[*ids.shape,width]` BF16。
 width 是 32 的正倍数。codes/scales 可驻 HBM 或实际注册的 host memory。

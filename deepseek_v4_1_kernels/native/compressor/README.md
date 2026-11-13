@@ -1,5 +1,12 @@
 # Projected C1/C2 compressor / arch2201
 
+## Persistent blockDim 合同
+
+prepare 按 max(tokens,batches)，commit 按 batches。
+最大 worker 预算保持 constexpr，实际 blockDim 不进入 JIT key。通用规则见
+[发射合同](../JIT_HOST_API.md#persistent-blockdim-合同)，本轮资格见
+[验收记录](../../docs/native_refactor_validation.md#persistent-blockdim)。
+
 两个 DeepJIT 入口：prepare 与 commit。C1/C2 的 BF16/FP32 输入及 pooling 数据流不同，
 ratio、width、固定 state slots 与实际 worker 计划进入 key，device 选择对应 constexpr
 数据流。请求/token数量和设备状态保持运行时，不构成key。
@@ -29,7 +36,7 @@ V→S、S→V、S→MTE3 ID1，metadata writer 在自己的 pipe 对使用 ID0�
 退出时以 MTE2→S 排空最后的输入复用消费者，不依赖析构 PIPE_ALL。
 
 prepare 按 token 做 grid-stride 分工，starts snapshot 按请求分工；commit 按请求
-做 persistent 分工。prepare/commit 均以准备阶段查询的固定 Vector 预算发射；
+做 persistent 分工。prepare/commit 均保留准备阶段查询的最大 Vector 预算，blockDim 按任务数裁剪；
 tokens/batches 只决定各 worker 的循环任务数，不裁剪发射核数。
 scratch 单槽，MTE2→V 发布输入，V→MTE2 保护复用，
 V→MTE3 发布结果，MTE3→V 保护输出暂存。Scalar metadata writer 的 S→MTE3 /

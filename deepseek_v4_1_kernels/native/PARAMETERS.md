@@ -7,12 +7,14 @@
 请求 batch/M/T、仅由请求行数决定的 GM pitch/循环边界保持运行时。
 有限 tile、指令 mask/广播粒度、数据流和实际片上资源计划可按请求规模选择；
 同一计划的不同请求规模必须复用产物。固定模型 K/N、heads、权重组数、格式/stride、
-cache/state 总容量和查询的 worker budget 继续进入 JIT，所有入口按选定预算 persistent launch，不按请求规模裁剪发射核数。
+cache/state 总容量和查询的最大 worker budget 继续进入 JIT。实际 blockDim 按运行时任务槽数
+裁剪且不进入 key；constexpr 调度步长与 workspace pitch 保持最大预算，host排除空闲核。
+规则及特殊映射见 [persistent blockDim 合同](JIT_HOST_API.md#persistent-blockdim-合同)。
 从编译配置派生的 panel 数、UB/L1/L0 offset 与指令 repeat 不重复入 key。
 只准备实际使用配置，预编译与 bind 共用入口，捕获前准备与预热。
 | 组件 | 实际 JIT 输入 | 运行时数据 / extent |
 |---|---|---|
-| [attention](attention/README.md) | 模式、tile rows、heads/width、页表物理布局、窗口/selected/draft容量、压缩ratio、worker预算、coordinate计划 | tokens/batch；地址、CU/lengths/pages/indices/request状态；实际可见范围。固定persistent发射、预算步长和workspace pitch |
+| [attention](attention/README.md) | 模式、tile rows、heads/width、页表物理布局、窗口/selected/draft容量、压缩ratio、worker预算、coordinate计划 | tokens/batch；地址、CU/lengths/pages/indices/request状态；实际可见范围。运行时blockDim、constexpr预算步长和workspace pitch |
 | [qli](qli/README.md) | query tile/K-split、heads/depth/top-k、候选模式、page/scale stride、ratio、score workers、score/merge入口 | rows/batch；地址、INT8/scale/weight、CU/lengths/residual/pages/candidates；live K和有效候选 |
 | [compressor](compressor/README.md) | prepare/commit、ratio/width/state slots/worker budget | tokens/batches；地址、CU/request/accepted/pending/length/start和状态内容 |
 | [position_quant](position_quant/README.md) | 实际operation/dtype/heads/dim/rotary、有限RoPE tile、固定cache/slots/trig布局与政策、worker预算 | rows；地址、positions/slots/trig/cache/输入内容、有效slot和实际尾块 |

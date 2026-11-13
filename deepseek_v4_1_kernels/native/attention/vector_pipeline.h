@@ -465,8 +465,6 @@ class VectorPipeline {
                      : (max(0, sources_.tokens - core_) + kWorkerBudget - 1) / kWorkerBudget;
     }
     __aicore__ __attribute__((always_inline)) void run() {
-        if (!tasks_)
-            return;
         if constexpr (kSparse) {
             asc_duplicate(ub_pointer<uint16_t>(UbLayout::gather), uint16_t(0),
                           kGatherBytes / sizeof(uint16_t));

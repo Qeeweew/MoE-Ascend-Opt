@@ -1,5 +1,12 @@
 # RoPE、Indexer quant、cache I/O / arch2201
 
+## Persistent blockDim 合同
+
+RoPE 按原 rope plan jobs，量化按 scale row group，gather 按 gather row group；scatter 按目的 cache 容量推导 owner 上界，不能按输入 rows 裁剪。
+最大 worker 预算保持 constexpr，实际 blockDim 不进入 JIT key。通用规则见
+[发射合同](../JIT_HOST_API.md#persistent-blockdim-合同)，本轮资格见
+[验收记录](../../docs/native_refactor_validation.md#persistent-blockdim)。
+
 本轮性能修复：HEAD `d65d613` 的每个旋转 tile 写回后，以 8 row staging 交错复制
 该 tile 的未旋转 prefix；恢复该顺序和原向下取幂次 tile 公式，删除独立 prefix pass
 及其 worker 计划。保留裸 API、静态地址、双槽 rotation 与事件 0/1/2/6。
@@ -9,7 +16,7 @@
 记录见 `runs/perf_fix_20261109/perf/r4_npu7/`，完整身份见
 [验收说明](../../docs/native_refactor_validation.md)。
 
-当前 RoPE 保留固定 persistent 发射，以及空闲 worker 在预取前退出的越界修复。
+当前 RoPE 在 host 按实际 tile 数裁剪 blockDim，预取前不再需要空闲 worker 的 return 判断。
 2026-11-09 重置物理 NPU4 后，HEAD 与候选使用相同既有产物完成 16000 次 eager/Graph
 检查；候选 rotary16/64 另完成 12000 次 eager/Graph/原地检查、32 次改输入 Graph，
 以及五种几何的15次改输入 Graph，均通过。此前间歇错误在重置后未再复现，尚未确认

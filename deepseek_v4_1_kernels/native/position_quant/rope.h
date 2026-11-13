@@ -115,10 +115,6 @@ __global__ __aicore__ void rope_tail_kernel(GM_ADDR input, GM_ADDR cosine, GM_AD
     constexpr uint32_t bh = POSITION_QUANT_TILE_HEADS, bt = POSITION_QUANT_TILE_TOKENS;
     constexpr int64_t head_groups = (heads + bh - 1) / bh;
     const int64_t jobs = ((tokens + bt - 1) / bt) * head_groups;
-    // The persistent launch includes workers without a tile. Retire them
-    // before priming the input ring, which otherwise forms an invalid address.
-    if (GetBlockIdx() >= jobs)
-        return;
     constexpr int32_t group_shift = position_quant::head_group_shift(head_groups);
     constexpr uint32_t B = position_quant::kTileRowsCapacity;
     const uint32_t R = rotary_dim;

@@ -122,17 +122,21 @@ extern "C" void dsv41_w8a8_quantize_launch(void *stream, const Arguments &a) {
     geometry.batches = a.batches;
     geometry.group_size = a.group_size;
     w8a8::QuantizeSources sources{a.x, a.out, a.as, a.m};
-    entry(Flow::Quantize, geometry, a.cores, rows).launch_persistent(stream, sources);
+    const uint64_t jobs = uint64_t((a.m + rows - 1) / rows) * (a.k / a.group_size) * a.batches;
+    entry(Flow::Quantize, geometry, a.cores, rows).launch_persistent(stream, jobs, sources);
 }
 extern "C" void dsv41_w8a8_launch(void *stream, const Arguments &a) {
     const uint32_t workers = a.cores;
     const auto flow = select(a, workers);
     auto &kernel = entry(flow, a, workers);
+    uint64_t jobs = w8a8::TailWaveSchedule(a).tasks;
+    if (flow == Flow::Macro)
+        jobs = uint64_t(a.m / (2 * a.bm)) * (a.n / (2 * a.bn)) * a.batches;
     if (flow == Flow::Rolling)
-        kernel.launch_persistent(stream, a.x, a.weight, a.as, a.ws, a.out, a.workspace, a.m);
+        kernel.launch_persistent(stream, jobs, a.x, a.weight, a.as, a.ws, a.out, a.workspace, a.m);
     else
         kernel.launch_persistent(
-            stream, w8a8::Sources{a.x, a.weight, a.as, a.ws, a.out, a.workspace, a.m});
+            stream, jobs, w8a8::Sources{a.x, a.weight, a.as, a.ws, a.out, a.workspace, a.m});
 }
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.def("precompile_w8a8(int rows, int k, int n, int weight_batches, int group_size, bool nz, "

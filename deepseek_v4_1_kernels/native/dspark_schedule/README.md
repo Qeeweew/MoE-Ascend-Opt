@@ -1,5 +1,12 @@
 # DSpark verification schedule
 
+## Persistent blockDim 合同
+
+按 ceil(rows/kRequestGroup)，仍覆盖 padding 行。
+最大 worker 预算保持 constexpr，实际 blockDim 不进入 JIT key。通用规则见
+[发射合同](../JIT_HOST_API.md#persistent-blockdim-合同)，本轮资格见
+[验收记录](../../docs/native_refactor_validation.md#persistent-blockdim)。
+
 两个 AIV DeepJIT entry：逐 request FP32 sequential survival 与全局稳定 rank/length。
 gamma/workspace columns/worker budget 编译，rows 和按 DMA group 对齐的 GM stride 使用 runtime。confidence、budget、minimum/maximum 和 epsilon 保留调用期值；prefix 乘法
 顺序和 column-major ties 不变。构造函数不预枚举；`bind` 或显式实际配置在捕获前准备。

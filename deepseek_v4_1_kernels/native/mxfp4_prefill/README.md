@@ -1,5 +1,12 @@
 # MXFP4 prefill boundaries / arch2201
 
+## Persistent blockDim 合同
+
+gather/scatter 按 rows×ceil(hidden/row_capacity)，activate 按 rows×ceil(inter/activation_capacity)；decode 取各 segment 任务数的最大值。
+最大 worker 预算保持 constexpr，实际 blockDim 不进入 JIT key。通用规则见
+[发射合同](../JIT_HOST_API.md#persistent-blockdim-合同)，本轮资格见
+[验收记录](../../docs/native_refactor_validation.md#persistent-blockdim)。
+
 本轮方案：保留 ABI4 压缩格式、8×1024 decode 双槽、8192-element gather/scatter、
 4096-element activation 和原事件次序；替换 Tensor view，固定 decode layout 由 CPU
 prepare 输入直接编译，route 的 width/top-k/workers 进入实际 JIT 计划。

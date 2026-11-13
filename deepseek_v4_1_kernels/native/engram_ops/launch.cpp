@@ -71,7 +71,7 @@ extern "C" void dsv41_engram_hash_launch(
     uint32_t history_tokens, uint32_t heads, uint32_t /* hash_columns */) {
     entry({Stage::Hash, history_rows, vocab, pad, image, mm_shift, layers,
            history_tokens, heads, 0, 0, blocks})
-        .launch_persistent(stream, ids, positions, cu, slots,
+        .launch_persistent(stream, uint64_t(rows) * layers, ids, positions, cu, slots,
             history, active, map, multipliers,
                            primes, offsets, output, rows, batch);
 }
@@ -83,7 +83,7 @@ extern "C" void dsv41_engram_commit_launch(void *stream, uint32_t blocks, uint8_
         engram_ops::commit_dimensions(rows, batch, history_rows, history_tokens);
     entry({Stage::Commit, dimensions.history_rows, 0, 0, 0, 0, 0,
            history_tokens, 0, 0, 0, blocks, batch > blocks})
-        .launch_persistent(stream, ids, cu, slots, accepted, history,
+        .launch_persistent(stream, batch, ids, cu, slots, accepted, history,
             dimensions.rows, batch);
 }
 extern "C" void dsv41_engram_gate_launch(void *stream, uint32_t blocks, uint8_t *hidden,
@@ -92,7 +92,7 @@ extern "C" void dsv41_engram_gate_launch(void *stream, uint32_t blocks, uint8_t 
                                          int64_t width, int64_t branches,
                                          float /* inv_sqrt_width */) {
     entry({Stage::Gate, 0, 0, 0, 0, 0, 0, 0, 0, width, branches, blocks})
-        .launch_persistent(stream, hidden, kv, query_weight,
+        .launch_persistent(stream, uint64_t(tokens) * branches, hidden, kv, query_weight,
             key_weight, active, output, tokens);
 }
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {

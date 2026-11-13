@@ -413,8 +413,6 @@ class Pipeline {
         bridge_ = (__gm__ half *)bridge;
     }
     __aicore__ inline void run() {
-        if (!jobs_)
-            return;
         InitSocState();
         SetSaturationFlag<SaturationMode::FLOAT>(false);
         if ASCEND_IS_AIC

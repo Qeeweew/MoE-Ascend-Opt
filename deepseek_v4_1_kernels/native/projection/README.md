@@ -1,5 +1,12 @@
 # BF16 projection / arch2201
 
+## Persistent blockDim 合同
+
+按 ceil(M/TM)×ceil(N/TN)×groups。
+最大 worker 预算保持 constexpr，实际 blockDim 不进入 JIT key。通用规则见
+[发射合同](../JIT_HOST_API.md#persistent-blockdim-合同)，本轮资格见
+[验收记录](../../docs/native_refactor_validation.md#persistent-blockdim)。
+
 ND FIX 状态在入口配置一次，按 output tile 组织外层循环，K panel 只做当前 tile 内的
 一步 lookahead。tile 坐标每 tile 计算一次；L1 credit 在最后 L0A/B import 后、最后
 MMAD 前归还。这些边界恢复 HEAD AF 流水，保留 M→FIX / FIX→M accumulator

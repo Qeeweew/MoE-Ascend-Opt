@@ -45,8 +45,8 @@ auto entry = std::make_unique<native_jit::Kernel>(
     workers);
 entry->prepare();
 
-// 已绑定的热路径：只传地址和 live rows。launch grid 由 entry 持有。
-entry->launch_persistent(stream, input_ptr, weight_ptr, output_ptr, rows);
+// 已绑定的热路径：任务槽数仅用于选择 blockDim，不进入编译配置。
+entry->launch_persistent(stream, rows, input_ptr, weight_ptr, output_ptr, rows);
 ```
 
 `Kernel` 必须是 `static thread_local`：warm 路径只有按当前 device 取 handle，
@@ -55,10 +55,43 @@ entry->launch_persistent(stream, input_ptr, weight_ptr, output_ptr, rows);
 拒绝在 Graph capture 内首次准备。同步准备后也可显式取得 `entry.prepare()` 返回的 handle。
 不要每次调用重新构造 Kernel。heads、head_dim、层 K/N、top-k、persistent worker 数和 tile 等稳定几何
 可作为编译选项并在 device 端变为模板/constexpr；只按需准备实际使用的配置。
-有效长度、路由、页表内容不进入 JIT key。Persistent worker/grid 在 prepare 查询并
-确定后进入实际计划 key，device 使用 constexpr；所有入口以该固定预算 persistent launch，
-不按请求规模裁剪发射核数。空 worker 安全退出；bind 后复用已准备入口，
+有效长度、路由、页表内容不进入 JIT key。最大 worker 预算在 prepare 查询并
+确定后进入实际计划 key，device 使用 constexpr；实际 blockDim 是运行时发射属性，
+不进入 key。host 不发射无任务核；bind 后复用已准备入口，
 热路径不拼接编译选项、不编译、不读取源码或磁盘。
+
+### Persistent blockDim 合同
+
+`launch_persistent(stream, task_blocks, ...device_args)` 统一使用
+`blockDim = min(max_workers, task_blocks)`。`task_blocks` 是需要覆盖的
+worker 索引上界（不含上界），不是任意元素数，也不能用设备 live count 的 host 估计替代。
+`task_blocks=0` 在准备入口后跳过发射；需要写空元数据的入口显式传 1。
+由 host 保证非空任务的入口删除 device 空闲核 return。设备 live 数据决定的空路由/无效 slot
+仍按其数值合同处理，不能用 host 容量假定 live 内容。
+
+- 循环映射 `job = block + ordinal * max_workers`：传总 job 数；不足预算时只发首波有工作核，
+  达到预算时保留全部核。循环步长仍是 constexpr，不改成 blockDim，也不允许随意减半核数。
+- 连续分片：传非空分片数，按原 `ceil(jobs/max_workers)` 分片宽度推导，不能直接传行数。
+- mixed kernel：按完整 AIC + 两 AIV 的组数发射，保留原组索引、事件、workspace pitch。
+- 目的地址/路由归属仅设备可知时，传已知安全上界或完整预算，不读回 Tensor 决定发射。
+- 跨任务读取 per-worker 数据必须只读本次生产的槽，或显式保证未发射槽已初始化。
+  Graph 仍以捕获时的容量决定 blockDim；replay 更新 live 数据，地址和 workspace 容量不变。
+
+| 入口 | task_blocks / 必要限制 |
+|---|---|
+| elementwise | RMS 行数；SwiGLU 的 `ceil(capacity/tile_rows)` |
+| W8A8 | quant 的行tile×K组×weight batch；GEMM 原实际流水的 tile 数，保留 tail-wave 计划 |
+| router | top-k/histogram/fragments 的非空连续分片数；compact 按专家；histogram 仅归约本次生产分片 |
+| mHC | stats 行tile或 fused 行×列tile；combine/post_combine 按行；其他state按行×列tile；mixed project按split×live row-group压紧发射，保留原逻辑group/ring地址 |
+| attention / projection | token 数 / 行tile×列tile×权重组数，mixed 以完整组为单位 |
+| MoE conversion / partition | 行容量×列tile；partition 为一个 metadata actor 加 route chunk 数 |
+| Engram / compressor / DSpark / page metadata | 各入口原循环的行、token×layer/branch、max(tokens,batches)、request group 数 |
+| FP8/MXFP4 decode/pack、prefill转换、CED copy、position | 原物理tile/行组数；scatter 按目的容量而非输入行数 |
+| quant_grouped_gemm / QLI score | 路由或CU内容决定实际任务；GMM保留预算，QLI使用rows×key_splits安全上界；QLI merge按rows |
+
+UB/L1/L0、GM allocation/offset、最大worker pitch、静态事件ID/生命周期和数值顺序均不变。
+删除公共层“固定预算等于发射核数”的隐含策略；组件调用必须显式声明任务槽数。
+先检查映射覆盖、空输出和跨kernel槽有效性，再编译、独立参考/changed-input Graph，最后普通msprof A/B。
 
 算子提供 `precompile_<component>(...稳定几何) -> ()` Torch 注册；无几何参数时可为
 无参函数，例如 CED 的 `launch.cpp`。该函数只 `.prepare()` 有限数据流变体或调用者指定的稳定几何，不做 device 运算、
@@ -106,3 +139,6 @@ ABI17 曾更换项目自有 QLI 的 Config/workspace；旧库测试使用匹配�
 
 组名、目录与物理设备沿全组件方案。不要修改其他组、common、根 CMake 或 builders。
 先报告可读性整改、实际编译数和数值/Graph，再做成对性能与 PMU 分析。
+
+
+构建、独立数值/Graph、编译复用与性能资格见[验收记录](../docs/native_refactor_validation.md#persistent-blockdim)。

@@ -60,29 +60,30 @@ void prepare_plan(const Plan &p, bool grouped, bool metadata) {
 } // namespace
 extern "C" void dsv41_router_launch(void *stream, const router::Sources &s, const Plan &p,
                                     float factor, bool grouped) {
+    const auto task_blocks = router_layout::task_blocks(p.rows, p.experts, p.topk, p.workers);
     if (!grouped) {
         entry(Stage::TopK, p)
-            .launch_persistent(stream, s.logits, s.bias, s.ids, s.weights, s.live, s.alternate,
+            .launch_persistent(stream, task_blocks, s.logits, s.bias, s.ids, s.weights, s.live, s.alternate,
                                s.images, s.dp_counts, factor, p.rows, p.dp_stride);
     } else if (local_plan(p, s.metadata != nullptr)) {
         auto local = p;
         local.workers = 1;
         entry(Stage::Local, local)
-            .launch_persistent(stream, s.logits, s.bias, s.ids, s.weights, s.live, s.alternate,
+            .launch_persistent(stream, 1, s.logits, s.bias, s.ids, s.weights, s.live, s.alternate,
                                s.images, s.dp_counts, s.histogram, s.ranks, s.counts, s.offsets,
                                s.order, s.metadata, factor, p.rows, p.dp_stride);
     } else {
         entry(Stage::Histogram, p)
-            .launch_persistent(stream, s.logits, s.bias, s.ids, s.weights, s.live, s.alternate,
+            .launch_persistent(stream, task_blocks, s.logits, s.bias, s.ids, s.weights, s.live, s.alternate,
                                s.images, s.dp_counts, s.histogram, s.ranks, factor, p.rows, p.dp_stride);
         auto buckets = p;
         buckets.dp_stride = 0;
         buckets.dp_int64 = false;
         entry(Stage::Fragments, buckets)
-            .launch_persistent(stream, s.ids, s.ranks, s.histogram, s.fragments, s.counts,
+            .launch_persistent(stream, task_blocks, s.ids, s.ranks, s.histogram, s.fragments, s.counts,
                                s.offsets, s.metadata, p.rows);
         entry(Stage::Compact, buckets)
-            .launch_persistent(stream, s.histogram, s.fragments, s.offsets, s.order, p.rows);
+            .launch_persistent(stream, p.experts, s.histogram, s.fragments, s.offsets, s.order, p.rows);
     }
 }
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {

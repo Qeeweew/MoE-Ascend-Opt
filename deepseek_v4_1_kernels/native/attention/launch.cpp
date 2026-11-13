@@ -62,10 +62,10 @@ extern "C" void dsv41_attention_launch(void *stream, const attention::Arguments 
     s.tokens = c.tokens;
     s.batch = c.batch;
     if (c.mode == int32_t(attention::Mode::Sparse))
-        entry(c).launch_persistent(stream, s);
+        entry(c).launch_persistent(stream, c.tokens, s);
     else
         entry(c).launch_persistent(
-            stream, attention::DirectSources{s.q, s.kv, s.table, s.cu, s.lengths, s.window,
+            stream, c.tokens, attention::DirectSources{s.q, s.kv, s.table, s.cu, s.lengths, s.window,
                                                     s.sinks, s.out, s.workspace, c.tokens, c.batch});
 }
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {

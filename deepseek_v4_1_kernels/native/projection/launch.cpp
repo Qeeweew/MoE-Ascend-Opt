@@ -44,7 +44,9 @@ native_jit::Kernel &entry(const Arguments &a, bool grouped, bool fp32, uint32_t 
 }
 } // namespace
 extern "C" void dsv41_projection_launch(void *stream, const Arguments &a, bool grouped, bool fp32) {
-    entry(a, grouped, fp32, a.cores).launch_persistent(stream, a.x, a.w, a.y, a.m);
+    const uint64_t jobs = uint64_t((a.m + a.tile_rows - 1) / a.tile_rows) *
+                          ((a.n + a.tile_columns - 1) / a.tile_columns) * a.groups;
+    entry(a, grouped, fp32, a.cores).launch_persistent(stream, jobs, a.x, a.w, a.y, a.m);
 }
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.def("precompile_projection(int rows, int k, int n, int groups, bool grouped, bool fp32, int "

@@ -2,6 +2,7 @@
 #include "actual_entry.h"
 #include "torch.h"
 #include <algorithm>
+#include <numeric>
 namespace {
 // A complete int32 DMA block selects the existing scalar metadata path.
 constexpr uint32_t kScalarMapRows = 32 / sizeof(int32_t);
@@ -34,15 +35,17 @@ extern "C" void dsv41_ced_metadata_launch(void *stream, uint8_t *cu, uint8_t *ro
                                           uint8_t *requests, uint8_t *tail_cu, uint8_t *live,
                                           uint32_t batch, uint32_t window, int64_t capacity) {
     metadata_entry(window, capacity)
-        .launch_persistent(stream, cu, row_map, requests, tail_cu, live, batch, capacity);
+        .launch_persistent(stream, 1, cu, row_map, requests, tail_cu, live, batch, capacity);
 }
 extern "C" void dsv41_ced_copy_launch(void *stream, uint32_t blocks, uint8_t *source,
                                       uint8_t *row_map, uint8_t *output, int64_t map_rows,
                                       int64_t source_rows, int64_t output_rows, int64_t row_bytes,
                                       uint32_t scatter, uint32_t fill_byte) {
+    const int64_t row_group = 32 / std::gcd<int64_t>(row_bytes, 32); // arch2201 DMA block
+    const int64_t owner_rows = scatter ? output_rows : map_rows;
     if (map_rows > 0 && (!scatter || output_rows > 0))
         copy_entry(row_bytes, scatter, fill_byte, blocks)
-            .launch_persistent(stream, source, row_map, output, map_rows, source_rows, output_rows);
+            .launch_persistent(stream, (owner_rows + row_group - 1) / row_group, source, row_map, output, map_rows, source_rows, output_rows);
 }
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.def("precompile_ced(str stage, int batch=0, int window=128, int capacity=0, int map_rows=0, "

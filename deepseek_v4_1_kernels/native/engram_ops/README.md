@@ -1,5 +1,12 @@
 # Engram hash / accepted commit / gate
 
+## Persistent blockDim 合同
+
+hash 按 rows×layers，commit 按 batch，gate 按 tokens×branches。
+最大 worker 预算保持 constexpr，实际 blockDim 不进入 JIT key。通用规则见
+[发射合同](../JIT_HOST_API.md#persistent-blockdim-合同)，本轮资格见
+[验收记录](../../docs/native_refactor_validation.md#persistent-blockdim)。
+
 Hash、commit latency/throughput、gate按实际绑定几何使用DeepJIT准备。
 CMake只构建host；device采用裸C API和直接地址，参数分类见下表。
 Vector gate无TPipe/TBuf，Scalar hash/commit只使用本入口的结果行arena。
