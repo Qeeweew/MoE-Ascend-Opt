@@ -241,6 +241,11 @@ def apply():
     @wraps(original_post_load)
     def post_load(model, *args, **kwargs):
         result = original_post_load(model, *args, **kwargs)
+        from sglang.srt.runtime_context import get_parallel
+
+        summary = get_parallel().tp_rank == 0 and logger.isEnabledFor(logging.INFO)
+        if not summary and not logger.isEnabledFor(logging.DEBUG):
+            return result
         totals, seen = Counter(), set()
         for name, tensor in (*model.named_parameters(), *model.named_buffers()):
             if tensor.device.type != "npu":
@@ -260,13 +265,21 @@ def apply():
                 else str(tensor.dtype)
             )
             totals[category] += storage.nbytes()
-        logger.info(
-            "W8A8 resident weights GiB by storage: %s; total=%.3f; allocated=%.3f reserved=%.3f",
-            {k: round(v / 2**30, 4) for k, v in totals.items()},
-            sum(totals.values()) / 2**30,
-            torch.npu.memory_allocated() / 2**30,
-            torch.npu.memory_reserved() / 2**30,
-        )
+        if summary:
+            logger.info(
+                "V4.1 NPU resident weights: %.2f GiB (MXFP4 experts %.2f GiB, INT8 dense %.2f GiB)",
+                sum(totals.values()) / 2**30,
+                totals["routed_mxfp4"] / 2**30,
+                totals["dense_int8"] / 2**30,
+            )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "W8A8 resident weights GiB by storage: %s; total=%.3f; allocated=%.3f reserved=%.3f",
+                {k: round(v / 2**30, 4) for k, v in totals.items()},
+                sum(totals.values()) / 2**30,
+                torch.npu.memory_allocated() / 2**30,
+                torch.npu.memory_reserved() / 2**30,
+            )
         return result
 
     DeepseekV4ForCausalLM.post_load_weights = post_load

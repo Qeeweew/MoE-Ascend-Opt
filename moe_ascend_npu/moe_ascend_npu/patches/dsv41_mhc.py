@@ -357,6 +357,6 @@ def apply():
     deepseek_v4_dspark.DeepseekV4ForCausalLMDSpark.forward = draft_head_forward
     kernel_mhc.hc_combine = head_collapse
     kernel_mhc.hc_broadcast = broadcast
-    logger.info(
+    logger.debug(
         "V4.1/910B: Ascend C mHC projection, FP32 Sinkhorn, tiled stats/post and combine/head installed"
     )

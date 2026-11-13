@@ -42,6 +42,7 @@
 - **NPU 守卫**：`apply_patches()` 内调用 `sglang.srt.utils.is_npu()`，非 NPU 进程直接返回，不打任何补丁。
 - **非 SGLang 进程零开销**：bootstrap 的 import wrapper 对普通 import 只多做一次 `depth==0` 的字典查找 `sglang.srt in sys.modules`；SGLang 永不 import 的进程（如 `pip`、测试脚本）完全无感知。触发后 wrapper 立即解包恢复原 `__import__`。
 - **op 命名空间隔离**：NPU kernel 注册到 `torch.ops.moe_ascend_npu.*`，与官方 `sgl_kernel_npu` 的 `npu` 命名空间完全分离，不冲突、可共存。
+- **日志归属**：各模块使用 `logging.getLogger(__name__)`，继承 SGLang 的级别、格式和 worker/rank 前缀，不安装独立 handler。INFO 保留加载与内存摘要；补丁安装、逐层加载和缓存窗口统计使用 DEBUG，排查时传 `--log-level debug`；回退与异常保留 WARNING/ERROR。CPU 独立使用时由调用方配置 logging。V4.1 流式加载进度条的计数与显示合同见[部署指南](../../docs/deepseek_v41.md#启动与配置)。
 
 ---
 

@@ -14,6 +14,7 @@ Features:
 Note: nanovllm_ext is required for this module to work.
 """
 
+import logging
 import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
@@ -33,7 +34,8 @@ try:
     from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 except ImportError:
     from sglang.srt.model_executor.cuda_graph_runner import get_is_capture_mode
-from sglang.srt.utils import is_npu, logger
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
@@ -150,7 +152,7 @@ def create_moe_offload_config(
             )
             quant_type = "q8_0"
 
-    logger.info(
+    logger.debug(
         f"[MoE Offload] Layer {layer_idx} will be offloaded to CPU "
         f"(Start Layer: {start_layer}, Quant Type: {quant_type})"
     )
@@ -192,7 +194,7 @@ def _get_or_create_global_callback_manager(stream_ptr: int, device_id: Optional[
 
         mgr = torch.classes.nanovllm.NpuCallbackManager(int(stream_ptr), device_id)
         _GLOBAL_CB_MANAGERS[key] = mgr
-        logger.info(
+        logger.debug(
             f"[MoE Offload] Created NpuCallbackManager. "
             f"device_id={device_id}, stream_ptr={stream_ptr}"
         )
@@ -266,7 +268,7 @@ class MoEOffloadFusedMoEMethod(FusedMoEMethodBase):
                 self.intermediate_size,
                 0,  # Int8 Quantization (Q8_0)
             )
-            logger.info(
+            logger.debug(
                 f"[MoE Offload] Created MoEInfer handle for layer {self.layer_idx}: "
                 f"experts={self.num_experts}, hidden_size={self.hidden_size}, "
                 f"intermediate_size={self.intermediate_size}, quant_type=Q8_0"
@@ -524,7 +526,7 @@ class MoEOffloadInt4FusedMoEMethod(FusedMoEMethodBase):
                 self.intermediate_size,
                 1,  # Int4 Quantization (Q4_0)
             )
-            logger.info(
+            logger.debug(
                 f"[MoE Offload] Created MoEInfer handle for layer {self.layer_idx}: "
                 f"experts={self.num_experts}, hidden_size={self.hidden_size}, "
                 f"intermediate_size={self.intermediate_size}, quant_type=Q4_0, "
@@ -631,7 +633,7 @@ class MoEOffloadInt4FusedMoEMethod(FusedMoEMethodBase):
             layer.w2_weight_scale.data.cpu(),
         )
 
-        logger.info(
+        logger.debug(
             f"[MoE Offload] Layer {self.layer_idx}: Stored pre-quantized int4 weights "
             f"in CPU memory (experts={self.num_experts})"
         )

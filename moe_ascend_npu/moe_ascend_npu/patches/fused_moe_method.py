@@ -52,7 +52,7 @@ def apply():
     except ModuleNotFoundError as exc:
         if exc.name != "sglang.srt.hardware_backend.npu.quantization.fused_moe_method_npu":
             raise
-        logger.info("Legacy fused WNA16 interface absent; retaining upstream WNA16 implementation")
+        logger.debug("Legacy fused WNA16 interface absent; retaining upstream WNA16 implementation")
         return
     from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
@@ -181,7 +181,7 @@ def apply():
     NPUW4A16Int4DynamicMoEMethod.apply_without_routing_weights = (
         apply_without_routing_weights
     )
-    logger.info(
+    logger.debug(
         "NPUW4A16Int4DynamicMoEMethod: patched process_weights_after_loading + apply "
         "+ apply_without_routing_weights (small_bs threshold=%d)",
         _SMALL_BS_THRESHOLD,

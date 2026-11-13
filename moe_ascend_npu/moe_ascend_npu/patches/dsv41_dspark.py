@@ -174,7 +174,7 @@ def _install_verify_epilogue(worker):
     )
     worker._verify_epilogue = worker._verify_executor.verify_epilogue = epilogue
     worker.model_runner.capture_tail_hooks.append(epilogue.capture_hook)
-    logger.info(
+    logger.debug(
         "V4.1 DSpark: capture accept, C1/C2 commit and draft KV injection in target Graph"
     )
 
@@ -274,6 +274,6 @@ def apply():
     ScheduleVerifyLensTopk.execute = classmethod(schedule)
     TargetVerifyExecutor.accept_and_finalize = accept
     DSparkWorkerV2.__init__ = worker_init
-    logger.info(
+    logger.debug(
         "V4.1 DSpark: Torch-NPU sampling/argmax, native budget scheduling and target-state commit"
     )

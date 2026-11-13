@@ -344,6 +344,6 @@ def apply():
     DSV41AttentionBackend.init_forward_metadata_in_graph = metadata_in_graph
     DSV41AttentionBackend.forward_low_ratio_sources = sources
     DSV41AttentionBackend.commit_after_verify = _commit
-    logger.info(
+    logger.debug(
         "V4.1/910B DSpark target verify: provisional C1/C2 and accepted-prefix commit"
     )

@@ -86,7 +86,7 @@ def compact_rope_storage(model):
         for name in ("_dsv41_cos", "_dsv41_sin"):
             if name in module._buffers:
                 delattr(module, name)
-    logger.info(
+    logger.debug(
         "V4.1 compact RoPE: %d shared frequency tables; released %.3f GiB full-table copies",
         len(seen),
         (before - torch.npu.memory_allocated()) / 2**30,
@@ -370,6 +370,6 @@ def apply():
     DeepseekV41Compressor.project = project
     DeepseekV4ForCausalLM.post_load_weights = post_load
     Dsv4NpuRoPE.apply_rotary_mul_inplace = staticmethod(rotary)
-    logger.info(
+    logger.debug(
         "V4.1/910B: BF16 Q/K preparation, checkpoint-layout wo_a, tail64 RoPE and FP32 compressor installed"
     )

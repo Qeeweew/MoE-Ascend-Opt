@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -14,14 +15,9 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 import torch
 
-try:
-    # Use SGLang's configured worker logger when running in the server.  The
-    # standard-library root logger is not configured in scheduler subprocesses.
-    from sglang.srt.utils import logger
-except ImportError:  # CPU-only policy tests do not require SGLang.
-    import logging
-
-    logger = logging.getLogger(__name__)
+# SGLang configures the root logger in each worker, including its rank prefix.
+# Keep this module independently usable without importing the serving runtime.
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -520,7 +516,7 @@ class ExpertCacheManager:
             self._control_us.append(
                 (time.perf_counter_ns() - control_begin) / 1e3
             )
-            logger.info(
+            logger.debug(
                 "[ExpertCache] step=%d active=%d window_hit=%.2f%% swaps=%d",
                 self.replay_steps, len(self.owner_slot), hit_rate * 100,
                 self.total_swaps,
@@ -547,7 +543,7 @@ class ExpertCacheManager:
         self.total_routes += window_total
         self.total_misses += window_miss
         hit_rate = 0.0 if window_total == 0 else 1.0 - window_miss / window_total
-        logger.info(
+        logger.debug(
             "[ExpertCache] step=%d active=%d window_hit=%.2f%% swaps=%d",
             self.replay_steps, len(self.owner_slot), hit_rate * 100, self.total_swaps,
         )
@@ -673,7 +669,7 @@ class ExpertCacheManager:
                 self._MAX_STEADY_INTERVAL_MULTIPLIER,
             )
             self._stable_no_swap_windows = 0
-            logger.info(
+            logger.debug(
                 "[ExpertCache] steady update interval backed off to %d steps",
                 self.config.update_interval * self._steady_interval_multiplier,
             )

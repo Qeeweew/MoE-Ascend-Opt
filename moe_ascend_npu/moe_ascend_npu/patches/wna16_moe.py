@@ -26,7 +26,7 @@ def apply():
     if not hasattr(compressed_tensors_wNa16_moe, "NPUW4A16Int4DynamicMoEMethod"):
         # New SGLang split projection kernels from the fused quant method.
         # The legacy whole-layer override is incompatible with that interface.
-        logger.info("WNA16 projection interface detected; retaining upstream WNA16 implementation")
+        logger.debug("WNA16 projection interface detected; retaining upstream WNA16 implementation")
         return
     from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_wNa16_moe import (
         NPUCompressedTensorsW4A16Int4DynamicMoE,
@@ -155,7 +155,7 @@ def apply():
 
     NPUCompressedTensorsW4A16Int4DynamicMoE.__init__ = init_replace
     NPUCompressedTensorsW4A16Int4DynamicMoE.create_weights = create_weights_replace
-    logger.info(
+    logger.debug(
         "NPUCompressedTensorsW4A16Int4DynamicMoE: patched __init__ + create_weights "
         "(w13_weight_packed/w2_weight_packed, params_dtype scales)"
     )

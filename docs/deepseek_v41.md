@@ -141,6 +141,19 @@ MOE_DSV41_NPU_PREFILL=0 ASCEND_RT_VISIBLE_DEVICES=0 \
 调整默认 Graph 桶。显式传 `--cuda-graph-bs-decode` 可自行设置桶。kernel 接口没有
 batch 上限。启动脚本默认启用 cache report，OpenAI usage 可报告 cached tokens。
 
+服务日志统一使用 Python 按模块命名的 logger，继承 SGLang 的 `--log-level`、时间格式、
+worker/rank 前缀和 `SGLANG_LOGGING_CONFIG_PATH`；补丁包不自行安装 handler 或修改全局级别。
+默认 INFO 保留 SGLang 的加载、KV 规划和 Graph 捕获信息，以及 rank 0 的 Engram 主机表、
+NPU 权重内存摘要。补丁安装、逐层 repack、checkpoint 读取耗时、内存分类和缓存更新窗口
+细节使用 DEBUG；异常与回退原因保留 WARNING/ERROR。排查时在启动命令末尾加
+`--log-level debug`。自定义 logging 配置须包含 `moe_ascend_npu` logger，或设置
+`disable_existing_loggers: false`，以保留补丁日志。
+
+流式 checkpoint 加载沿用 SGLang 的进度条格式，在全局 rank 0 分别显示
+`Loading V4.1 target weights` / `Loading V4.1 draft weights`。计数单位为 checkpoint tensor，
+包含权重和 scale，在消费方处理后推进，常规刷新间隔至少1秒；后台重定向时也保留加载进度。
+它表示输入遍历进度，Engram 异步复制收尾、post-load 和 Graph 捕获仍以上游阶段日志为准。
+
 脚本以前台进程运行；后台运行时自行指定日志位置，例如：
 
 ```bash

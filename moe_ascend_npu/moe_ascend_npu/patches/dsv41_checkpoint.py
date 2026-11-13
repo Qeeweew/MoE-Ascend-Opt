@@ -15,9 +15,11 @@ import re
 import struct
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import torch
+from tqdm.auto import tqdm
 
 logger = logging.getLogger(__name__)
 _EXPERT = re.compile(
@@ -31,8 +33,12 @@ _PARTS = tuple(
 
 
 class ExpertCheckpoint:
-    def __init__(self, directory, *, draft=False):
+    def __init__(self, directory, *, draft=False, bar_format=None):
         self.directory = Path(directory).resolve()
+        self.draft = draft
+        # The SGLang adapter supplies BAR_FORMAT; standalone readers use tqdm's
+        # default without importing SGLang (or installing its patches).
+        self.bar_format = bar_format
         self.index = json.loads(
             (self.directory / "model.safetensors.index.json").read_text()
         )["weight_map"]
@@ -112,9 +118,39 @@ class ExpertCheckpoint:
         return values
 
     def __iter__(self):
-        from safetensors import safe_open
-
         started = time.perf_counter()
+        enable_tqdm = (
+            not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+        )
+        role = "draft" if self.draft else "target"
+        with (
+            closing(self._iter_tensors()) as tensors,
+            tqdm(
+                total=len(self.groups) * len(_PARTS) + len(self.other),
+                desc=f"Loading V4.1 {role} weights",
+                unit="tensor",
+                disable=not enable_tqdm,
+                bar_format=self.bar_format,
+                position=tqdm._get_free_pos(),
+                mininterval=1.0,
+            ) as progress,
+        ):
+            for name, value in tensors:
+                yield name, value
+                # Count consumed tensors, including inline loading/repacking,
+                # rather than the bounded reader's asynchronous lookahead.
+                progress.update()
+                del value
+        logger.debug(
+            "V4.1 %s checkpoint input: %d experts, %.2fs (expert reads %.2fs)",
+            role,
+            len(self.groups),
+            time.perf_counter() - started,
+            self.read_seconds,
+        )
+
+    def _iter_tensors(self):
+        from safetensors import safe_open
 
         # Numerically ordered layers/experts, with all six pieces adjacent even
         # when the index is weights-first or splits scales across shards.
@@ -166,18 +202,13 @@ class ExpertCheckpoint:
                     value._sglang_runai_streamer_tensor = True
                 yield name, value
                 del value
-        logger.info(
-            "V4.1 checkpoint input: %d experts, %.2fs (expert reads %.2fs)",
-            len(self.groups),
-            time.perf_counter() - started,
-            self.read_seconds,
-        )
 
 
 def apply():
     from functools import wraps
 
     from sglang.srt.model_loader.loader import DefaultModelLoader
+    from sglang.srt.utils import BAR_FORMAT
 
     from moe_ascend_npu.patches.dsv41_weights import _is_v41
     from moe_ascend_npu.patches.mxfp4_offload import stream_experts_enabled
@@ -210,7 +241,7 @@ def apply():
                 "V4.1 streaming requires native indexed safetensors without prefix/MTP remapping"
             )
         draft = "DeepseekV4ForCausalLMDSpark" in getattr(config, "architectures", ())
-        reader = ExpertCheckpoint(folder, draft=draft)
+        reader = ExpertCheckpoint(folder, draft=draft, bar_format=BAR_FORMAT)
         if not self.counter_before_loading_weights:
             self.counter_before_loading_weights = time.perf_counter()
         return iter(reader)

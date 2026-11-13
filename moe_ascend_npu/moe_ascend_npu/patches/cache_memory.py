@@ -7,7 +7,9 @@ first touched.  The cache is also populated here with a deterministic uniform
 per-layer seed, so requests never pay the cost of filling an empty cache.
 """
 
-from sglang.srt.utils import logger
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 def apply():
@@ -43,4 +45,4 @@ def apply():
         return original_init_memory_pool(self, *args, **kwargs)
 
     setattr(ModelRunner, boundary, init_memory_pool)
-    logger.info("ModelRunner.%s: installed expert-cache HBM reservation", boundary)
+    logger.debug("ModelRunner.%s: installed expert-cache HBM reservation", boundary)

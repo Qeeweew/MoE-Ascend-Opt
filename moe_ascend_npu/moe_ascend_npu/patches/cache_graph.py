@@ -1,6 +1,8 @@
 """Drive expert-cache maintenance immediately before NPU graph replay."""
 
-from sglang.srt.utils import logger
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 def apply():
@@ -43,4 +45,4 @@ def apply():
         return original_npu_replay(self, forward_batch, *args, **kwargs)
 
     setattr(NPUGraphRunner, boundary, npu_replay)
-    logger.info("CUDA/NPU graph replay: installed expert-cache step hooks")
+    logger.debug("CUDA/NPU graph replay: installed expert-cache step hooks")

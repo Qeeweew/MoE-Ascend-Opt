@@ -823,4 +823,4 @@ def apply():
 
     create._dsv41_910b = True
     attention_registry.ATTENTION_BACKENDS["dsv4"] = create
-    logger.info("V4.1 910B BF16 attention / INT8 Indexer backend installed")
+    logger.debug("V4.1 910B BF16 attention / INT8 Indexer backend installed")

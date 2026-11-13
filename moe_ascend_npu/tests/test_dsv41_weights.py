@@ -7,10 +7,11 @@ NPU: set MOE_DSV41_TEST_NPU=1 MOE_DSV41_910B=1 and a physical device mapping.
 import importlib.util
 import json
 import os
-from pathlib import Path
-import unittest
 import tempfile
 import time
+import unittest
+from pathlib import Path
+from threading import Event, enumerate as threads
 from unittest.mock import patch
 
 import torch
@@ -86,6 +87,129 @@ class StreamingWeightsTest(unittest.TestCase):
             (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
             self.assertEqual(set(ExpertCheckpoint(root).groups), {"layers.0.ffn.experts.0"})
             self.assertEqual(set(ExpertCheckpoint(root, draft=True).groups), {"mtp.0.ffn.experts.0"})
+
+
+class CheckpointProgressTest(unittest.TestCase):
+    def setUp(self):
+        from safetensors.torch import save_file
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        shards = [{}, {}]
+        self.expected = {}
+        for prefix in ("layers.0.ffn.experts.0", "layers.0.ffn.experts.1",
+                       "mtp.0.ffn.experts.0"):
+            for projection in ("w1", "w3", "w2"):
+                for shard, kind in enumerate(("weight", "scale")):
+                    name = f"{prefix}.{projection}.{kind}"
+                    value = torch.full((2, 4), len(self.expected), dtype=torch.uint8)
+                    shards[shard][name] = self.expected[name] = value
+        for name in ("norm.weight", "layers.0.engram.embed.weight", "mtp.0.norm.weight"):
+            shards[0][name] = self.expected[name] = torch.ones(8, dtype=torch.uint8)
+        index = {}
+        for shard, tensors in enumerate(shards):
+            filename = f"shard{shard}.safetensors"
+            save_file(tensors, self.root / filename)
+            index.update({name: filename for name in tensors})
+        (self.root / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": index})
+        )
+
+    def assert_reader_joined(self):
+        self.assertFalse(any(t.name.startswith("dsv41-input") for t in threads()))
+
+    def test_progress_counts_selected_tensors_after_consumption(self):
+        from moe_ascend_npu.patches.dsv41_checkpoint import ExpertCheckpoint
+
+        for draft in (False, True):
+            with (
+                self.subTest(draft=draft),
+                patch("moe_ascend_npu.patches.dsv41_checkpoint.tqdm") as bar,
+                patch.object(torch.distributed, "is_initialized", return_value=False),
+            ):
+                reader = ExpertCheckpoint(self.root, draft=draft, bar_format="sglang-format")
+                progress = bar.return_value.__enter__.return_value
+                expected = {name: tensor for name, tensor in self.expected.items()
+                            if name.startswith("mtp.") == draft}
+                loaded = set()
+                for name, tensor in reader:
+                    self.assertEqual(progress.update.call_count, len(loaded))
+                    torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
+                    loaded.add(name)
+                self.assertEqual(loaded, set(expected))
+                self.assertEqual(progress.update.call_count, len(expected))
+                self.assertEqual(bar.call_args.kwargs["total"], len(expected))
+                self.assertEqual(bar.call_args.kwargs["desc"],
+                                 f"Loading V4.1 {'draft' if draft else 'target'} weights")
+                self.assertEqual(bar.call_args.kwargs["unit"], "tensor")
+                self.assertEqual(bar.call_args.kwargs["bar_format"], "sglang-format")
+                bar.return_value.__exit__.assert_called_once()
+                self.assert_reader_joined()
+
+    def test_early_close_closes_progress_and_joins_lookahead(self):
+        from moe_ascend_npu.patches.dsv41_checkpoint import ExpertCheckpoint
+
+        reader = ExpertCheckpoint(self.root)
+        read_expert = reader._read_expert
+        lookahead_ready = Event()
+
+        def read(prefix):
+            values = read_expert(prefix)
+            if prefix.endswith(".1"):
+                lookahead_ready.set()
+            return values
+
+        with (
+            patch("moe_ascend_npu.patches.dsv41_checkpoint.tqdm") as bar,
+            patch.object(reader, "_read_expert", side_effect=read),
+        ):
+            source = iter(reader)
+            try:
+                next(source)
+                self.assertTrue(lookahead_ready.wait(5))
+            finally:
+                source.close()
+            bar.return_value.__enter__.return_value.update.assert_not_called()
+            bar.return_value.__exit__.assert_called_once()
+            self.assert_reader_joined()
+
+    def test_read_error_closes_progress_and_joins_reader(self):
+        from moe_ascend_npu.patches.dsv41_checkpoint import ExpertCheckpoint
+
+        reader = ExpertCheckpoint(self.root)
+        read_expert = reader._read_expert
+
+        def read(prefix):
+            if prefix.endswith(".1"):
+                raise OSError("checkpoint read failed")
+            return read_expert(prefix)
+
+        with (
+            patch("moe_ascend_npu.patches.dsv41_checkpoint.tqdm") as bar,
+            patch.object(reader, "_read_expert", side_effect=read),
+        ):
+            with self.assertRaisesRegex(OSError, "checkpoint read failed"):
+                list(reader)
+            self.assertEqual(bar.return_value.__enter__.return_value.update.call_count, 6)
+            bar.return_value.__exit__.assert_called_once()
+            self.assertIs(bar.return_value.__exit__.call_args.args[0], OSError)
+            self.assert_reader_joined()
+
+    def test_progress_visible_only_without_distribution_or_on_global_rank_zero(self):
+        from moe_ascend_npu.patches.dsv41_checkpoint import ExpertCheckpoint
+
+        for initialized, rank in ((False, 0), (True, 0), (True, 1)):
+            with (
+                self.subTest(initialized=initialized, rank=rank),
+                patch("moe_ascend_npu.patches.dsv41_checkpoint.tqdm") as bar,
+                patch.object(torch.distributed, "is_initialized", return_value=initialized),
+                patch.object(torch.distributed, "get_rank", return_value=rank) as get_rank,
+            ):
+                list(ExpertCheckpoint(self.root))
+                self.assertEqual(bar.call_args.kwargs["disable"], initialized and rank != 0)
+                if not initialized:
+                    get_rank.assert_not_called()
 
 
 @unittest.skipUnless(importlib.util.find_spec("acl"), "requires the CANN Python runtime for SGLang imports")

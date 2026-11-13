@@ -283,7 +283,7 @@ def load_draft_weights(model, weights):
     from moe_ascend_npu.patches.dsv41_projection import compact_rope_storage
 
     compact_rope_storage(model)
-    logger.info(
+    logger.debug(
         "Loaded %d native V4.1 DSpark parameters, 3 stages, E128/top3", len(loaded)
     )
 
@@ -448,6 +448,6 @@ def apply():
     cls.write_target_hidden_kv = inject
     attn.__init__ = attention_init
     attn.forward = forward
-    logger.info(
+    logger.debug(
         "V4.1 DSpark native mtp loader and BF16 noncausal draft backend installed"
     )

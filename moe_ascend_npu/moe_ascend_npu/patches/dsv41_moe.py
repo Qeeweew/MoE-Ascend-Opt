@@ -214,6 +214,6 @@ def apply():
 
     forward._dsv41_cpu_overlap = True
     DeepseekV2MoE.forward = forward
-    logger.info(
+    logger.debug(
         "DeepseekV2MoE.forward: V4.1 packed CPU MoE overlaps NPU shared experts"
     )

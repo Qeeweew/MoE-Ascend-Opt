@@ -95,8 +95,15 @@ def _embedding_init(self, num_embeddings, dim, layer_id):
     )
     self.weight.weight_loader = self._load_rows
     self.scale.weight_loader = self._load_rows
-    logger.info(
-        "V4.1 layer %d Engram: %.3f GiB compressed host table, layout=%s, rank=%d/%d, inodes=%s",
+    if parallel.tp_rank == 0:
+        logger.info(
+            "V4.1 Engram layer %d: %.2f GiB compressed %s host table",
+            layer_id,
+            num_embeddings * 264 / 2**30,
+            self.host_table.layout,
+        )
+    logger.debug(
+        "V4.1 Engram layer %d: %.3f GiB, layout=%s, rank=%d/%d, inodes=%s",
         layer_id,
         num_embeddings * 264 / 2**30,
         self.host_table.layout, parallel.tp_rank, self.tp_size, self.host_table.inodes,
@@ -284,6 +291,6 @@ def apply():
         )
 
     module.engram_gate = gate
-    logger.info(
+    logger.debug(
         "V4.1 Engram: compressed host lookup + native hash/history/gate enabled"
     )

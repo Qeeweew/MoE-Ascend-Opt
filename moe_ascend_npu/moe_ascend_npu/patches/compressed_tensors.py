@@ -25,7 +25,7 @@ def apply():
     from moe_ascend_npu.layers.wna16 import NPUCompressedTensorsW4A16
 
     if not is_npu():
-        logger.info("compressed_tensors: not NPU, skipping Linear scheme patch")
+        logger.debug("compressed_tensors: not NPU, skipping Linear scheme patch")
         return
 
     orig = CompressedTensorsConfig._get_scheme_from_parts
@@ -36,7 +36,7 @@ def apply():
             and self.quant_format == CompressionFormat.pack_quantized.value
             and weight_quant.num_bits in WNA16_SUPPORTED_BITS
         ):
-            logger.info_once("Using NPUCompressedTensorsW4A16 (Linear)")
+            logger.debug("Using NPUCompressedTensorsW4A16 (Linear)")
             return NPUCompressedTensorsW4A16(
                 num_bits=weight_quant.num_bits,
                 strategy=weight_quant.strategy,
@@ -47,4 +47,4 @@ def apply():
         return orig(self, weight_quant, input_quant)
 
     CompressedTensorsConfig._get_scheme_from_parts = _get_scheme_from_parts
-    logger.info("compressed_tensors: routed NPU W4A16 Linear -> NPUCompressedTensorsW4A16")
+    logger.debug("compressed_tensors: routed NPU W4A16 Linear -> NPUCompressedTensorsW4A16")

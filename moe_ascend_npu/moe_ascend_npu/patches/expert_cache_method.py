@@ -158,7 +158,7 @@ class ExpertCacheFusedMoEMethod(MoEOffloadInt4FusedMoEMethod):
         ):
             if hasattr(layer, name):
                 delattr(layer, name)
-        logger.info("[ExpertCache] registered layer %d (%d experts)", self.layer_idx, self.num_experts)
+        logger.debug("[ExpertCache] registered layer %d (%d experts)", self.layer_idx, self.num_experts)
 
     def apply(self, layer, dispatch_output):
         from sglang.srt.layers.dp_attention import get_is_extend_in_batch

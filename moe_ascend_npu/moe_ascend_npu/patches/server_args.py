@@ -90,4 +90,4 @@ def apply():
         return server_args
 
     ServerArgs.from_cli_args = classmethod(_from_cli_args)
-    logger.info("server_args: added --enable-moe-offload CLI args")
+    logger.debug("server_args: added --enable-moe-offload CLI args")

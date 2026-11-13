@@ -274,7 +274,7 @@ class MXFP4OffloadMethod(FusedMoEMethodBase):
                 tile_rows=int(os.environ.get("DSV41_NPU_PREFILL_TILE_ROWS", "1024")),
                 slots=int(os.environ.get("DSV41_NPU_PREFILL_TRANSFER_SLOTS", "8")),
             )
-        logger.info(
+        logger.debug(
             "CPU MXFP4 layer %s: repacked %d experts, NUMA TP=%d, workers/node=%d, %.2f s; streaming=%s, packed=%d bytes, input peak=%d bytes",
             getattr(layer, "layer_id", "?"),
             self.e,

@@ -90,4 +90,4 @@ def apply():
 
     mm.rms_sumsq_serial = rms_sumsq_serial
     mm.rms_apply_serial = rms_apply_serial
-    logger.info("minimax_m2: removed is_cuda assertions from rms_sumsq/rms_apply_serial")
+    logger.debug("minimax_m2: removed is_cuda assertions from rms_sumsq/rms_apply_serial")

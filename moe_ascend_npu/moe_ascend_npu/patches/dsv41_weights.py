@@ -111,7 +111,7 @@ def prepare_weights(
         raise ValueError(
             "incomplete V4.1 FP8 checkpoint pairs: " + ", ".join(missing[:8])
         )
-    logger.info("V4.1/910B decoded %d FP8 dense/shared checkpoint matrices to BF16 loading buffers", converted)
+    logger.debug("V4.1/910B decoded %d FP8 dense/shared checkpoint matrices to BF16 loading buffers", converted)
 
 
 def apply() -> None:
@@ -179,7 +179,7 @@ def apply() -> None:
     from moe_ascend_npu.patches import dsv41_w8a8
 
     dsv41_w8a8.apply()
-    logger.info(
+    logger.debug(
         "V4.1/910B: BF16 checkpoint decoding; G256 W8A8 target=%s draft=%s shared=%s",
         dsv41_w8a8.enabled(),
         dsv41_w8a8.enabled() and os.environ.get("MOE_DSV41_DRAFT_W8A8", "1") == "1",

@@ -139,4 +139,4 @@ def apply():
             return result
 
     FusedMoE.__init__ = _init
-    logger.info("FusedMoE.__init__: wired MoE CPU offload interception")
+    logger.debug("FusedMoE.__init__: wired MoE CPU offload interception")

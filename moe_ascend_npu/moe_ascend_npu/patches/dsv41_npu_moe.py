@@ -320,13 +320,6 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
             self.loaded[expert_id] = [True] * 6
             self.pending.clear()
             self.pending_expert = None
-            if self.rank == 0 and (expert_id + 1) % 128 == 0:
-                logger.info(
-                    "Resident MXFP4 checkpoint: layer %d, experts %d/%d loaded",
-                    self.layer.layer_id,
-                    expert_id + 1,
-                    self.e,
-                )
         return True
 
     def process_weights_after_loading(self, layer):
@@ -343,7 +336,7 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
             limit=self.limit,
             activation_op=activation(self.i),
         )
-        logger.info(
+        logger.debug(
             "Resident Ascend C MXFP4 layer %s: rank %d/%d, %d experts, H%d/J%d, %.3f GiB compressed NPU weights (%s scales)",
             layer.layer_id,
             self.rank,

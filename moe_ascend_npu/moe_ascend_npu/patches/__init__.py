@@ -28,7 +28,7 @@ def apply_patches():
     from sglang.srt.utils import is_npu
 
     if not is_npu():
-        logger.info("moe_ascend_npu: not on NPU, skipping patches.")
+        logger.debug("moe_ascend_npu: not on NPU, skipping patches.")
         return
 
     # Import lazily so importing this package never pulls in SGLang.
@@ -43,7 +43,7 @@ def apply_patches():
         wna16_moe,
     )
 
-    logger.info("moe_ascend_npu: applying SGLang monkey patches...")
+    logger.debug("moe_ascend_npu: applying SGLang monkey patches...")
     server_args.apply()
     moe_layer.apply()
     cache_memory.apply()
@@ -76,7 +76,7 @@ def apply_patches():
         if os.environ.get("MOE_DSV41_NPU_EXPERTS") == "1":
             from moe_ascend_npu.patches import dsv41_npu_moe
             dsv41_npu_moe.apply()
-    logger.info("moe_ascend_npu: all SGLang monkey patches applied.")
+    logger.debug("moe_ascend_npu: all SGLang monkey patches applied.")
 
 
 __all__ = ["apply_patches"]

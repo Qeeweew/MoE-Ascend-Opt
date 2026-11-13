@@ -344,7 +344,7 @@ def apply():
     req_module.DSV4NPUDecodeReqToTokenPool = DSV41NPUDecodeReqToTokenPool
     _patch_planner()
     _patch_radix_components()
-    logger.info("V4.1 KV pools: BF16 PA_ND + INT8/FP16 Indexer, common SWA allocator")
+    logger.debug("V4.1 KV pools: BF16 PA_ND + INT8/FP16 Indexer, common SWA allocator")
 
 
 def _patch_radix_components():

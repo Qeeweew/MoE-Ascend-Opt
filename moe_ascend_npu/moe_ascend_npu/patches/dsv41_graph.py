@@ -104,4 +104,4 @@ def apply():
 
     execute._dsv41_dspark_refresh = True
     NPUGraphRunner.execute = execute
-    logger.info("V4.1 DSpark: refresh complete NPU Graph batch buffers on replay")
+    logger.debug("V4.1 DSpark: refresh complete NPU Graph batch buffers on replay")
