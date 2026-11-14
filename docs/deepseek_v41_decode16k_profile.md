@@ -1,5 +1,7 @@
 # DeepSeek V4.1：16K 上下文、八卡 decode profiling
 
+当前构建的完整新采样见[2026-11-14 W8A16 DP8/EP8重测报告](deepseek_v41_decode16k_profile_20261113.md)。本页保留2026-11-06的构建身份与历史结果，不用于当前性能结论。
+
 2026-11-06，`scripts/serve_dsv41_8npu.sh`，物理 NPU0–7、8×910B3、
 Kunpeng CPU，CANN 9.1、Torch 2.10 / torch-npu 2.10.0.post6、SGLang 0.5.22。
 仓库基线 `34673cb`，native 不可变版本 `e38703ce8f4e3472b5e5e9ca922247e3d1e475a5004df61057adecc3df6ddb1d`。

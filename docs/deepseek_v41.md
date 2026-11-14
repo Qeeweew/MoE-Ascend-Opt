@@ -54,6 +54,8 @@ target/draft Graph1..8、16个短请求、八路4096-token prefill及3840-token�
 2026-11-14的W8A16接入已完成INT8/raw-scale repack及12项独立接入数值/改变输入Graph
 检查，并重新通过上述DP8/EP8短请求、4096-token prefill、前缀重放和Graph1..8冒烟。
 该回归检查有限生成与接入正确性，不构成质量或端到端性能提升结论。
+16K输入、DP8/EP8、batch1–64的forward延迟、算子占比和物理HBM重测见
+[当前decode profiling](deepseek_v41_decode16k_profile_20261113.md)。
 
 ## 安装与构建
 

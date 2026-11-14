@@ -9,7 +9,8 @@ profiler trace、调试转储、优化过程记录和逐次实验日志放在本
 | Attention DP8/TP1（兼容DP4/TP2）+ MoE EP8、DSpark、共享 Engram | [八卡部署与验收](deepseek_v41_dp8_tp8.md) |
 | 2026-11-11重新测量DP4/TP2与DP8：相同32K chunk、MoE-SP、prefill与单轮draft+target延迟 | [当前拓扑对照](deepseek_v41_dp4_dp8_retest.md) |
 | 2026-11-05旧构建/16K chunk下DP4与DP8的decode吞吐和prefill | [历史拓扑对照](deepseek_v41_dp4_dp8_performance.md) |
-| 16K输入、batch1–64的target/draft延迟、算子瓶颈与准入边界 | [八卡decode profiling](deepseek_v41_decode16k_profile.md) |
+| 2026-11-14 W8A16重测：16K输入、DP8/EP8 batch1–64的target/draft延迟、算子占比与物理HBM | [当前八卡decode profiling](deepseek_v41_decode16k_profile_20261113.md) |
+| 2026-11-06旧构建：16K decode profiling与当时的准入边界 | [历史八卡decode profiling](deepseek_v41_decode16k_profile.md) |
 | 框架与纯Ascend C算子优化、累计收益、roofline/PMU及单算子prefill验收 | [Decode优化实施](deepseek_v41_decode_optimization.md) |
 | DP8/EP8 grouped GEMM 阶段复用、本地路由缩容、CUDA/DeepEP 对照与显存实测 | [MoE 显存优化](design/deepseek_v41_ep8_moe_memory.md) |
 | DSpark开关、decode延迟与CPU MoE带宽实测 | [Decode对照](deepseek_v41_decode_performance.md) |

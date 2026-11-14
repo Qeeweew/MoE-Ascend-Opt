@@ -442,4 +442,6 @@ DP8/EP8真实checkpoint服务冒烟：target/draft Graph1..8，16个短请求、
 prefill与3840-token前缀命中重放，输出logprob均有限。默认native构建已包含w8a16。
 加载完成后的两步forward设备trace在8张卡均观测到`w8a16_kernel`，
 未出现旧`w8a8` GEMM或其激活量化任务；此采样仅核对执行身份，不作延迟对比。
-原始结果位于忽略目录`runs/w8a16-integration-20261114/`；未重新测量全模型性能或质量。
+原始接入结果位于忽略目录`runs/w8a16-integration-20261114/`。16K输入、DP8/EP8、
+batch1–64的forward延迟/算子占比/HBM重测见[当前profiling](../../docs/deepseek_v41_decode16k_profile_20261113.md)；
+任务质量仍未验收。
