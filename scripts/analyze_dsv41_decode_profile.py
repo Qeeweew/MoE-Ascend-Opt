@@ -29,17 +29,19 @@ def family(kind):
     # Check quantization first: it shares the w8a8 prefix with GEMM.
     if "w8a8" in kind:
         return "dense_shared_w8a8_gemm"
+    if "w8a16" in kind:
+        return "dense_shared_w8a16_gemm"
     if "draft_page_metadata" in kind:
         return "page_metadata"
     if any(k in kind for k in ("route_", "router_kernel", "swiglu", "Swiglu")):
         return "moe_routing_activation"
-    if any(k in kind for k in ("sparse_mla", "swa_mla", "draft_swa", "qli_kernel", "attention_kernel")):
+    if any(k in kind for k in ("sparse_mla", "swa_mla", "draft_swa", "qli_kernel", "qli_score", "qli_rank_merge", "attention_kernel")):
         return "attention_indexer"
     if "engram" in kind:
         return "engram"
     if "mhc_" in kind:
         return "mhc"
-    if kind in ("MatMulV2", "dense_projection"):
+    if kind in ("MatMulV2", "dense_projection") or "projection_kernel" in kind:
         return "other_dense_matmul"
     if any(k in kind for k in ("ArgMax", "_fused_correct_drafts", "_finalize_accept_lens")):
         return "sampling_acceptance"
@@ -59,6 +61,7 @@ def union_us(rows):
 
 def summarize_tasks(rows, steps):
     kinds, families = defaultdict(list), defaultdict(list)
+    total_us = sum(r["duration"] for r in rows)
     for row in rows:
         kinds[row["Type"]].append(row)
         families[family(row["Type"])].append(row)
@@ -67,6 +70,7 @@ def summarize_tasks(rows, steps):
         return dict(
             calls=len(values), calls_per_step=len(values) / steps,
             sum_ms_per_step=sum(v["duration"] for v in values) / steps / 1000,
+            task_time_share_pct=100 * sum(v["duration"] for v in values) / total_us if total_us else 0,
             mean_us=statistics.fmean(v["duration"] for v in values),
             duration_us=distribution(v["duration"] for v in values),
         )
@@ -74,7 +78,7 @@ def summarize_tasks(rows, steps):
     top = []
     for kind, values in sorted(kinds.items(), key=lambda kv: sum(r["duration"] for r in kv[1]), reverse=True):
         metrics = {}
-        for name in ("aic_mac_ratio", "aic_scalar_ratio", "aic_mte2_ratio", "aiv_vec_ratio", "aiv_scalar_ratio", "aiv_mte2_ratio", "cube_utilization(%)"):
+        for name in ("aic_mac_ratio", "aic_scalar_ratio", "aic_mte1_ratio", "aic_mte2_ratio", "aic_fixpipe_ratio", "aiv_vec_ratio", "aiv_scalar_ratio", "aiv_mte2_ratio", "aiv_mte3_ratio", "cube_utilization(%)"):
             pairs = [(float(r[name]), r["duration"]) for r in values if r.get(name) not in (None, "", "N/A")]
             if pairs:
                 metrics[name] = sum(v * w for v, w in pairs) / sum(w for _, w in pairs)
@@ -82,7 +86,7 @@ def summarize_tasks(rows, steps):
     return dict(families={k: group(v) for k, v in families.items()}, kernels=top)
 
 
-def summarize_trace(path):
+def summarize_trace(path, *, skip_steps=0):
     with path.open() as source:
         rows = list(csv.DictReader(source))
     for r in rows:
@@ -138,6 +142,24 @@ def summarize_trace(path):
         by_id = defaultdict(list)
         for run in runs:
             by_id[run["model_id"]].append(run)
+    # Validate the complete capture before trimming profiler startup steps.
+    total_routed = sum("quant_grouped_gemm" in r["Type"] for r in rows)
+    assigned_routed = sum(r["routed_gemms"] for r in runs)
+    assert assigned_routed == total_routed, ("native GEMM graph coverage", path, assigned_routed, total_routed)
+    prefix_routed = sum("quant_grouped_gemm" in r["Type"] for r in discarded_prefix)
+    assert assigned_routed + prefix_routed == raw_routed
+    metadata_total = sum("draft_page_metadata" in r["Type"] for r in rows)
+    metadata_assigned = sum("draft_page_metadata" in r["Type"] for run in runs for r in run["tasks"])
+    assert metadata_assigned == metadata_total, ("native metadata graph coverage", path, metadata_assigned, metadata_total)
+    captured_steps = len(by_id[models[1]])
+    assert 0 <= skip_steps < captured_steps, (skip_steps, captured_steps)
+    if skip_steps:
+        begin = by_id[models[1]][skip_steps]["start"]
+        rows = [r for r in rows if r["start"] >= begin]
+        runs = [r for r in runs if r["start"] >= begin]
+        by_id = defaultdict(list)
+        for run in runs:
+            by_id[run["model_id"]].append(run)
     graphs = {}
     for model, values in by_id.items():
         tasks = [r for run in values for r in run["tasks"]]
@@ -149,14 +171,6 @@ def summarize_trace(path):
             routed_gemms_per_run=[r["routed_gemms"] for r in values],
             **summarize_tasks(tasks, len(values)),
         )
-    total_routed = sum("quant_grouped_gemm" in r["Type"] for r in rows)
-    assigned_routed = sum(r["routed_gemms"] for r in runs)
-    assert assigned_routed == total_routed, ("native GEMM graph coverage", path, assigned_routed, total_routed)
-    prefix_routed = sum("quant_grouped_gemm" in r["Type"] for r in discarded_prefix)
-    assert assigned_routed + prefix_routed == raw_routed
-    metadata_total = sum("draft_page_metadata" in r["Type"] for r in rows)
-    metadata_assigned = sum("draft_page_metadata" in r["Type"] for run in runs for r in run["tasks"])
-    assert metadata_assigned == metadata_total, ("native metadata graph coverage", path, metadata_assigned, metadata_total)
     draft_runs = by_id[models[1]]
     target_runs = by_id[models[0]]
     assert len(draft_runs) == len(target_runs), (path, len(draft_runs), len(target_runs))
@@ -188,6 +202,7 @@ def summarize_trace(path):
             ]
     return dict(
         device_id=int(rows[0]["Device_id"]), source=str(path), steps=len(target_runs),
+        captured_steps=captured_steps, skipped_profile_steps=skip_steps,
         graph_sum_ms=distribution(combined),
         graph_sum_samples_ms=combined,
         cycle_ms=distribution((b["start"] - a["start"]) / 1000 for a, b in zip(draft_runs, draft_runs[1:])),
@@ -200,7 +215,7 @@ def summarize_trace(path):
     )
 
 
-def summarize_events(info, concurrency, input_tokens, *, skip_tokens=16, rid_to_rank=None):
+def summarize_events(info, concurrency, input_tokens, *, skip_tokens=16, max_context_growth=None, rid_to_rank=None):
     """Pair the same scheduler forward across all active DP ranks.
 
     Require the expected local batch and all per-request prefixes past startup;
@@ -232,6 +247,7 @@ def summarize_events(info, concurrency, input_tokens, *, skip_tokens=16, rid_to_
         rows = state["dspark_info_record"]["records"]
         kept = [r for r in rows if r["bs"] == count and len(r.get("reqs", [])) == count
                 and all(q["prefix_len"] >= input_tokens + skip_tokens for q in r["reqs"])
+                and (max_context_growth is None or all(q["prefix_len"] <= input_tokens + max_context_growth for q in r["reqs"]))
                 and all(r.get(k) is not None for k in ("draft_gpu_ms", "target_verify_gpu_ms", "step_gpu_ms"))]
         rank_rows[rank] = {r["forward_ct"]: r for r in kept}
     common = sorted(set.intersection(*(set(v) for v in rank_rows.values())))
@@ -260,17 +276,22 @@ def main():
     parser.add_argument("root", type=Path)
     parser.add_argument("--concurrency", type=int, nargs="+", help="Analyze only these completed batch sizes")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--skip-tokens", type=int, default=16)
+    parser.add_argument("--max-context-growth", type=int)
+    parser.add_argument("--skip-profile-steps", type=int, default=0)
     args = parser.parse_args()
     report = {}
     for case in sorted(args.root.glob("c*.r*")):
         if args.concurrency and int(case.name.split(".")[0][1:]) not in args.concurrency:
             continue
         workload = json.loads((case / "workload.json").read_text())
-        ranks = [summarize_trace(p) for p in sorted(case.rglob("kernel_details.csv"))]
+        ranks = [summarize_trace(p, skip_steps=args.skip_profile_steps) for p in sorted(case.rglob("kernel_details.csv"))]
         events_only = workload.get("events_only", False)
         assert len(ranks) == (0 if events_only else 8), (case, len(ranks))
         if not events_only:
-            assert all(r["steps"] == workload["requested_profile"]["num_steps"] for r in ranks), (case, [r["steps"] for r in ranks])
+            assert all(r["captured_steps"] == workload["requested_profile"]["num_steps"] for r in ranks), (case, [r["captured_steps"] for r in ranks])
+            assert all(r["graphs"]["target_verify"]["routed_gemms_per_run"] == [80] * r["steps"]
+                       and r["graphs"]["draft"]["routed_gemms_per_run"] == [6] * r["steps"] for r in ranks), (case, "incomplete model graphs")
         item = dict(concurrency=workload["concurrency"], ranks=sorted(ranks, key=lambda r: r["device_id"]))
         if ranks:
             item["graph_sum_per_step_rank_max_ms"] = distribution(
@@ -280,7 +301,7 @@ def main():
         assert event_path.exists() or not events_only, "events-only capture requires device event records"
         if event_path.exists():
             rid_to_rank = {r["response"]["meta_info"]["id"]: r["response"]["meta_info"]["dp_rank"] for r in workload["requests"]}
-            item["unprofiled_events"] = summarize_events(json.loads(event_path.read_text()), workload["concurrency"], workload["input_tokens"], rid_to_rank=rid_to_rank)
+            item["unprofiled_events"] = summarize_events(json.loads(event_path.read_text()), workload["concurrency"], workload["input_tokens"], rid_to_rank=rid_to_rank, skip_tokens=args.skip_tokens, max_context_growth=args.max_context_growth)
         report[case.name] = item
         print(case.name, "trace graph sum mean ms", [round(r["graph_sum_ms"]["mean"], 3) for r in item["ranks"]], flush=True)
     args.output.parent.mkdir(parents=True, exist_ok=True)

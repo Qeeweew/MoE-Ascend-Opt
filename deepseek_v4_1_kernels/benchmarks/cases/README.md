@@ -45,3 +45,5 @@ DSV41_NATIVE_DIR=/absolute/versions/<release> DSV41_JIT_CACHE_DIR=/absolute/task
 改变输入/路由/长度后的 Graph 数值资格仍由对应算子测试负责。
 历史 34 个 Event/Graph/msprof-op 驱动已删除；源码与原始结果身份保存在
 `runs/native_conventions_20261108/`，不作为当前可执行接口。
+
+`decode_references:create`提供固定输出的24MiB热Add与4096³ BF16/FP16矩阵经验参考；仅用于同卡GM前端/计算诊断，不作为物理HBM或硬件理论屋顶。
