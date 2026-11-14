@@ -109,9 +109,7 @@ def test_no_sync_uses_proven_global_bound_or_sufficient_arena(budget, capacity, 
     plan = SimpleNamespace(
         ids=torch.zeros((5, 6), dtype=torch.int32), metadata=metadata
     )
-    method.routes = SimpleNamespace(
-        partition=Mock(return_value=plan), gather=Mock(), combine=Mock()
-    )
+    method.routes = SimpleNamespace(gather=Mock(), combine=Mock())
     method.local_experts = Mock()
     arena = moe.ExpertScratch(torch.device("cpu"), 8, 4)
     with (
@@ -123,7 +121,11 @@ def test_no_sync_uses_proven_global_bound_or_sufficient_arena(budget, capacity, 
     ):
         if capacity:
             arena.get(capacity, slots=30)
-        method.routed(torch.empty((5, 8), dtype=torch.bfloat16), plan, compact=True)
+        method.routed(
+            torch.empty((5, 8), dtype=torch.bfloat16),
+            plan,
+            compact=True,
+        )
     assert metadata.__getitem__.return_value.item.call_count == (0 if skip else 1)
     assert method.routes.gather.call_args.kwargs["out"].shape[0] == (30 if skip else 3)
 
@@ -156,7 +158,6 @@ def test_resident_compaction_uses_local_rows_and_global_inverse(local_rows):
         metadata=torch.tensor([1, local_rows, 0, 1]),
     )
     method.routes = SimpleNamespace(
-        partition=Mock(return_value=plan),
         gather=Mock(),
         combine=Mock(return_value="combined"),
     )
@@ -172,7 +173,14 @@ def test_resident_compaction_uses_local_rows_and_global_inverse(local_rows):
         ),
         patch.object(moe, "expert_scratch", return_value=arena),
     ):
-        assert method.routed(x, plan, compact=True) == "combined"
+        assert (
+            method.routed(
+                x,
+                plan,
+                compact=True,
+            )
+            == "combined"
+        )
     assert arena.capacity == local_rows and arena.slot_capacity == 30
     if local_rows:
         assert method.routes.gather.call_args.kwargs["out"].shape == (local_rows, 8)
@@ -199,7 +207,6 @@ def test_resident_capture_never_reads_compact_count():
         ids=torch.zeros((5, 6), dtype=torch.int32), metadata=torch.tensor([1, 3, 0, 1])
     )
     method.routes = SimpleNamespace(
-        partition=Mock(return_value=plan),
         gather=Mock(),
         combine=Mock(return_value="combined"),
     )
@@ -218,7 +225,11 @@ def test_resident_capture_never_reads_compact_count():
         ),
     ):
         assert (
-            method.routed(torch.empty((5, 8), dtype=torch.bfloat16), plan, compact=True)
+            method.routed(
+                torch.empty((5, 8), dtype=torch.bfloat16),
+                plan,
+                compact=True,
+            )
             == "combined"
         )
     assert method.routes.gather.call_args.kwargs["out"].shape == (30, 8)

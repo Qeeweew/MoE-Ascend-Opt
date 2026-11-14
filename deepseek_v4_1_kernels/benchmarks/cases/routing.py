@@ -17,22 +17,38 @@ def router(case):
     operator = Router()
     grouped = case.get("grouped", False)
     if grouped:
-        from deepseek_v4_1_kernels.tests.references.grouped_metadata import reference as metadata_reference
+        from deepseek_v4_1_kernels.tests.references.grouped_metadata import (
+            reference as metadata_reference,
+        )
+
         workspace = operator.workspace(logits)
-        result = operator.grouped(logits, bias, factor=factor, workspace=workspace)
+        result = operator.route(logits, bias, factor=factor, workspace=workspace)
         ids, weights = result.ids, result.weights
-        invoke = lambda: operator.grouped(logits, bias, factor=factor, workspace=workspace,
-            ids_out=ids, weights_out=weights, counts_out=result.counts,
-            offsets_out=result.offsets, order_out=result.order, metadata_out=result.metadata)
-        pipeline = case["pipeline"]
-        if pipeline not in ("local", "multi"):
-            raise ValueError("declare grouped pipeline local or multi")
-        tasks = (Task("*router_kernel*"),) + (() if pipeline == "local" else
-                 (Task("*route_fragments*"), Task("*route_compact*")))
+        invoke = operator.bind(
+            logits,
+            bias,
+            factor=factor,
+            plan=True,
+            workspace=workspace,
+            ids_out=ids,
+            weights_out=weights,
+            counts_out=result.counts,
+            offsets_out=result.offsets,
+            order_out=result.order,
+            metadata_out=result.metadata,
+        )
+        tasks = (
+            Task("*router_kernel*"),
+            Task(
+                "*route_bucket*", "MIX_AIV"
+            ),
+        )
         buffers = (logits, bias, *result, *workspace)
     else:
         ids, weights = operator(logits, bias, factor=factor)
-        invoke = lambda: operator(logits, bias, factor=factor, ids_out=ids, weights_out=weights)
+        invoke = operator.bind(
+            logits, bias, factor=factor, ids_out=ids, weights_out=weights
+        )
         tasks, buffers = (Task("*router_kernel*"),), (logits, bias, ids, weights)
     expected = reference(logits_cpu, bias_cpu, factor)
 
@@ -41,48 +57,77 @@ def router(case):
         if grouped:
             expected_ids = expected[0].flatten().long()
             counts = torch.bincount(expected_ids, minlength=experts).int()
-            offsets = torch.cat((torch.zeros(1, dtype=torch.int64), counts.long().cumsum(0)))
+            offsets = torch.cat(
+                (torch.zeros(1, dtype=torch.int32), counts.cumsum(0, dtype=torch.int32))
+            )
             torch.testing.assert_close(result.counts.cpu(), counts, rtol=0, atol=0)
             torch.testing.assert_close(result.offsets.cpu(), offsets, rtol=0, atol=0)
-            torch.testing.assert_close(result.order.cpu(), expected_ids.argsort(stable=True), rtol=0, atol=0)
-            metadata = torch.from_numpy(metadata_reference(offsets[1:].numpy(), ids.numel()))
+            torch.testing.assert_close(
+                result.order.cpu(), expected_ids.argsort(stable=True).int(), rtol=0, atol=0
+            )
+            metadata = torch.from_numpy(
+                metadata_reference(offsets[1:].numpy(), ids.numel())
+            )
             active_words = (int((counts != 0).sum()) + 1) * 4
-            torch.testing.assert_close(result.metadata.cpu()[:active_words], metadata[:active_words], rtol=0, atol=0)
+            torch.testing.assert_close(
+                result.metadata.cpu()[:active_words],
+                metadata[:active_words],
+                rtol=0,
+                atol=0,
+            )
 
-    return Workload((Variant("native", (Stage("grouped" if grouped else "topk", invoke, tasks),),
-                             validate, buffers),))
+    return Workload(
+        (
+            Variant(
+                "native",
+                (Stage("grouped" if grouped else "topk", invoke, tasks),),
+                validate,
+                buffers,
+            ),
+        )
+    )
 
 
 def moe_routes(case):
     import torch
-    from deepseek_v4_1_kernels.ops.router import Router
     from deepseek_v4_1_kernels.ops.moe_routes import MoERoutes
+    from deepseek_v4_1_kernels.ops.router import Router
 
     rows, width = case["rows"], case["width"]
-    routing = Router().grouped(torch.randn(rows, case.get("experts", 384), device="npu"))
+    routing = Router().route(torch.randn(rows, case.get("experts", 384), device="npu"))
     operator = MoERoutes()
     source_cpu = torch.randn(rows, width).bfloat16()
     source = source_cpu.npu()
     values, inverse = operator.gather(source, routing)
     # Routing preparation is outside the measured gather/combine stage.
-    order_cpu, ids_cpu, weights_cpu = routing.order.cpu(), routing.ids.cpu(), routing.weights.cpu()
+    order_cpu, ids_cpu, weights_cpu = (
+        routing.order.cpu(),
+        routing.ids.cpu(),
+        routing.weights.cpu(),
+    )
     route_count = int((ids_cpu >= 0).sum())
     expected_values = source_cpu[order_cpu[:route_count] // ids_cpu.shape[1]].half()
     stage_name = case.get("stage", "gather")
     if stage_name == "gather":
-        invoke = lambda: operator.gather(source, routing, out=values, inverse=inverse)
+        invoke = operator.bind_gather(source, routing, out=values, inverse=inverse)
 
         def validate():
-            torch.testing.assert_close(values[:route_count].cpu(), expected_values, rtol=0, atol=0)
+            torch.testing.assert_close(
+                values[:route_count].cpu(), expected_values, rtol=0, atol=0
+            )
             expected_inverse = torch.empty_like(order_cpu)
-            expected_inverse[order_cpu[:route_count]] = torch.arange(route_count)
-            torch.testing.assert_close(inverse.cpu()[ids_cpu.flatten() >= 0],
-                                       expected_inverse[ids_cpu.flatten() >= 0], rtol=0, atol=0)
+            expected_inverse[order_cpu[:route_count]] = torch.arange(route_count, dtype=torch.int32)
+            torch.testing.assert_close(
+                inverse.cpu()[ids_cpu.flatten() >= 0],
+                expected_inverse[ids_cpu.flatten() >= 0],
+                rtol=0,
+                atol=0,
+            )
 
         outputs, task = (values, inverse), "*route_gather*"
     elif stage_name == "combine":
         out = torch.empty_like(source)
-        invoke = lambda: operator.combine(values, inverse, routing, out=out)
+        invoke = operator.bind_combine(values, inverse, routing, out=out)
         expected = torch.zeros(rows, width)
         for slot in range(ids_cpu.shape[1]):
             expected += source_cpu.float() * weights_cpu[:, slot, None]
@@ -94,15 +139,25 @@ def moe_routes(case):
         outputs, task = (values, inverse, out), "*route_combine*"
     else:
         raise ValueError("MoE route stage must be gather or combine")
-    return Workload((Variant("native", (Stage(stage_name, invoke, (Task(task),)),), validate,
-                             (source, *routing, *outputs)),),
-                    ledger=dict(route_slots=route_count, duplicate_slots="computed and accumulated separately"))
+    return Workload(
+        (
+            Variant(
+                "native",
+                (Stage(stage_name, invoke, (Task(task),)),),
+                validate,
+                (source, *routing, *outputs),
+            ),
+        ),
+        ledger=dict(
+            route_slots=route_count,
+            duplicate_slots="computed and accumulated separately",
+        ),
+    )
 
 
-def partition(case):
+def bucket(case):
     """EP local IDs/counts/order, while preserving all global route weights."""
     import torch
-    from deepseek_v4_1_kernels.ops.moe_routes import MoERoutes
     from deepseek_v4_1_kernels.ops.router import Router
     from deepseek_v4_1_kernels.tests.references.grouped_metadata import reference
 
@@ -118,10 +173,12 @@ def partition(case):
     live = torch.tensor(
         [0 if pattern == "empty" else rows], dtype=torch.int32, device="npu"
     )
-    routing = Router().grouped(logits, valid_rows=live)
-    operator = MoERoutes()
-    out = operator.partition(routing, first, local_experts)
-    invoke = operator.bind_partition(routing, first, local_experts, out=out)
+    operator = Router()
+    routing = operator.route(logits, valid_rows=live)
+    out = operator.bucket(routing.ids, routing.weights, first, local_experts)
+    invoke = operator.bind_bucket(
+        routing.ids, routing.weights, first, local_experts, out=out
+    )
     ids, offsets = routing.ids.cpu(), routing.offsets.cpu()
     owned = (ids >= first) & (ids < first + local_experts)
     expected_ids = torch.where(owned, ids - first, -1)
@@ -166,7 +223,18 @@ def partition(case):
         (
             Variant(
                 "native",
-                (Stage("partition", invoke, (Task("*route_partition*"),)),),
+                (
+                    Stage(
+                        "bucket",
+                        invoke,
+                        (
+                            Task(
+                                "*route_bucket*",
+                                "MIX_AIV",
+                            ),
+                        ),
+                    ),
+                ),
                 validate,
                 (*routing, *out),
             ),

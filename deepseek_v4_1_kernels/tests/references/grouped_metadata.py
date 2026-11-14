@@ -5,7 +5,7 @@ import numpy as np
 
 def reference(ends, capacity):
     ends = np.asarray(ends, dtype=np.int64)
-    result = np.zeros((len(ends) + 1, 4), dtype=np.int64)
+    result = np.zeros((len(ends) + 1, 4), dtype=np.int32)
     result[0, 3] = 1
     counts = np.diff(np.r_[np.int64(0), ends])
     if np.any(counts < 0) or np.any(ends > capacity):

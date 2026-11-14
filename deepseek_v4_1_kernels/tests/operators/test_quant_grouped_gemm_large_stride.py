@@ -39,7 +39,7 @@ def run(args):
         x = torch.empty((capacity, k), dtype=torch.float16, device="npu")
         storage = x.new_full((capacity * n + 512,), 123)
         out = storage[256:-256].view(capacity, n)
-        routing = torch.zeros(4 * (experts + 1), dtype=torch.int64, device="npu")
+        routing = torch.zeros(4 * (experts + 1), dtype=torch.int32, device="npu")
         for fmt in ("mxfp4", "int4"):
             scale = sh
             if fmt == "mxfp4":
@@ -57,7 +57,7 @@ def run(args):
                     invoke()
                 pointers = [v.data_ptr() for v in (x, packed, scales, routing, out)]
                 for generation, counts in enumerate(counts_cases):
-                    table = np.full(4 * (experts + 1), -1, dtype=np.int64)
+                    table = np.full(4 * (experts + 1), -1, dtype=np.int32)
                     total = sum(counts)
                     table[:4] = [sum(v > 0 for v in counts), total, 0, 1]
                     begin, slot = 0, 4

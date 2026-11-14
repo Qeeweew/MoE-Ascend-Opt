@@ -104,7 +104,13 @@ def main():
         moe_ep = int(os.environ["DSV41_MOE_EP_SIZE"])
         if attn_dp not in (2, 4, 8) or moe_ep not in (1, 2, 4, 8):
             raise SystemExit("Unsupported attention DP or MoE EP")
-        for name in ("route_gather", "route_combine", "route_partition", "mxfp4_pack"):
+        for name in (
+            "route_gather",
+            "route_combine",
+            "route_bucket",
+            "prepare_route_bucket",
+            "mxfp4_pack",
+        ):
             getattr(library, name)
         _ = library.quant_gmm_geometry
         print(

@@ -86,9 +86,9 @@ def load_library(path=None):
             validate_jit_toolchain(publication)
             torch.ops.load_library(str(path))
             abi = torch.ops.dsv41.abi()
-            if abi != 19:
+            if abi != 21:
                 raise RuntimeError(
-                    f"incompatible Torch-NPU extension ABI {abi} (expected 19): {path}; rebuild"
+                    f"incompatible Torch-NPU extension ABI {abi} (expected 21): {path}; rebuild"
                 )
             torch.ops.dsv41.configure_jit(
                 publication["kernel_source_root"],

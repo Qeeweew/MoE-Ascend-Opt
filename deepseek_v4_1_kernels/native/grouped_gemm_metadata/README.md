@@ -3,8 +3,8 @@
 本轮暂留单个AICPU AOT入口；CMake使用当前SDK构建，继续走当前stream，
 不引入AIV转换、host readback或生产DeepJIT AICPU替代实现。
 
-输入为连续NPU INT64 `ends[E]`（E>0），表示expert-major路由行的累加末端。
-输出为互不重叠的连续NPU INT64 `metadata[4*(E+1)]`。有效header为
+输入为连续NPU INT32 `ends[E]`（E>0），表示expert-major路由行的累加末端。
+输出为互不重叠的连续NPU INT32 `metadata[4*(E+1)]`。有效header为
 `[active_count,total_rows,status,version=1]`，随后仅前active_count条
 `[expert,begin,rows,reserved=0]`有效，按expert升序、忽略空expert。
 容量为非负逻辑行数。ends出现下降或超容量时header写`[0,0,1,1]`；

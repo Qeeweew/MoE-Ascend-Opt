@@ -27,19 +27,20 @@ def buffers(op, m, e):
         (e,),
         (e + 1,),
         (m * k,),
-        (op.cores, e),
         (m, k),
-        (m * k + 15 * op.cores * e,),
+        (
+            min(op.cores, e),
+            (e + 15) // 16 * 16,
+        ),
     ]
     dtypes = [
         torch.int32,
         torch.float32,
         torch.int32,
-        torch.int64,
-        torch.int64,
         torch.int32,
         torch.int32,
-        torch.int64,
+        torch.int32,
+        torch.int32,
     ]
     pairs = [guarded(s, d) for s, d in zip(shapes, dtypes)]
     values = [v[0] for v in pairs]
@@ -75,7 +76,7 @@ def check(plan, logits, bias, valid, guards, alternate=None, mask=None):
     counts = torch.bincount(flat[flat >= 0].long(), minlength=e).int()
     assert torch.equal(plan.counts.cpu(), counts)
     lengths = counts.long()
-    offsets = torch.cat((torch.zeros(1, dtype=torch.int64), lengths.cumsum(0)))
+    offsets = torch.cat((torch.zeros(1, dtype=torch.int32), lengths.cumsum(0)))
     assert torch.equal(plan.offsets.cpu(), offsets)
     perm = torch.argsort(flat, stable=True)
     perm = perm[flat[perm] >= 0]
@@ -136,7 +137,7 @@ def main():
                 valid = torch.tensor([live], dtype=torch.int32, device="npu")
                 # Unlaunched per-worker histogram slots are deliberately dirty.
                 # Consumers must not include them, including zero-row plans.
-                outputs["workspace"].counts.fill_(12345)
+                outputs["workspace"].histogram.fill_(12345)
                 result = op.route(x, b, valid_rows=valid, **outputs)
                 check(result, x, b, live, guards)
                 cases += 1
@@ -175,7 +176,7 @@ def main():
             alt.normal_(0, 0.2)
             mask.copy_(1 - mask)
             valid.fill_(live)
-            outputs["workspace"].counts.fill_(12345)
+            outputs["workspace"].histogram.fill_(12345)
             torch.npu.synchronize()
             g.replay()
             torch.npu.synchronize()

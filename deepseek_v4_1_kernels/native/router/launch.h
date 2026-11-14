@@ -3,7 +3,6 @@
 namespace router {
 struct Sources {
     uint8_t *logits, *bias, *ids, *weights, *live, *alternate, *images, *dp_counts;
-    uint8_t *histogram, *ranks, *fragments, *counts, *offsets, *order, *metadata;
 };
 struct Plan {
     int64_t rows, dp_stride;
@@ -11,5 +10,6 @@ struct Plan {
     bool dp_int64;
 };
 } // namespace router
-extern "C" void dsv41_router_launch(void *stream, const router::Sources &sources,
-                                    const router::Plan &plan, float factor, bool grouped);
+extern "C" void dsv41_router_launch(void *, const router::Sources &, const router::Plan &, float);
+extern "C" void dsv41_route_bucket(void *, uint32_t, void *, void *, void *, void *, void *, void *,
+                                   void *, int64_t, int32_t, uint32_t);

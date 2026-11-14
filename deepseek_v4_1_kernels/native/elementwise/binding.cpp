@@ -47,7 +47,7 @@ void swiglu(const at::Tensor &gate, const at::Tensor &up, const std::optional<at
     check(up, type, device, gate.sizes());
     check(out, type, device, {gate.size(0), d});
     if (count)
-        check(*count, at::kLong, device, {1});
+        check(*count, at::kInt, device, {1});
     disjoint({out}, {gate, up, count});
     if (!gate.size(0))
         return;

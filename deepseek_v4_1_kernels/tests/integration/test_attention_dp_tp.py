@@ -68,7 +68,7 @@ def worker(rank, dp, directory):
             reduced = parallel.attn_tp_group.all_reduce(local)
             local.copy_(reduced)
             dp_gather_replicate(gathered, local, fb)
-            routing = router.grouped(logits, bias, dp_counts=counts, dp_stride=rows)
+            routing = router.route(logits, bias, dp_counts=counts, dp_stride=rows)
             # Independent synthetic TP8 expert partials, with DP padding excluded.
             mask = torch.arange(
                 dp * rows, device=device

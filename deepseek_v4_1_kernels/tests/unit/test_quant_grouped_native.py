@@ -123,7 +123,7 @@ def test_compact_allocation_keeps_tiling_budget_separate(monkeypatch):
     )
     x, out = torch.empty(3, 32).half(), torch.empty(3, 64).half()
     packed, scales = torch.empty(2, 256, dtype=torch.int32), torch.empty(2, 64).half()
-    routes = torch.zeros(12, dtype=torch.int64)
+    routes = torch.zeros(12, dtype=torch.int32)
     workspace = torch.empty(op.cores * 2 * params["BN"] * params["STEP_K"]).half()
     invoke = op.bind(
         x,

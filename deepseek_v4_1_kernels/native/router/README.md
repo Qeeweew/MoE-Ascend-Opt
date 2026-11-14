@@ -1,68 +1,94 @@
 # Router
 
-## Persistent blockDim 合同
+`Router(logits, bias)` 只做全局 TopK；`Router.route(...)` 为 **TopK + 一个
+`route_bucket`**，全局规划、CPU offload prefill 和 resident EP 共用六字段
+`RoutingPlan`。没有额外 plan kernel。完整 Python 合同见 [router.md](../../docs/router.md)。
 
-top-k/histogram/fragments 按原连续分片的非空分片数；compact 按 experts。只归约本次发射的 histogram 槽，保留最大预算的 UB/GM 容量。
-最大 worker 预算保持 constexpr，实际 blockDim 不进入 JIT key。通用规则见
-[发射合同](../JIT_HOST_API.md#persistent-blockdim-合同)，本轮资格见
-[验收记录](../../docs/native_refactor_validation.md#persistent-blockdim)。
+每行 `sqrt(softplus(logits))`，bias 只影响选集，原始 score 归一化后乘 factor。
+EP 只在全局 TopK 之后过滤，不重新归一化。本地 ID 无效为 -1，weight 保持全局值。
+专家内 slot 顺序稳定，重复 slot 保留；order/metadata 未使用后缀不写。
 
-五个有限JIT entry：top-k、top-k+histogram、单core本地bucket、跨core fragments、compact。各数据流按experts/top-k与worker预算编译，rows和DP pitch保留runtime，tile rows由计划派生。专家轴按一个FP32 vector repeat对齐；容量由UB预算检查，不固定128/384。旧调用的top-k默认值保留，其他专家数显式传topk。
+## 同一条数据流
 
-主阶段为稳定sqrt(softplus)分数、带correction选top-k、原始分数归一化、可选局部rank/histogram。跨核bucket由三个有序kernel发布，不使用隐含全核fence。fragment按cache line对齐；每个expert由单writer压紧，保证expert内原始slot顺序。小histogram保留UB缓存，大histogram逐core流式规约。
+所有 M 使用相同代码、同一 UB 布局和以下步骤，不按大小输入切换算法：
 
-Histogram规约在进入core循环前选择驻留或流式入口，共用私有`accumulate_core`阶段；COUNTER mask覆盖绑定的专家轴，repeat字段保持1。流式入口独立回收输入覆盖credit，最后以V→S事件发布prefix计算所需的结果。已选择的expert用负无穷退休，避免有限correction为`-FLT_MAX`时重复选择。
+1. 每核处理连续 slot shard，在 UB 统计直方图并写本地 IDs。
+2. 发布 per-worker histogram，经一次公开 FFTS 核间同步；Vector 归约 counts、
+   整数 prefix，得到全局 offsets 和各核目的位置。Vector 压缩非空专家，核0发布 metadata。
+3. 每核负责连续专家区间，Vector比较并稳定压缩slot；INT32索引在私有UB内按专家
+   拼接为INT32有界输出流，满tile/尾tile精确DMA。所有M使用同一逻辑，避免逐专家碎片DMA。
+   没有Scalar GM scatter、原子或软件忙等。
 
-所有事件与buffer属于本算子。`router_plan.h`私有封装bucket流水，公共grouped_metadata.h仅定义wire layout。独立测试覆盖64..1536专家、top-k2..11与changed-input Graph；既有模型合同与性能另行验收。
+实际 blockDim 为 `min(worker_budget,max(1,ceil(slots/8)))`；8 是一个 INT32 DMA block。只有发射核数、循环次数、尾部 extent 变化，M 不进入 JIT key。Graph 用捕获容量
+确定发射核数，replay 只原地改 live、路由等设备内容。空输入仍发布合法空表。
 
-片上输入、算术、histogram、fragment/compact staging 均使用带类型的直接UB地址，
-不构造 TPipe/TBuf/TQue。输入双槽的 MTE2→V/V→MTE2 credit 使用 ID0/1，
-bias 装载在 MTE2→V 使用 ID2；结果单槽和即时 Scalar handoff 在各自 pipe 对使用 ID0。
-宽 expert 的两级 value/index 归约使用私有 ID1，不调用隐式分配事件的 SDK ReduceMax。
-退出明确消费每个输入/输出槽的 credit，再排空对应消费者，保留原单 tile lookahead。
+TopK使用`asc_bitsort`一次处理多行32元素段、`asc_mrgsort4`归并；K<=64，
+每行选中分数和IDs各256B。不反复求最大值，不由Scalar取winner。
+TopK 的 softplus/sqrt、选中分数 gather、reduce sum、epsilon、div、factor 和无效行清零
+全部使用 Vector。Scalar 仅负责整数索引、控制及常量写入，没有逐元素浮点累加或归一化。
 
-## 参数、内存与事件
-
-保留 sqrtsoftplus 的 FP32 顺序、top-k Scalar retirement、双 input ring 和 grouped
-三阶段算法。先移除 Tensor view / Fp32Span，再将 experts/topk、worker
-计划和 local/histogram/compact 数据流编译进去。输入 logits、valid descriptor、bias 内容
-与路由结果仍为 runtime；factor 是调用接口允许逐次改变的数值政策标量。
+## 参数
 
 | 字段 | 分类 | 原因 |
 |---|---|---|
-| experts,topk,worker budget,stage,has_dp | JIT 输入 | 物理 shape、布局和 worker 计划 |
-| tile_rows,ArenaLayout,histogram cache policy/offsets | 编译期派生 | 由 shape/plan 和原资源公式决定 |
-| tensor 地址、factor、logits/bias/valid/DP/image 内容 | runtime 输入 | 调用数据与逐次可变政策 |
-| rows/dp_stride、groups_per_core、live rows、winner、counts/prefix/order、空专家 | runtime 派生 | 来自设备数据 |
+| TopK E/K、DP presence/dtype、最大 workers | JIT | 稳定几何与指令/资源 |
+| bucket E、最大 workers | JIT | 专家表和资源预算 |
+| tile/表 pitch、UB offsets | 编译期派生 | 从几何和 arch2201 对齐合同派生 |
+| M、DP stride、first、地址、实际 workers | runtime | JIT 跨请求复用；一次 Graph 绑定后固定 |
+| live、logits、bias、IDs、weights 内容 | runtime | 固定地址原地更新后 replay |
+| counts/offsets/order/metadata | runtime 派生 | 全局/EP 相同合同 |
 
-Top-k UB：两份 tile_rows*experts*4B input 后接 `ArenaLayout` 的 score/bias/alternate/
-exp/one_plus_exp/log/denominator/rank、partial、mask、winner/final、IDs/weights、
-histogram/local ranks；每段唯一 offset 由 layout.h 累加，32B 对齐。input0/1 同时存活，
-输出与下轮 softplus 允许重叠；rank/winner 在上轮输出退休后才重用。Histogram 阶段将
-resident 的 cores*experts*4B 或 streamed 的 experts*4B 输入后接五个 experts*4B 向量；
-fragment 的 ID/rank 和 offsets/metadata、compact 的 INT64 chunk 再接其后。无 L1/L0；
-GM scratch 为 per-core counts、local ranks 和 32B 对齐 fragments，调用者固定分配。
+## 内存
 
-| actor / pipe 对 | ID | 生命周期 |
+GM workspace 为 INT32 `[worker_budget,align16(E)]` histogram，以及 route 调用时的
+临时全局 TopK IDs `[M,K]`；只读取本次实际发射的 histogram 行。bind/capture 前分配，
+Graph 生命周期内不变址。无 fragments/local ranks。
+
+bucket：`C=8192`，`P=align64(E)`，`B=4P`；无 L1/L0。各阶段在完整退休后复用UB。
+
+| 阶段 / span | byte offset | bytes / 生命周期 |
 |---|---|---|
-| top-k AIV MTE2→V / V→MTE2 | slot 0/1 | input lookahead、读完发布 reuse；退出消费实际导入槽 |
-| top-k AIV MTE2→V | 2 | bias/alternate 的即时导入 |
-| top-k AIV V→S / S→V | 0 | winner/权重/退休 rank 的 Scalar handoff，逐次消费 |
-| wide row AIV V→S / S→V | 1 | 两级 max 的 index 修复，保留原顺序 |
-| top-k AIV V→MTE3 / MTE3→V | 0 | 输出异步发布，下一次 rank/output 覆写前等待；尾轮消费 |
-| histogram AIV MTE2→V / V→MTE2 / V→S | 0 | streamed/resident reduction，最后 Scalar prefix 读取 |
-| fragment/local AIV S→MTE3 / MTE2→S / S→MTE2 | 0 | metadata 发布、IDs/ranks 读取与回收 |
-| compact AIV MTE2→MTE3 / MTE3→MTE2 | 0 | 单 chunk copy，最终 MTE2→S drain |
+| 统计 IDs / histogram | 0 / 4C | 4C / B；导入→Scalar整数计数/本地化→DMA |
+| 归约 input / counts / starts | 0 / 4B / 5B | 4B / B / B；四行histogram→Vector Add→exclusive prefix |
+| prefix A/B | 6B / 8B | 各2B；零head+prefix tail，退休head复用active专家表 |
+| 专家indices / byte indices / gather地址或mask | 10B / 11B / 12B | 各B；Vector索引/scan/active压缩 |
+| offsets / metadata | 13B / offsets span末尾 | align32(4(E+1)) / 16(E+1)；核0发布后退休 |
+| order IDs / indices / compact | 0 / 4C / 8C | 各4C；Vector compare→stable compact |
+| INT32输出流 / mask | 12C / 16C | 4C / C/8；对齐head的Scalar整数拷贝、Vector gather拼接→精确DMA及回收 |
+| 自有非空专家表 | max(16C+C/8,metadata末尾) | 实际专家记录；归约后一直存活到order结束 |
 
-各阶段 kernel 边界发布 grouped GM 数据；fragment 的 Scalar GM 写回保留 dcci。
-删除无参数五入口预展开和重复几何 packet；与现有独立参考、极值/空工作、changed-route
-Graph 验证。新产物性能以普通 msprof 任务耗时登记，不沿用旧资格。
+host/device 共用 `bucket_layout.h` 的资源公式，prepare 检查 UB 预算。TopK 的
+`ArenaLayout` 保留双输入槽；选中分数按DMA block补齐，整数gather地址负责收集/打包，避免
+Scalar浮点。权重reduce只读有效top-k，打包后精确写回 `[M,K]`。
 
-## HEAD A/B 修复
+## 事件与退休
 
-Top-k 的 Scalar winner/normalization 循环以实际 JIT `tile_rows` 为界，恢复 HEAD
-每 tile 只展开实际 row 数的代码形状；删除容量 8 对 E384/tile4 的额外分支。
-不改数学、top-k、tile、地址或事件。独立参考、changed-input Graph及原完整
-M6/M2048 面板已通过。M6 第一配对 8.782→7.060μs，两组均无明显回退。
-记录见 `runs/perf_fix_20261109/perf/r4_npu7/`，最终 device 源与该修复一致；
-完整身份见[验收说明](../../docs/native_refactor_validation.md)。
+所有事件使用静态 ID0，同一 pipe 对顺序复用；TopK 原双输入槽仍各自拥有 ready/reuse。
+
+| actor / pipe | 保护的生命周期 |
+|---|---|
+| MTE2→S、S→MTE3、MTE3→MTE2 | IDs导入、整数本地化、导出及下tile覆盖 |
+| FFTS `asc_sync_inter_arrive(PIPE_MTE3,0)` / `wait(PIPE_S,0)` | histogram DMA发布后，全核归约读取前；恰好一对 |
+| MTE2→V、V→MTE2 | 四行histogram流式导入与槽回收 |
+| S→V、V→S | 整数histogram/索引种子、scan、active压缩、整数表的交接 |
+| S→MTE3、MTE3→S | 核0紧凑表发布及退出退休 |
+| S→MTE3、MTE3→S | Vector compare/compact→Scalar整数拼接；满tile/尾tile精确DMA→输出span回收 |
+| V→MTE2、V→S | tile结束，IDs和Scalar表复用 |
+
+## 验收
+
+ABI21 已通过：1,830 项分桶 eager/改变路由 Graph 检查（含空输入、重复 slot、
+非本地 ID、canary、M=131073）、130 项完整 Router、96 项运行时几何/Graph
+（含 TOP_K=64）、240 项有限值边界、46 项 INT32 AICPU metadata 检查。
+真实 resident MoE 的32项改变路由 Graph 检查、CPU offload prefill 的
+M=1/6/33/129/1025 串联与 SGLang adapter 检查通过；默认完整库另通过 resident Graph 复验。
+
+普通 msprof 对照已提交实现，33项面板、物理NPU7、seed6241、warmup16、samples32，
+两轮AB/BA均保留。遵循用户最新要求，低于10us的任务不追优化；其余调用的设备任务和
+均未回退，含EP8 decode/prefill、global和96/192个本地专家。原始小任务正差仍保留，
+不以面板均值掩盖。单次调用始终只有TopK + bucket两个任务，没有plan任务。
+全模型16K新采集见根目录profiling文档，不以历史结果替代。
+
+原始数据与不可覆盖的构建身份位于忽略目录 `runs/moe-fused-bucket-20261114/`，
+最终两轮为 `perf-int32-v2-b1/b2` 对 `perf-int32-a1/perf-int32-v2-a2`；
+通用比较保留所有差值，`acceptance-int32.json` 单独应用10us验收范围。

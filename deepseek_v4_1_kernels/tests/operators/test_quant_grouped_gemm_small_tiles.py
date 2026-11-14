@@ -68,7 +68,7 @@ def run(args):
                 scales = torch.empty_like(scale_values[0])
                 routing = torch.zeros(
                     4 + 4 * experts,
-                    dtype=torch.int64,
+                    dtype=torch.int32,
                     device="npu:0",
                 )
                 for bm in (16, 128, 256):
@@ -96,7 +96,7 @@ def run(args):
                     for index, counts in enumerate(distributions):
                         ends = np.cumsum(counts)
                         host_route = np.full(
-                            4 + 4 * experts, -1, dtype=np.int64
+                            4 + 4 * experts, -1, dtype=np.int32
                         )
                         host_route[:4] = [
                             sum(v > 0 for v in counts),

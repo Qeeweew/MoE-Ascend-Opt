@@ -21,7 +21,7 @@ def live_dp_counts(device, ranks):
     """Stable real-row counts, separate from the padded collective sizes."""
     if torch.npu.is_current_stream_capturing():
         raise RuntimeError("prepare DP row counts before Graph capture")
-    return torch.ones(ranks, dtype=torch.int64, device=device)
+    return torch.ones(ranks, dtype=torch.int32, device=device)
 
 
 @cache
@@ -133,7 +133,7 @@ class ExpertScratch:
                     )
                 )
                 values = sorted_x
-            inverse = torch.empty((slots,), dtype=torch.int64, device=self.device)
+            inverse = torch.empty((slots,), dtype=torch.int32, device=self.device)
             buffers = (sorted_x, inverse, gate_up, activated, values)
             self.capacity, self.slot_capacity, self.buffers = capacity, slots, buffers
         self.captured |= capturing
@@ -362,8 +362,6 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
 
         if not hasattr(self, "routes"):
             self.routes = MoERoutes(device=x.device)
-        if self.ep > 1:
-            routing = self.routes.partition(routing, self.first_expert, self.e)
         slots = routing.ids.numel()
         # Only eager prefill opts in: Graph warmup/capture keeps conservative,
         # stable capacities and never reads a device scalar back to the CPU.
@@ -493,10 +491,12 @@ def apply():
                     f"rows={hidden_states.shape[0]}"
                 )
             dp_args = {"dp_counts": counts, "dp_stride": stride}
-        routing = self._dsv41_resident_router.grouped(
+        routing = self._dsv41_resident_router.route(
             logits,
             self.gate.e_score_correction_bias,
             factor=self.routed_scaling_factor,
+            first=method.first_expert,
+            experts=method.e,
             valid_rows=valid.reshape(1) if valid is not None else None,
             alternate_bias=alternate if image_mask is not None else None,
             image_mask=image_mask,

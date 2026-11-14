@@ -52,7 +52,7 @@ def routes(case):
     stage_name = case["stage"]
     source_cpu = torch.randn(tokens, hidden).bfloat16()
     source = source_cpu.npu()
-    order_cpu = torch.arange(rows, dtype=torch.int64)
+    order_cpu = torch.arange(rows, dtype=torch.int32)
     order = order_cpu.npu()
     restore = None
     if stage_name == "gather":

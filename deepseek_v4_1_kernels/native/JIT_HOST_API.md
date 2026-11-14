@@ -81,10 +81,10 @@ worker 索引上界（不含上界），不是任意元素数，也不能用设�
 |---|---|
 | elementwise | RMS 行数；SwiGLU 的 `ceil(capacity/tile_rows)` |
 | W8A8 | quant 的行tile×K组×weight batch；GEMM 原实际流水的 tile 数，保留 tail-wave 计划 |
-| router | top-k/histogram/fragments 的非空连续分片数；compact 按专家；histogram 仅归约本次生产分片 |
+| router | TopK为非空连续行分片；融合bucket始终同一流水，blockDim=min(预算,max(1,ceil(slots/64)))，空输入发1核写空表 |
 | mHC | stats 行tile或 fused 行×列tile；combine/post_combine 按行；其他state按行×列tile；mixed project按split×live row-group压紧发射，保留原逻辑group/ring地址 |
 | attention / projection | token 数 / 行tile×列tile×权重组数，mixed 以完整组为单位 |
-| MoE conversion / partition | 行容量×列tile；partition 为一个 metadata actor 加 route chunk 数 |
+| MoE conversion | gather/combine为行容量×列tile；EP过滤和分桶由router的同一个bucket完成 |
 | Engram / compressor / DSpark / page metadata | 各入口原循环的行、token×layer/branch、max(tokens,batches)、request group 数 |
 | FP8/MXFP4 decode/pack、prefill转换、CED copy、position | 原物理tile/行组数；scatter 按目的容量而非输入行数 |
 | quant_grouped_gemm / QLI score | 路由或CU内容决定实际任务；GMM保留预算，QLI使用rows×key_splits安全上界；QLI merge按rows |
@@ -129,7 +129,8 @@ CATLASS identity 头由 builder 写进不可覆盖的源快照，不在工作树
 改造前 Python/host/device 源快照位于
 `build/refactor_baseline_20261107/source/deepseek_v4_1_kernels/`。
 基线测试通过单独进程、该快照的 PYTHONPATH/cwd 与显式旧 `DSV41_NATIVE_DIR` 运行，
-当前 loader 要求 ABI19，新增批量准备入口，ABI18 及更早版本必须重建。
+当前 loader 要求 ABI21：Router统一TopK与分桶schema，删除旧plan/partition接口。
+ABI20及更早版本必须重建，历史性能对照使用匹配的冻结Python loader。
 ABI18 的 MXFP4 startup repack 删除了 `bn` 参数，grouped GEMM 的
 geometry 字段改为原生 NZ 资源计划；ABI17 及更早版本的旧权重必须重新 repack。
 ABI17 曾更换项目自有 QLI 的 Config/workspace；旧库测试使用匹配的冻结 loader。

@@ -17,7 +17,7 @@ import torch_npu  # noqa: F401
 from deepseek_v4_1_kernels.ops.ced import CED
 from deepseek_v4_1_kernels.ops.fp8_weight import FP8Weight
 from deepseek_v4_1_kernels.ops.moe_routes import MoERoutes
-from deepseek_v4_1_kernels.ops.router import GroupedRouting
+from deepseek_v4_1_kernels.ops.router import RoutingPlan
 from deepseek_v4_1_kernels.runtime.health import health_snapshot
 from deepseek_v4_1_kernels.tests.references.fp8_weight import reference as fp8_reference
 
@@ -48,7 +48,7 @@ def make_generation(ced, routes, fp8, rows, width, generation):
     topk = 3
     slots = rows * topk
     weights = torch.rand(rows, topk, generator=generator)
-    routing = GroupedRouting(
+    routing = RoutingPlan(
         torch.zeros(rows, topk, dtype=torch.int32, device="npu"),
         weights.npu(),
         torch.tensor([slots], dtype=torch.int32, device="npu"),

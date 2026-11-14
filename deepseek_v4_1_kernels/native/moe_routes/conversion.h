@@ -9,8 +9,6 @@ namespace moe_routes {
 // Both capacities are tiled; neither limits a logical hidden width or batch.
 inline constexpr uint32_t kLatencyCapacity = 2048;
 inline constexpr uint32_t kBandwidthCapacity = 8192;
-// arch2201 Vector repeat bytes; preserve the partition's 256-element DMA chunk.
-inline constexpr uint32_t kRouteChunkElements = 256;
 // Cyclic row/column strides. Logical row counts may be device metadata; no
 // division is needed while walking conversion tasks. The selected allocation
 // capacity makes width rounding a shift, without adding a kernel argument.

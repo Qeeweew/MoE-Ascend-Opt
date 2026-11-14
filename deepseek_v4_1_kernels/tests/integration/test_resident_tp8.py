@@ -127,8 +127,9 @@ def worker(rank, output, checkpoint, ep):
     router = Router(device=device)
 
     def run(scatter=False):
-        routing = router.grouped(logits, bias, dp_counts=counts, dp_stride=6)
-        value = method.routed(gathered, routing)
+        routing = router(logits, bias, dp_counts=counts, dp_stride=6)
+        local_plan = router.bucket(*routing, method.first_expert, method.e)
+        value = method.routed(gathered, local_plan)
         if scatter:
             local_value = torch.empty_like(local)
             dist.reduce_scatter_tensor(local_value, value)
@@ -144,7 +145,7 @@ def worker(rank, output, checkpoint, ep):
     )
     host_x = gathered.cpu().float().numpy().astype(np.float16)
     expected_local = torch.zeros((48, 5120), dtype=torch.float32)
-    ids, coefficients = routing.ids.cpu().long(), routing.weights.cpu()
+    ids, coefficients = routing[0].cpu().long(), routing[1].cpu()
     for expert in range(6):
         global_id = selected_experts[expert]
         if not method.first_expert <= global_id < method.first_expert + experts:
@@ -203,7 +204,7 @@ def worker(rank, output, checkpoint, ep):
             rtol=0.025,
             atol=0.02,
         )
-        assert captured_routing.metadata.cpu()[1].item() == sum(host_counts) * 6
+        assert (captured_routing[0].cpu() >= 0).sum().item() == sum(host_counts) * 6
     # Repeated real input has the same independent checkpoint oracle on every
     # row. Exercise both projections through the actual resident entry at decode,
     # medium and prefill sizes, without materializing a large FP64 reference.
@@ -213,8 +214,9 @@ def worker(rank, output, checkpoint, ep):
     for tokens in (6, 2048, 8192, 16384, 32768):
         repeated = gathered[:1].expand(tokens, -1).contiguous()
         scores = torch.zeros((tokens, 384), device=device)
-        plan = router.grouped(scores, bias)
-        value = method.routed(repeated, plan, compact=True)
+        plan = router(scores, bias)
+        local_plan = router.bucket(*plan, method.first_expert, method.e)
+        value = method.routed(repeated, local_plan, compact=True)
         dist.all_reduce(value)
         torch.testing.assert_close(
             value, oracle.expand_as(value), rtol=0.025, atol=0.02
@@ -223,9 +225,8 @@ def worker(rank, output, checkpoint, ep):
             device, torch.npu.current_stream(device).npu_stream, 5120, width
         )
         local_rows = int(
-            plan.counts[method.first_expert : method.first_expert + experts]
-            .sum()
-            .item()
+            ((plan[0] >= method.first_expert) & (plan[0] < method.first_expert + experts))
+            .sum().item()
         )
         if ep > 1:
             assert current.capacity >= local_rows

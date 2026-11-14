@@ -1,4 +1,5 @@
 """Finite extreme ranks emit unique experts in every routing entry and Graph."""
+
 from __future__ import annotations
 
 import argparse
@@ -12,6 +13,7 @@ def run(args):
     assert os.environ["ASCEND_DEVICE_ID"] == "0"
     args.output.mkdir(parents=True, exist_ok=False)
     from deepseek_v4_1_kernels.runtime.health import health_snapshot
+
     health = health_snapshot(args.physical, args.output)
     import torch
     import torch_npu  # noqa: F401
@@ -33,25 +35,35 @@ def run(args):
         score = torch.nn.functional.softplus(source.double()).sqrt()
         selected = score[:valid].gather(1, ids[:valid].long())
         expected = selected / (selected.sum(1, keepdim=True) + 1e-20) * 1.5
-        torch.testing.assert_close(weights[:valid], expected.float(), rtol=2e-5, atol=2e-6)
+        torch.testing.assert_close(
+            weights[:valid], expected.float(), rtol=2e-5, atol=2e-6
+        )
         assert bool(torch.isfinite(weights).all())
         return ids
 
     def check_buckets(result, ids, valid, experts, topk):
         flat = ids.flatten()
         counts = torch.bincount(flat[flat >= 0].long(), minlength=experts).int()
-        offsets = torch.cat([torch.zeros(1, dtype=torch.int64), counts.long().cumsum(0)])
+        offsets = torch.cat(
+            [torch.zeros(1, dtype=torch.int32), counts.cumsum(0, dtype=torch.int32)]
+        )
         torch.testing.assert_close(result.counts.cpu(), counts)
         torch.testing.assert_close(result.offsets.cpu(), offsets)
         order = flat.argsort(stable=True)
-        order = order[flat[order] >= 0]
-        torch.testing.assert_close(result.order.cpu()[:order.numel()], order)
-        active = torch.nonzero(counts, as_tuple=True)[0]
+        order = order[flat[order] >= 0].int()
+        torch.testing.assert_close(result.order.cpu()[: order.numel()], order)
+        active = torch.nonzero(counts, as_tuple=True)[0].int()
         table = result.metadata.cpu().view(-1, 4)
-        torch.testing.assert_close(table[0], torch.tensor([active.numel(), valid * topk, 0, 1]))
+        torch.testing.assert_close(
+            table[0],
+            torch.tensor([active.numel(), valid * topk, 0, 1], dtype=torch.int32),
+        )
         if active.numel():
-            expected = torch.stack([active, offsets[active], counts[active].long(), torch.zeros_like(active)], dim=1)
-            torch.testing.assert_close(table[1:active.numel()+1], expected)
+            expected = torch.stack(
+                [active, offsets[active], counts[active], torch.zeros_like(active)],
+                dim=1,
+            )
+            torch.testing.assert_close(table[1 : active.numel() + 1], expected)
 
     for experts, topk in ((64, 2), (192, 5), (384, 6), (768, 11), (1536, 11)):
         for rows in (1, 6, 33):
@@ -60,17 +72,26 @@ def run(args):
             alternate = torch.full_like(bias, -largest)
             images = (torch.arange(rows, dtype=torch.int32) % 2).npu()
             live = torch.tensor([rows], dtype=torch.int32, device="npu")
-            common = dict(topk=topk, valid_rows=live, alternate_bias=alternate, image_mask=images)
+            common = dict(
+                topk=topk, valid_rows=live, alternate_bias=alternate, image_mask=images
+            )
             workspace = router.workspace(x, topk=topk)
-            grouped = router.grouped(x, bias, workspace=workspace, **common)
+            grouped = router.route(x, bias, workspace=workspace, **common)
             plain = router(x, bias, **common)
-            grouped_outputs = dict(ids_out=grouped.ids, weights_out=grouped.weights,
-                counts_out=grouped.counts, offsets_out=grouped.offsets,
-                order_out=grouped.order, metadata_out=grouped.metadata)
+            grouped_outputs = dict(
+                ids_out=grouped.ids,
+                weights_out=grouped.weights,
+                counts_out=grouped.counts,
+                offsets_out=grouped.offsets,
+                order_out=grouped.order,
+                metadata_out=grouped.metadata,
+            )
             plain_outputs = dict(ids_out=plain[0], weights_out=plain[1])
 
             def invoke_grouped():
-                return router.grouped(x, bias, workspace=workspace, **common, **grouped_outputs)
+                return router.route(
+                    x, bias, workspace=workspace, **common, **grouped_outputs
+                )
 
             def invoke_plain():
                 return router(x, bias, **common, **plain_outputs)
@@ -98,8 +119,10 @@ def run(args):
                 if generation == 3:
                     alternate[::2] = largest
                 live.fill_(valid)
-                for api, result, eager, graph in (("grouped", grouped, invoke_grouped, graphs[0]),
-                                                ("plain", plain, invoke_plain, graphs[1])):
+                for api, result, eager, graph in (
+                    ("grouped", grouped, invoke_grouped, graphs[0]),
+                    ("plain", plain, invoke_plain, graphs[1]),
+                ):
                     for mode, invoke in (("eager", eager), ("graph", graph.replay)):
                         invoke()
                         torch.npu.synchronize()
@@ -107,8 +130,17 @@ def run(args):
                         if api == "grouped":
                             check_buckets(result, ids, valid, experts, topk)
                         assert pointers == [v.data_ptr() for v in (*grouped, *plain)]
-                        records.append(dict(experts=experts, topk=topk, rows=rows,
-                            generation=generation, valid=valid, api=api, mode=mode))
+                        records.append(
+                            dict(
+                                experts=experts,
+                                topk=topk,
+                                rows=rows,
+                                generation=generation,
+                                valid=valid,
+                                api=api,
+                                mode=mode,
+                            )
+                        )
             del graphs
         print(f"PASS finite extremes E={experts} K={topk}", flush=True)
     report = dict(status="passed", health=health, checks=len(records), records=records)

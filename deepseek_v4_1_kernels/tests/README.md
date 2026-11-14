@@ -238,3 +238,8 @@ prefix 参考检查 EP partition，覆盖 0/1/6/43/48/1024/4096/32768 token、48
 metadata/order 未使用后缀、所有输出 canary 和地址稳定性。
 
 性能采集与逐组件 fixture 使用[统一 benchmark 合同](../benchmarks/README.md)；旧计时驱动不再提供。
+
+`operators:route_bucket` 统一验证全局128/384与EP16/48/96/192专家分桶，含workspace/输出
+canary、稳定slot顺序、重复slot、空路由、32K行与changed-route Graph。传`--physical`及
+`--output NEW_JSON`。`integration:local_bucket_moe` 串联Router.route、实际resident MoE
+两次MXFP4 GMM、激活与combine，验证变路由、变DP live及NaN padding的Graph。

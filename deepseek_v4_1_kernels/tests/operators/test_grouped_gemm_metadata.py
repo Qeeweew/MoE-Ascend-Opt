@@ -27,14 +27,14 @@ def run(args):
     for experts in (1, 3, 384, 1025):
         stream = torch.npu.Stream()
         with torch.npu.stream(stream):
-            ends = torch.zeros(experts, dtype=torch.int64, device="npu:0")
+            ends = torch.zeros(experts, dtype=torch.int32, device="npu:0")
             incoming = torch.zeros_like(ends)
             storage = torch.full(
-                (4 * (experts + 1) + 64,), -77, dtype=torch.int64, device="npu:0"
+                (4 * (experts + 1) + 64,), -77, dtype=torch.int32, device="npu:0"
             )
             metadata = storage[32:-32]
             consumed = torch.empty_like(metadata)
-            capacity = 2**34
+            capacity = 1_000_000
 
             def invoke():
                 # An AICore producer and consumer surround the AICPU task.
@@ -48,18 +48,18 @@ def run(args):
             with torch.npu.graph(graph, stream=stream):
                 invoke()
             addresses = [v.data_ptr() for v in (ends, incoming, metadata, consumed)]
-            counts = rng.integers(0, 257, experts, dtype=np.int64)
-            sparse = np.zeros(experts, dtype=np.int64)
+            counts = rng.integers(0, 257, experts, dtype=np.int32)
+            sparse = np.zeros(experts, dtype=np.int32)
             sparse[experts // 2] = 6
             cases = [
-                np.zeros(experts, dtype=np.int64),
+                np.zeros(experts, dtype=np.int32),
                 np.cumsum(sparse),
                 np.cumsum(counts),
-                np.full(experts, 2**33, dtype=np.int64),
-                np.full(experts, -1, dtype=np.int64),
+                np.full(experts, np.iinfo(np.int32).max, dtype=np.int32),
+                np.full(experts, -1, dtype=np.int32),
             ]
             if experts > 1:
-                cases.append(np.r_[6, np.zeros(experts - 1, dtype=np.int64)])
+                cases.append(np.r_[6, np.zeros(experts - 1, dtype=np.int32)])
             for mode in ("eager", "graph"):
                 for values in cases:
                     incoming.copy_(torch.from_numpy(values))

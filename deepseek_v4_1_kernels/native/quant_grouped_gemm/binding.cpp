@@ -130,7 +130,7 @@ void run(const at::Tensor &x, const at::Tensor &packed, const at::Tensor &scales
     }
     check(scales, scales.scalar_type(), device, {experts, g[K] * g[N] / Storage::kScaleGroup});
     check(out, at::kHalf, device, {rows, g[N]});
-    check(routing, at::kLong, device);
+    check(routing, at::kInt, device);
     TORCH_CHECK_VALUE(routing.dim() == 1 &&
                           routing.numel() >= grouped_metadata::kWords * (1 + experts),
                       "compact metadata capacity must cover all experts");

@@ -30,10 +30,10 @@ def run(args):
         for ep in (2, 4, 8):
 
             def invoke():
-                global_plan = router.grouped(logits, valid_rows=valid_rows)
+                global_plan = router.route(logits, valid_rows=valid_rows)
                 plans, outputs = [], []
                 for rank in range(ep):
-                    plan = routes.partition(global_plan, rank * (384 // ep), 384 // ep)
+                    plan = router.bucket(global_plan.ids, global_plan.weights, rank * (384 // ep), 384 // ep)
                     gathered, inverse = routes.gather(x, plan)
                     outputs.append(routes.combine(gathered, inverse, plan))
                     plans.append(plan)
@@ -116,7 +116,7 @@ def run(args):
                     inverse_storage = torch.full(
                         (rows * 6 + 2 * guard,),
                         -999,
-                        dtype=torch.int64,
+                        dtype=torch.int32,
                         device=x.device,
                     )
                     inverse = inverse_storage[guard:-guard]

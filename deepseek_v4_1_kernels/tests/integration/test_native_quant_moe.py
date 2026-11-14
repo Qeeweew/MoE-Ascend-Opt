@@ -77,7 +77,7 @@ def run(args):
             logits = torch.empty((rows, experts), device="npu")
             live = torch.full((1,), rows, dtype=torch.int32, device="npu")
             workspace = router.workspace(logits, topk=topk)
-            routing = router.grouped(
+            routing = router.route(
                 logits.zero_(), topk=topk, valid_rows=live, workspace=workspace
             )
             outputs = dict(
@@ -104,7 +104,7 @@ def run(args):
                 down_call = down.bind(activated, pd, sd, routing.metadata, out=values)
 
             def invoke():
-                router.grouped(
+                router.route(
                     logits, topk=topk, valid_rows=live, workspace=workspace, **outputs
                 )
                 routes.gather(x, routing, out=gathered, inverse=inverse)

@@ -42,7 +42,7 @@ def create(case):
             reference_rows.update((offset, offset + count // 2, offset + count - 1))
         offset += count
     entries.extend([-1] * (4 * (len(counts) + 1) - len(entries)))
-    routing = torch.tensor(entries, dtype=torch.int64).npu()
+    routing = torch.tensor(entries, dtype=torch.int32).npu()
     source = (torch.randn(rows, k) * 0.125).half()
     x = source.npu()
     out = torch.empty(rows, n, dtype=torch.float16, device="npu")

@@ -88,7 +88,7 @@ void mxfp4_gather(const at::Tensor &x, const at::Tensor &order, const at::Tensor
                   int64_t first) {
     const auto device = x.device();
     check(x, at::kBFloat16, device);
-    check(order, at::kLong, device);
+    check(order, at::kInt, device);
     check(out, at::kBFloat16, device);
     TORCH_CHECK_VALUE(x.dim() == 2 && out.dim() == 2 && x.size(1) > 0 && x.size(1) % 16 == 0 &&
                           out.size(1) == x.size(1) && order.dim() == 1 &&
@@ -139,7 +139,7 @@ void mxfp4_scatter(const at::Tensor &x, const at::Tensor &order, const at::Tenso
                    const at::Tensor &out, int64_t first) {
     const auto device = x.device();
     check(x, at::kBFloat16, device);
-    check(order, at::kLong, device);
+    check(order, at::kInt, device);
     check(weights, at::kFloat, device);
     check(out, at::kFloat, device);
     TORCH_CHECK_VALUE(x.dim() == 2 && out.dim() == 2 && weights.dim() == 2 && x.size(1) > 0 &&
@@ -246,7 +246,7 @@ void prefill_expert(const at::Tensor &x, const at::Tensor &order, const at::Tens
                     "invalid prefill workspace tensor");
     };
     check(x, at::kBFloat16, {x.size(0), h});
-    check(order, at::kLong, {routing.numel()});
+    check(order, at::kInt, {routing.numel()});
     check(routing, at::kFloat, {x.size(0), topk});
     check(output, at::kFloat, {x.size(0), h});
     check(gu, at::kBFloat16, {2 * inter, h});

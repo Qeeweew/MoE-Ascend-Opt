@@ -7,9 +7,9 @@ namespace metadata = grouped_metadata;
 extern "C" __global__ __aicpu__ uint32_t grouped_gemm_metadata_kernel(void *raw) {
     const auto &args = *static_cast<GroupedMetadataArguments *>(raw);
     auto *out = args.metadata;
-    int64_t begin = 0, active = 0, status = 0;
-    for (int64_t expert = 0; expert < args.experts; ++expert) {
-        const int64_t end = args.ends[expert];
+    int32_t begin = 0, active = 0, status = 0;
+    for (int32_t expert = 0; expert < args.experts; ++expert) {
+        const int32_t end = args.ends[expert];
         if (end < begin || end > args.capacity) {
             status = 1;
             break;

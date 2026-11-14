@@ -35,10 +35,10 @@ def main(args):
         logits = torch.randn((rows, 384), device=device)
         live = torch.tensor([rows], dtype=torch.int32, device=device)
         storage = torch.empty((rows * 6, width), dtype=torch.float16, device=device)
-        inverse_storage = torch.empty((rows * 6,), dtype=torch.int64, device=device)
+        inverse_storage = torch.empty((rows * 6,), dtype=torch.int32, device=device)
 
         def invoke():
-            routing = router.grouped(logits, valid_rows=live)
+            routing = router.route(logits, valid_rows=live)
             sorted_x, inverse = routes.gather(
                 x, routing, out=storage, inverse=inverse_storage
             )
@@ -75,7 +75,7 @@ def main(args):
     counts = torch.tensor([0, 1, 2, 3, 1, 0, 3, 2], dtype=torch.int64, device=device)
 
     def invoke_dp():
-        routing = router.grouped(logits, dp_counts=counts, dp_stride=stride)
+        routing = router.route(logits, dp_counts=counts, dp_stride=stride)
         gathered, inverse = routes.gather(x, routing)
         return routes.combine(gathered, inverse, routing), routing
 

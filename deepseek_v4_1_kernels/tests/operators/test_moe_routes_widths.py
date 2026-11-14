@@ -8,7 +8,7 @@ from pathlib import Path
 import torch
 import torch_npu  # noqa: F401
 from deepseek_v4_1_kernels.ops.moe_routes import MoERoutes
-from deepseek_v4_1_kernels.ops.router import GroupedRouting
+from deepseek_v4_1_kernels.ops.router import RoutingPlan
 
 
 def main():
@@ -30,15 +30,15 @@ def main():
                 # All slots route to the same expert; duplicates remain separate
                 # weighted contributions, with a deterministic expert-major order.
                 weights_cpu = torch.rand(rows, topk)
-                routing = GroupedRouting(
+                routing = RoutingPlan(
                     torch.zeros((rows, topk), dtype=torch.int32, device="npu"),
                     weights_cpu.npu(),
                     torch.tensor([slots], dtype=torch.int32, device="npu"),
-                    torch.tensor([0, slots], dtype=torch.int64, device="npu"),
-                    torch.arange(slots, dtype=torch.int64, device="npu"),
+                    torch.tensor([0, slots], dtype=torch.int32, device="npu"),
+                    torch.arange(slots, dtype=torch.int32, device="npu"),
                     torch.tensor(
                         [1, slots, 0, 1, 0, 0, slots, 0],
-                        dtype=torch.int64,
+                        dtype=torch.int32,
                         device="npu",
                     ),
                 )

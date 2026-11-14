@@ -12,10 +12,10 @@ def create(case):
     counts = case["counts"]
     if not counts or any(count < 0 for count in counts):
         raise ValueError("nonnegative expert counts required")
-    ends_cpu = np.cumsum(counts, dtype=np.int64)
+    ends_cpu = np.cumsum(counts, dtype=np.int32)
     capacity = case.get("capacity", int(ends_cpu[-1]))
     ends = torch.from_numpy(ends_cpu).npu()
-    out = torch.empty(4 * (len(counts) + 1), dtype=torch.int64, device="npu")
+    out = torch.empty(4 * (len(counts) + 1), dtype=torch.int32, device="npu")
     expected = reference(ends_cpu, capacity)
     valid_words = 4 * (int(expected[0]) + 1)
     operators = load_library()

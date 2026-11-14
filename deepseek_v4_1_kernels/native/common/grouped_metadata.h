@@ -6,13 +6,13 @@
 // the publishing operator/stream owns visibility and lifetime.
 namespace grouped_metadata {
 struct Header {
-    int64_t active_count, total_rows, status, version;
+    int32_t active_count, total_rows, status, version;
 };
 struct Entry {
-    int64_t expert, begin, rows, reserved;
+    int32_t expert, begin, rows, reserved;
 };
-inline constexpr uint32_t kWords = sizeof(Entry) / sizeof(int64_t);
-inline constexpr int64_t kVersion = 1;
+inline constexpr uint32_t kWords = sizeof(Entry) / sizeof(int32_t);
+inline constexpr int32_t kVersion = 1;
 enum HeaderWord : uint32_t { kActiveCount, kTotalRows, kStatus, kVersionWord };
 enum EntryWord : uint32_t { kExpert, kBegin, kRowCount, kReserved };
 static_assert(sizeof(Header) == sizeof(Entry));

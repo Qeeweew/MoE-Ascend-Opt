@@ -44,7 +44,7 @@ def run(args):
         ph, sh = pack(exponents)
         packed, scales = (torch.from_numpy(v).npu() for v in (ph, sh))
         entries = [3, 120, 0, 1, 0, 0, 40, 0, 1, 40, 40, 0, 2, 80, 40, 0]
-        routing = torch.tensor(entries, dtype=torch.int64, device="npu:0")
+        routing = torch.tensor(entries, dtype=torch.int32, device="npu:0")
         storage = torch.full(
             (capacity * n + 512,), 123, dtype=torch.float16, device="npu:0"
         )

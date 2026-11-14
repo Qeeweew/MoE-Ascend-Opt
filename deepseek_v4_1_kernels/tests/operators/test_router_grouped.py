@@ -33,9 +33,9 @@ def run(args):
             ("ids_out", (m, k), torch.int32),
             ("weights_out", (m, k), torch.float32),
             ("counts_out", (e,), torch.int32),
-            ("offsets_out", (e + 1,), torch.int64),
-            ("order_out", (m * k,), torch.int64),
-            ("metadata_out", (4 * (e + 1),), torch.int64),
+            ("offsets_out", (e + 1,), torch.int32),
+            ("order_out", (m * k,), torch.int32),
+            ("metadata_out", (4 * (e + 1),), torch.int32),
         ):
             n = int(np.prod(shape))
             storage = torch.full((n + 64,), -1234, dtype=dtype, device="npu:0")
@@ -88,7 +88,7 @@ def run(args):
             kwargs, guards = allocate(x)
             for live in sorted({0, m, max(m - 1, 0)}):
                 valid = torch.tensor([live], dtype=torch.int32, device="npu:0")
-                result = router.grouped(x, bias, valid_rows=valid, **kwargs)
+                result = router.route(x, bias, valid_rows=valid, **kwargs)
                 check(result, x, bias, live, guards)
         for m in (6, 33):
             stream = torch.npu.Stream()
@@ -101,7 +101,7 @@ def run(args):
                 kwargs, guards = allocate(x)
 
                 def invoke():
-                    return router.grouped(
+                    return router.route(
                         x,
                         bias,
                         alternate_bias=alt,

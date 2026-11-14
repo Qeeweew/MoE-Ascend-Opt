@@ -272,11 +272,11 @@ class StreamedMXFP4MoE:
                 routing_plan.counts, torch.int32, (self.experts,), "expert counts"
             )
             ops._check(
-                routing_plan.offsets, torch.int64, (self.experts + 1,), "expert offsets"
+                routing_plan.offsets, torch.int32, (self.experts + 1,), "expert offsets"
             )
             ops._check(
                 routing_plan.order,
-                torch.int64,
+                torch.int32,
                 (ids.numel(),),
                 "expert route indices",
             )
@@ -290,26 +290,27 @@ class StreamedMXFP4MoE:
                     active.append((expert, offset, count))
                 offset += count
         else:
-            flat = ids.flatten()
-            invalid = ((flat < -1) | (flat >= self.experts)).any()
+            from deepseek_v4_1_kernels.ops.router import Router
+
+            invalid = ((ids < -1) | (ids >= self.experts)).any()
             invalid_weight = ((~torch.isfinite(weights)) & (ids >= 0)).any()
-            counts = torch.zeros(self.experts + 2, dtype=torch.int32, device=x.device)
-            counts.scatter_add_(
-                0, (flat.long() + 1).clamp_(0, self.experts + 1), torch.ones_like(flat)
-            )
-            # Explicit IDs/weights remain accepted by the standalone MoE API.
-            _, order = torch.sort(flat, stable=True)
+            plan = Router(device=self.device).bucket(ids, weights, 0, self.experts)
             summary = (
                 torch.cat(
-                    (counts, invalid.reshape(1).int(), invalid_weight.reshape(1).int())
+                    (
+                        plan.counts,
+                        invalid.reshape(1).int(),
+                        invalid_weight.reshape(1).int(),
+                    )
                 )
                 .cpu()
                 .tolist()
             )
             if summary[-2] or summary[-1]:
                 raise ValueError("invalid MXFP4 route id/weight")
-            active, offset = [], summary[0]
-            for expert, count in enumerate(summary[1 : self.experts + 1]):
+            order = plan.order
+            active, offset = [], 0
+            for expert, count in enumerate(summary[:-2]):
                 if count:
                     active.append((expert, offset, count))
                 offset += count

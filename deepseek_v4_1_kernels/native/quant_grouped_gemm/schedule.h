@@ -14,12 +14,12 @@ struct Tile {
 template <int TileRows, int TileColumns> struct Schedule {
     // Eight-by-eight task swizzle reuses neighboring panels across cores.
     static constexpr uint32_t kSwizzleTiles = 8;
-    __gm__ volatile int64_t *routing;
+    __gm__ volatile int32_t *routing;
     int experts, visit = 0, Panels;
     uint32_t Ntiles;
     int prefix = 0, begin = 0, end = 0, expert = 0, tasks = 0, mtiles = 0;
     __aicore__ inline Schedule(__gm__ uint8_t *p, int e, int panels, int n)
-        : routing((__gm__ volatile int64_t *)p), experts(e), Panels(panels),
+        : routing((__gm__ volatile int32_t *)p), experts(e), Panels(panels),
           Ntiles(n / TileColumns) {
         const int active = int(routing[grouped_metadata::kActiveCount]);
         experts = active < e ? active : e;

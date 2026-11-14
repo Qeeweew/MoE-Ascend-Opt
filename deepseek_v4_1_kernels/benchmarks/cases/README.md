@@ -19,8 +19,8 @@
 | W8A16 dtype对照 | `w8a16_dtype:create` / `w8a16_dtype:suite` | 相同激活数值和默认tile，FP16输入/Cube/输出与BF16配对；共享输入、INT8权重、FP16 scale和workspace地址，输出分别持有。独立FP64参考与改变输入Graph；rows,k,n，可选batches；suite接受相同几何列表 |
 | torch_npu W8A16 对照 | `torch_w8a16:create` / `torch_w8a16:paired_suite` | BF16/G256，二维rows,k,n；统一转置NK weight及匹配转置scale。Torch要求BF16 scale，独立参考与native的FP16产品语义分开。固定输出使用其ACLNN V2 repeatable executor；逐shape检查公开Torch结果与设备任务身份，未修改native kernel |
 | W8A8 固定 AF/native 对照 | `frozen_w8a8:create` | `cases`列表；每项name/case及quantize/gemm的ready路径、ready SHA256；加载原AF二进制，全部张量和workspace地址共享 |
-| router | `routing:router` | top-k / grouped；rows,experts；grouped 需声明 pipeline=local/multi |
-| moe_routes | `routing:moe_routes` | gather/combine：rows,width,stage；`routing:partition`：rows,experts,first,local_experts，可选 pattern=uniform/owned/empty |
+| router | `routing:router` | top-k / plan；rows,experts；grouped=true 时统一 TopK + bucket |
+| moe_routes | `routing:moe_routes` | gather/combine：rows,width,stage；`routing:bucket`：已有 TopK 的融合分桶，rows,experts,first,local_experts，可选 pattern=uniform/owned/empty |
 | engram | `state:engram` | 注册 host 实际读取 / HBM；rows,width,vocab,residency |
 | engram_ops | `state:engram_gate` | gate：rows,branches,width；`state:engram_history` hash/commit：counts,history_tokens,heads,layers,stage |
 | position_quant | `state:position_quant` | RoPE/query/key：rows,heads,width,stage；`state:position_cache` gather/scatter_bf16/scatter_index：rows,width,stage |
@@ -45,3 +45,7 @@ DSV41_NATIVE_DIR=/absolute/versions/<release> DSV41_JIT_CACHE_DIR=/absolute/task
 改变输入/路由/长度后的 Graph 数值资格仍由对应算子测试负责。
 历史 34 个 Event/Graph/msprof-op 驱动已删除；源码与原始结果身份保存在
 `runs/native_conventions_20261108/`，不作为当前可执行接口。
+
+`route_bucket:create` 显式适配冻结 ABI19 与统一 ABI20，对同一全局/EP 面板比较完整规划；
+旧版须传 `--implementation-root`，不将旧 device 入口留在生产库。任务数量不同时使用
+`benchmarks.compare --different-implementations`，保留双方完整逐任务序列。

@@ -52,6 +52,9 @@ def main():
     method.npu_prefill_min_tokens = 1
     gate = Gate(h)
     shared = torch.nn.Linear(h, h, bias=False, dtype=torch.bfloat16, device="npu")
+    # Match the shared-expert adapter weight/dtype contract in this fixture.
+    shared.gate_up_proj = SimpleNamespace(weight=shared.weight, quant_method=None)
+    shared.down_proj = SimpleNamespace(weight=shared.weight, quant_method=None)
     moe = SimpleNamespace(
         tp_size=1,
         moe_ep_size=1,

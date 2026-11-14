@@ -10,8 +10,8 @@ void gather(const at::Tensor &x, const at::Tensor &order, const at::Tensor &meta
     const auto device = x.device();
     check(x, at::kBFloat16, device);
     TORCH_CHECK_VALUE(x.dim() == 2 && topk > 0, "invalid route gather shape");
-    check(order, at::kLong, device, {x.size(0) * topk});
-    check(metadata, at::kLong, device);
+    check(order, at::kInt, device, {x.size(0) * topk});
+    check(metadata, at::kInt, device);
     TORCH_CHECK_VALUE(metadata.dim() == 1 && metadata.numel() >= 2 * route_metadata::kWords &&
                           metadata.numel() % route_metadata::kWords == 0,
                       "invalid grouped metadata");
@@ -21,7 +21,7 @@ void gather(const at::Tensor &x, const at::Tensor &order, const at::Tensor &meta
     TORCH_CHECK_VALUE(sorted.dim() == 2 && sorted.size(1) == x.size(1) &&
                           sorted.size(0) <= x.size(0) * topk,
                       "invalid compact gather capacity");
-    check(inverse, at::kLong, device, {x.size(0) * topk});
+    check(inverse, at::kInt, device, {x.size(0) * topk});
     disjoint({sorted, inverse}, {x, order, metadata});
     if (!x.size(0))
         return;
@@ -43,7 +43,7 @@ void combine(const at::Tensor &values, const at::Tensor &inverse, const at::Tens
     check(ids, at::kInt, device);
     TORCH_CHECK_VALUE(ids.dim() == 2 && values.dim() == 2 && values.size(0) <= ids.numel(),
                       "invalid route combine shape");
-    check(inverse, at::kLong, device, {ids.numel()});
+    check(inverse, at::kInt, device, {ids.numel()});
     check(weights, at::kFloat, device, ids.sizes());
     check(output, at::kBFloat16, device, {ids.size(0), values.size(1)});
     disjoint({output}, {values, inverse, ids, weights});
@@ -59,39 +59,6 @@ void combine(const at::Tensor &values, const at::Tensor &inverse, const at::Tens
     dsv41_route_combine(stream.stream(), blocks, values.data_ptr(), inverse.data_ptr(),
                         ids.data_ptr(), weights.data_ptr(), output.data_ptr(), output.size(0),
                         output.size(1), ids.size(1));
-}
-void partition(const at::Tensor &ids, const at::Tensor &offsets, const at::Tensor &order,
-               const at::Tensor &local_ids, const at::Tensor &counts,
-               const at::Tensor &local_offsets, const at::Tensor &local_order,
-               const at::Tensor &metadata, int64_t first) {
-    const auto device = ids.device();
-    check(ids, at::kInt, device);
-    check(counts, at::kInt, device);
-    check(offsets, at::kLong, device);
-    TORCH_CHECK_VALUE(ids.dim() == 2 && counts.dim() == 1 && offsets.dim() == 1 &&
-                          counts.numel() > 0 && first >= 0 &&
-                          first + counts.numel() < offsets.numel(),
-                      "invalid EP expert range");
-    check(order, at::kLong, device, {ids.numel()});
-    check(local_ids, at::kInt, device, ids.sizes());
-    check(local_offsets, at::kLong, device, {counts.numel() + 1});
-    check(local_order, at::kLong, device, order.sizes());
-    check(metadata, at::kLong, device, {route_metadata::kWords * (counts.numel() + 1)});
-    disjoint({local_ids, counts, local_offsets, local_order, metadata}, {ids, offsets, order});
-
-    const int64_t blocks = core_count(ids.get_device());
-    TORCH_CHECK_VALUE(blocks > 1,
-                      "EP partition needs a metadata actor and at least one route actor");
-
-    c10_npu::NPUGuard guard(ids.device());
-    auto stream = c10_npu::getCurrentNPUStream(ids.get_device());
-    for (const auto &t :
-         {ids, offsets, order, local_ids, counts, local_offsets, local_order, metadata})
-        record(t, stream);
-    dsv41_route_partition(stream.stream(), blocks, ids.data_ptr(), offsets.data_ptr(),
-                          order.data_ptr(), local_ids.data_ptr(), counts.data_ptr(),
-                          local_offsets.data_ptr(), local_order.data_ptr(), metadata.data_ptr(),
-                          ids.numel(), first, counts.numel());
 }
 } // namespace
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
@@ -109,20 +76,6 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
               native_jit::PrepareOnlyScope prepare;
               combine(values, inverse, ids, weights, output);
           });
-    m.def("prepare_route_partition(Tensor ids, Tensor offsets, Tensor order, Tensor local_ids, "
-          "Tensor counts, "
-          "Tensor local_offsets, Tensor local_order, Tensor metadata, int first) -> ()",
-          [](const at::Tensor &ids, const at::Tensor &offsets, const at::Tensor &order,
-             const at::Tensor &local_ids, const at::Tensor &counts, const at::Tensor &local_offsets,
-             const at::Tensor &local_order, const at::Tensor &metadata, int64_t first) {
-              native_jit::PrepareOnlyScope prepare;
-              partition(ids, offsets, order, local_ids, counts, local_offsets, local_order,
-                        metadata, first);
-          });
-    m.def("route_partition(Tensor ids, Tensor offsets, Tensor order, Tensor(a!) local_ids, "
-          "Tensor(b!) counts, Tensor(c!) local_offsets, Tensor(d!) local_order, Tensor(e!) "
-          "metadata, int first) -> ()",
-          &partition);
     m.def("route_gather(Tensor x, Tensor order, Tensor metadata, Tensor(a!) sorted, Tensor(b!) "
           "inverse, int topk) -> ()",
           &gather);

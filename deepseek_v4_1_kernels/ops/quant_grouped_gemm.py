@@ -44,7 +44,7 @@ class NativeGroupedGemm:
     Weights use native NZ C0=16 compressed order, independent of BM/BN.
     MXFP4 scales use startup-packed uint8 natural-order FP16 high bytes,
     with sign-tagged subnormals. FP16 S/2 requires a reference build. Signed INT4
-    retains arbitrary FP16 scales. Routing is always compact INT64 metadata:
+    retains arbitrary FP16 scales. Routing is always compact INT32 metadata:
     [active, valid_rows, 0, 1] followed by [expert, begin, rows, 0].
     """
 
@@ -142,7 +142,7 @@ class NativeGroupedGemm:
                 raise ValueError("MXFP4 requires preprocessed uint8 scales")
         check_tensor(scales, scales.dtype, (self.experts, self.k * self.n // 32), self.device, "scales")
         check_tensor(out, torch.float16, (rows, self.n), self.device, "output")
-        check_tensor(routing, torch.int64, None, self.device, "routing")
+        check_tensor(routing, torch.int32, None, self.device, "routing")
         route_capacity = 4 * (self.experts + 1)
         if routing.ndim != 1 or routing.numel() < route_capacity:
             raise ValueError("compact metadata capacity must cover all experts")

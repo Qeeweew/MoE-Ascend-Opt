@@ -144,9 +144,9 @@ def run(args):
             if end > begin:
                 records += [expert, begin, end - begin, 0]
             begin = end
-        values = torch.full((4 * (e + 1),), -1, dtype=torch.int64)
+        values = torch.full((4 * (e + 1),), -1, dtype=torch.int32)
         values[:4] = torch.tensor([len(records) // 4, begin, 0, 1])
-        values[4 : 4 + len(records)] = torch.tensor(records, dtype=torch.int64)
+        values[4 : 4 + len(records)] = torch.tensor(records, dtype=torch.int32)
         return values
 
     p = torch.empty((e, n * k // 8), dtype=torch.int32, device="npu:0")
@@ -159,7 +159,7 @@ def run(args):
     # Python-FFI mock. No device work is submitted by bind itself.
     probe = p.new_zeros((max(k, n),), dtype=torch.float16)
     xx, yy = probe[:k].view(1, k), probe[:n].view(1, n)
-    gl = p.new_zeros((e,), dtype=torch.int64)
+    gl = p.new_zeros((e,), dtype=torch.int32)
     metadata = metadata_values([0] * e).npu()
     routing = metadata
     # Invalid weight/scale pairs must fail at bind, before any launch.
@@ -257,7 +257,7 @@ def run(args):
             )
         source = (rng.standard_normal((capacity, k)) / 8).astype(np.float16)
         x = torch.from_numpy(source).npu()
-        gl = torch.tensor(ends, dtype=torch.int64, device="npu:0")
+        gl = torch.tensor(ends, dtype=torch.int32, device="npu:0")
         metadata = gl.new_empty(4 * (e + 1))
         metadata.copy_(metadata_values(ends))
         storage = torch.full(
@@ -278,7 +278,7 @@ def run(args):
     row_hints = dict(max_expert_rows=capacity, mean_expert_rows=capacity / e)
     with torch.npu.stream(stream):
         x = torch.empty((capacity, k), dtype=torch.float16, device="npu:0")
-        gl = torch.zeros(e, dtype=torch.int64, device="npu:0")
+        gl = torch.zeros(e, dtype=torch.int32, device="npu:0")
         metadata = gl.new_empty(4 * (e + 1))
         metadata.copy_(metadata_values([0] * e))
         storage = torch.full(
@@ -324,7 +324,7 @@ def run(args):
                     ),
                     flush=True,
                 )
-            gl.copy_(torch.tensor(ends, dtype=torch.int64))
+            gl.copy_(torch.tensor(ends, dtype=torch.int32))
             metadata.copy_(metadata_values(ends))
             out.fill_(123)
             graph.replay()

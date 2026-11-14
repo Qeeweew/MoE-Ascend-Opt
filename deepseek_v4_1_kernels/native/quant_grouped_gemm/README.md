@@ -23,7 +23,7 @@ C0=16（32字节），不含 Width、PACK_N 或 packed-panel-K。压缩权重保
   中间得到精确2×FP4，乘 S/2 后得到原来的 FP16 权重。INT4 跳过中间三步。
 - Cube 继续按有效 M 向16对齐，whole-K FP32 accumulation，经 F322F16 写回；
   量化算法、舍入和 tagged-subnormal 语义未改变。
-- 路由为 INT64 compact metadata：头 `[active,valid_rows,0,1]`，条目
+- 路由为 INT32 compact metadata：头 `[active,valid_rows,0,1]`，条目
   `[expert,begin,rows,0]`。专家及区间合法、非空、互不重叠；未路由输出不写。
   M 无固定上限。Graph 固定地址，允许原地改变输入、权重、scale 和路由。
 

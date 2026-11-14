@@ -111,7 +111,7 @@ def run(args):
         prefix = PackedClippedSwiGLU(dimension=d, dtype="f16", prefix=True)
         source = values(33, d)
         x.copy_(torch.from_numpy(source))
-        count = torch.tensor([33], dtype=torch.int64, device="npu")
+        count = torch.tensor([33], dtype=torch.int32, device="npu")
         with torch.npu.stream(stream):
             prefix(x, rows=count, out=out)
         stream.synchronize()

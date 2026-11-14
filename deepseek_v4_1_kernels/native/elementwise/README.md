@@ -22,7 +22,7 @@ stride 广播。`row_pipeline.h` 显式保持连续FP32算术的NORMAL mask及ba
 host 证明每 actor 至多一个 tile 时选择 single-tile：只有一份 raw/packed。
 RMS 的一次性权重 ready 独占 MTE2_V ID2，与 raw slot0/1 分开；权重 Cast
 与输入 DMA 重叠。固定 FP32 arena 的独立 operands 按32B错开起始相位，
-容量仍由最大合法行宽推导，实际物理宽度进入编译计划。prefix count 仍在设备读取，空 actor 在
+容量仍由最大合法行宽推导，实际物理宽度进入编译计划。prefix count 使用 INT32 `[1]`，直接读取路由 metadata 的 total_rows，仍在设备读取，空 actor 在
 异步工作前返回。streaming 使用两个 slot，按“存 t−2、载 t、算 t−1”推进；
 只有存在后继消费者才发布 reuse credit。raw 和 packed 分别独占所在 pipe pair 的
 ID0/1，没有隐式事件分配。最后 reuse Wait 都在最后 Pack→V_MTE3→DMA 链之前，
