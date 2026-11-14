@@ -15,7 +15,7 @@
 | qli | `qli:create` | score/可选 merge；heads,depth,row_counts,lengths |
 | projection | `dense:projection` | dense / grouped wo_a；rows,k,n，可选 groups/grouped |
 | w8a8 | `dense:w8a8` | quantize+GEMM 两阶段；rows,k,n，可选 batches/group_size/layout |
-| w8a16 实验 | `w8a16:create` / `w8a16:suite` | 同 BF16 输入、同 INT8 权重与原始 FP16 scale 的 W8A8量化+GEMM / W8A16 配对；W8A8 scale按其合同折叠G/2，权重全部含B8启动时repack为NZ。rows,k,n，可选 batches；统一默认tile，suite含显式cases；ledger记录布局。未接入模型 |
+| w8a16 | `w8a16:create` / `w8a16:suite` | 同 BF16 输入、同 INT8 权重与原始 FP16 scale 的 W8A8量化+GEMM / W8A16 配对；W8A8 scale按其合同折叠G/2，权重全部含B8启动时repack为NZ。rows,k,n，可选 batches；统一默认tile，suite含显式cases；ledger记录布局。BF16路径已接入target/draft dense与shared |
 | W8A16 dtype对照 | `w8a16_dtype:create` / `w8a16_dtype:suite` | 相同激活数值和默认tile，FP16输入/Cube/输出与BF16配对；共享输入、INT8权重、FP16 scale和workspace地址，输出分别持有。独立FP64参考与改变输入Graph；rows,k,n，可选batches；suite接受相同几何列表 |
 | torch_npu W8A16 对照 | `torch_w8a16:create` / `torch_w8a16:paired_suite` | BF16/G256，二维rows,k,n；统一转置NK weight及匹配转置scale。Torch要求BF16 scale，独立参考与native的FP16产品语义分开。固定输出使用其ACLNN V2 repeatable executor；逐shape检查公开Torch结果与设备任务身份，未修改native kernel |
 | W8A8 固定 AF/native 对照 | `frozen_w8a8:create` | `cases`列表；每项name/case及quantize/gemm的ready路径、ready SHA256；加载原AF二进制，全部张量和workspace地址共享 |
@@ -45,5 +45,3 @@ DSV41_NATIVE_DIR=/absolute/versions/<release> DSV41_JIT_CACHE_DIR=/absolute/task
 改变输入/路由/长度后的 Graph 数值资格仍由对应算子测试负责。
 历史 34 个 Event/Graph/msprof-op 驱动已删除；源码与原始结果身份保存在
 `runs/native_conventions_20261108/`，不作为当前可执行接口。
-
-`decode_references:create`提供固定输出的24MiB热Add与4096³ BF16/FP16矩阵经验参考；仅用于同卡GM前端/计算诊断，不作为物理HBM或硬件理论屋顶。
