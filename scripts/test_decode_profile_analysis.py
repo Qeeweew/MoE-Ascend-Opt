@@ -2,13 +2,10 @@
 
 import copy
 import csv
-import json
-import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
-from report_dsv41_decode_profile import hardware_memory
 from analyze_dsv41_decode_profile import family, summarize_events, summarize_trace, summarize_tasks, union_us
 
 
@@ -97,29 +94,6 @@ class TimingAnalysisTest(unittest.TestCase):
         result = summarize_tasks(rows, 2)
         self.assertEqual(result["families"]["dense_shared_w8a16_gemm"]["task_time_share_pct"], 40)
         self.assertAlmostEqual(result["kernels"][1]["metrics_duration_weighted"]["aiv_mte3_ratio"], 0.5)
-
-    def test_hbm_sums_four_channels_in_matched_window_and_rejects_missing_data(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            work = dict(clock_anchor=dict(unix_ns=10e9, monotonic_ns=1e9),
-                        profile_started_unix_ns=10e9,
-                        requests=[dict(events=[[1e9, 1], [5e9, 512]])])
-            (root / "workload.json").write_text(json.dumps(work))
-            for device in range(8):
-                path = root / str(device)
-                path.mkdir()
-                with sqlite3.connect(path / "hbm.db") as conn:
-                    conn.execute("CREATE TABLE HBMbwData(device_id,timestamp,bandwidth,hbmid,event_type)")
-                    conn.executemany("INSERT INTO HBMbwData VALUES(?,?,?,?,?)",
-                        ((device, 10e9 + i * 10e6, 1024, c, e)
-                         for i in range(251) for c in range(4) for e in ("read", "write")))
-            result = hardware_memory(root)
-            self.assertAlmostEqual(result["read_GBps_per_rank"], 4 * 1024**3 / 1e9)
-            self.assertAlmostEqual(result["window_seconds"], 2.1)
-            with sqlite3.connect(root / "0/hbm.db") as conn:
-                conn.execute("DELETE FROM HBMbwData WHERE hbmid=3")
-            with self.assertRaises(AssertionError):
-                hardware_memory(root)
 
     def test_pair_same_forward_and_reject_startup_and_ragged_batches(self):
         def row(step, bs, prefix, draft, target):

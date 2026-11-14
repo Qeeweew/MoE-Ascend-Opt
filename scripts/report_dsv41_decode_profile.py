@@ -1,4 +1,4 @@
-"""Combine matched decode event rounds, device task shares and hardware HBM.
+"""Combine the latest decode event rounds and device task shares.
 
 This is an offline report: no NPU work is launched. Task sums include overlap
 and collective waits; they are never substituted for unprofiled forward time.
@@ -8,7 +8,6 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import sqlite3
 import statistics
 from collections import defaultdict
 from pathlib import Path
@@ -43,51 +42,6 @@ def aggregate_tasks(ranks, roles):
                             metrics_duration_weighted=metrics))
     return dict(task_sum_ms_per_step_per_rank=total, families=result,
                 kernels=sorted(details, key=lambda r: r["ms_per_step_per_rank"], reverse=True))
-
-
-def hardware_memory(case):
-    """Read CANN 9.1 HBMbwData, sum four channels, trim full-batch guards.
-
-    CANN's bandwidth column uses MiB/s despite the exported MB/s label.
-    Hardware timestamps are epoch ns. SSE uses this host's monotonic clock.
-    """
-    work = json.loads((case / "workload.json").read_text())
-    anchor = work["clock_anchor"]
-    offset = anchor["unix_ns"] - anchor["monotonic_ns"]
-    begin = max(r["events"][0][0] for r in work["requests"]) + offset
-    begin = max(begin, work["profile_started_unix_ns"])
-    end = min(r["events"][-1][0] for r in work["requests"]) + offset
-    databases = sorted(case.rglob("hbm.db"))
-    assert len(databases) == 8, (case, len(databases))
-    rows_by_device = {}
-    for path in databases:
-        with sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True) as conn:
-            rows = conn.execute("SELECT device_id,timestamp,bandwidth,hbmid,event_type FROM HBMbwData ORDER BY timestamp").fetchall()
-        device = rows[0][0]
-        assert device not in rows_by_device
-        rows_by_device[device] = rows
-        begin = max(begin, rows[0][1])
-        end = min(end, rows[-1][1])
-    begin += 200_000_000
-    end -= 200_000_000
-    assert end - begin > 1_000_000_000, (case, "short common HBM window", begin, end)
-    per_device = {}
-    for device, rows in rows_by_device.items():
-        samples = defaultdict(dict)
-        for _, timestamp, bandwidth, channel, event in rows:
-            if begin <= timestamp <= end:
-                key = (channel, event)
-                assert key not in samples[timestamp]
-                samples[timestamp][key] = bandwidth * 1024**2 / 1e9
-        expected = {(channel, event) for channel in range(4) for event in ("read", "write")}
-        assert len(samples) >= 100 and all(set(r) == expected for r in samples.values()), (case, device)
-        per_device[str(device)] = dict(samples=len(samples), **{
-            event + "_GBps": statistics.fmean(sum(v for (c, e), v in row.items() if e == event) for row in samples.values())
-            for event in ("read", "write")})
-    return dict(window_unix_ns=[begin, end], window_seconds=(end - begin) / 1e9,
-                per_device=per_device,
-                read_GBps_per_rank=statistics.fmean(r["read_GBps"] for r in per_device.values()),
-                write_GBps_per_rank=statistics.fmean(r["write_GBps"] for r in per_device.values()))
 
 
 def combine(events, profiles, *, warmup_rounds=1):
@@ -144,13 +98,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--events", type=Path, required=True)
     parser.add_argument("--profiles", type=Path, required=True)
-    parser.add_argument("--system-memory", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     summary = combine(json.loads(args.events.read_text()), json.loads(args.profiles.read_text()))
-    if args.system_memory:
-        for batch, row in summary.items():
-            row["hbm"] = hardware_memory(args.system_memory / f"c{batch}.r1")
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     with (args.output / "operators.csv").open("w") as f:

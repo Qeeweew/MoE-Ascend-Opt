@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -45,17 +44,12 @@ def main():
                         help="Prime Radix prefixes from this concurrency (default 64); 0 keeps cold inputs")
     parser.add_argument("--reuse-primed-cache", action="store_true",
                         help="Prime the largest cohort once, retaining its fixed prefixes between decode rounds")
-    parser.add_argument("--system-memory-seconds", type=int, default=0,
-                        help="Collect hardware HBM at 100 Hz separately from task profiling")
-    parser.add_argument("--system-devices", default="0,1,2,3,4,5,6,7")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if min(args.concurrency) < 1 or args.rounds < 1 or args.num_profile_steps < 1:
         parser.error("concurrency, rounds and num-profile-steps must be positive")
     if not 1 <= args.start_after_tokens < args.tokens - 64:
         parser.error("leave at least 64 output tokens after profiler starts")
-    if args.system_memory_seconds < 0 or (args.system_memory_seconds and not args.events_only):
-        parser.error("hardware memory sampling requires --events-only and positive seconds")
     args.output.mkdir(parents=True, exist_ok=True)
     info = request(args.url, "/server_info")
     assert not info.get("disable_cuda_graph"), "keep NPU Graph enabled"
@@ -128,30 +122,12 @@ def main():
                 )
                 started_ns = time.time_ns()
                 clock_anchor = dict(unix_ns=started_ns, monotonic_ns=time.monotonic_ns())
-                memory_command = None
-                memory_process = None
-                if args.system_memory_seconds:
-                    memory_command = ["msprof", f"--sys-devices={args.system_devices}",
-                                      f"--sys-period={args.system_memory_seconds}",
-                                      "--sys-hardware-mem=on", "--sys-hardware-mem-freq=100",
-                                      "--ai-core=off", "--task-time=off", "--ascendcl=off",
-                                      "--export=off", f"--output={(dest / 'system-memory').resolve()}"]
-                    with (dest / "system-memory.log").open("w") as log:
-                        memory_process = subprocess.Popen(memory_command, stdout=log, stderr=subprocess.STDOUT)
                 response = None if args.events_only else request(args.url, "/start_profile", profile)
                 ended_ns = time.time_ns()
                 assert response is None or not isinstance(response, dict) or response.get("success", True), response
                 with lock:
                     after_counts = counts.copy()
                 rows = [f.result() for f in futures]
-            if memory_process is not None:
-                if memory_process.wait(timeout=120):
-                    raise RuntimeError(f"hardware memory collection failed: {dest}")
-                # Parse only: avoid exporting a large system timeline. CANN's
-                # decoded HBMbwData retains the hardware timestamps and units.
-                with (dest / "system-memory-parse.log").open("w") as log:
-                    subprocess.run(["msprof", "--parse=on", f"--output={(dest / 'system-memory').resolve()}"],
-                                   stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
             assert all(r["response"]["meta_info"]["prompt_tokens"] == args.input_tokens for r in rows)
             assert all((r["response"]["meta_info"]["cached_tokens"] > 0 if priming
                         else r["response"]["meta_info"]["cached_tokens"] == 0) for r in rows)
@@ -163,7 +139,7 @@ def main():
                 reuse_primed_cache=args.reuse_primed_cache,
                 requested_profile=profile, profile_response=response,
                 profile_started_unix_ns=started_ns, profile_returned_unix_ns=ended_ns,
-                clock_anchor=clock_anchor, system_memory_command=memory_command,
+                clock_anchor=clock_anchor,
                 completion_tokens_before_profile=before_counts,
                 completion_tokens_after_profile=after_counts, requests=rows,
             )
