@@ -10,6 +10,7 @@
 | `decode_v41.json` | 6 token 的真实主模型/Indexer/Engram/共享专家维度；384专家的重复/分散路由、32K context、2048个QLI候选块，以及其他 native 组件 |
 | `ep8_prefill_v41.json` | 默认DP8/EP8的全宽expert：单卡48专家、24,576行（8×4096 token×top-k6÷EP8），gate/up K5120/N4608、down K2304/N5120，分别验证既有BM128/BM256；合成均匀路由，不声称是完整MoE延迟 |
 | `prefill_v41.json` | 2048 token、真实层 K/N 和32K context；完整384专家路由、主 attention、W8A8、mHC 与状态更新。DSpark调度和startup decode仍在其适用面板单测，不虚构prefill调用 |
+| `w8a16_v41.json` | 独立 BF16 G256 W8A8量化+GEMM / 单 mixed W8A16 配对；7种真实投影各覆盖M1/M6/M16/M48/M4096，另wo_b M256，共36项。W8A8全部权重含B8启动时repack为NZ；统一默认tile，无逐shape覆盖。用 `benchmarks.cases.w8a16:suite` 采集；M≤64全行独立参考，大M首/中/尾行参考及完整输出finite检查 |
 
 大矩阵 projection/W8A8 在完整输出上检查 finite；W8A8 的全部 Q/scale 精确比较，
 另以首/中/尾行独立 FP64/INT64 dot 检查输出。小 batch 全行独立比较。

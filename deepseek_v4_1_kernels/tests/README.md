@@ -30,6 +30,10 @@ deepseek_v4_1_kernels/.venv/bin/python -m deepseek_v4_1_kernels.tests \
 | `support/` | 输入fixture、canary、压缩MoE与独立CPU参考支持 |
 
 pytest 默认只收集 `unit/`，避免把设备资格脚本的参数误认成 fixture。
+`operators:test_w8a16` 使用 `--physical N --output NEW_DIR` 验证独立 G256 W8A16 的
+完整数值、非默认 stream、输入/权重/scale 更新 Graph 和 canary；加 `--exhaustive`
+枚举24,576个允许的FP16 scale位型×256个INT8值，比较identity dot的全部非零BF16位型。
+它不将BF16激活降为FP16，不采集性能。性能配对见 `benchmarks/cases/w8a16.py`。
 设备脚本仍可通过完整模块名独立运行，参数见各模块 `--help`。
 `--` 后的参数原样传入选中脚本，只有单个用例接受的参数不要用于整组。
 

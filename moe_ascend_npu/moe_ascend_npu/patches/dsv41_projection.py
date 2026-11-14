@@ -180,7 +180,7 @@ def apply():
     @wraps(original_wo_a)
     def wo_a(o, weight, *args, **kwargs):
         if enabled() and weight.dtype == torch.int8:
-            from moe_ascend_npu.patches.dsv41_w8a8 import project_wo_a
+            from moe_ascend_npu.patches.dsv41_w8a16 import project_wo_a
 
             return project_wo_a(o, weight)
         if (

@@ -111,9 +111,11 @@ def main():
             f"Eight ranks: attention DP{attn_dp}/TP{8 // attn_dp}, MoE EP{moe_ep}/TP{8 // moe_ep}",
             flush=True,
         )
-    w8a8 = os.environ["MOE_DSV41_W8A8"] == "1"
-    if w8a8:
-        for name in ("w8a8_quantize", "w8a8"):
+    w8a16 = os.environ["MOE_DSV41_W8A16"] == "1"
+    if w8a16:
+        # G256 quantization runs only while loading weights; forward consumes
+        # BF16 activations directly and requires the new repacked-weight ABI.
+        for name in ("w8a8_quantize", "w8a16", "prepare_w8a16"):
             getattr(library, name)
     try:
         if os.environ.get("DSV41_DRAFT_PAGE_METADATA_NATIVE") == "1":
@@ -123,10 +125,10 @@ def main():
             f"{error}\nRebuild the selected native library with page_metadata"
         ) from error
     print(
-        f"Physical NPUs: {','.join(physical)}; W8A8 G256: target={int(w8a8)} "
-        f"draft={int(w8a8 and os.environ.get('MOE_DSV41_DRAFT_W8A8', '1') == '1')} "
-        f"shared={int(w8a8 and os.environ.get('MOE_DSV41_SHARED_W8A8', '1') == '1')}; "
-        f"quantization={'ascendc' if w8a8 else 'disabled'}",
+        f"Physical NPUs: {','.join(physical)}; W8A16 G256: target={int(w8a16)} "
+        f"draft={int(w8a16 and os.environ.get('MOE_DSV41_DRAFT_W8A16', '1') == '1')} "
+        f"shared={int(w8a16 and os.environ.get('MOE_DSV41_SHARED_W8A16', '1') == '1')}; "
+        f"weight quantization={'ascendc, N16 repack' if w8a16 else 'disabled'}; dense activation quantization=disabled",
         flush=True,
     )
     print(f"Native kernels: {native_library_path()}", flush=True)

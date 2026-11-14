@@ -321,7 +321,7 @@ class DSparkDraftTest(unittest.TestCase):
             from moe_ascend_npu.patches.mxfp4_offload import stream_experts_enabled
             model.load_weights(ExpertCheckpoint(model_path, draft=True) if stream_experts_enabled() else weights())
             DefaultModelLoader.postprocess_weights(model, torch.device("npu:0"))
-            from moe_ascend_npu.patches.dsv41_w8a8 import enabled_for
+            from moe_ascend_npu.patches.dsv41_w8a16 import enabled_for
 
             for stage in model.stages:
                 self.assertEqual(stage.mlp.experts.quant_method.e, 128)

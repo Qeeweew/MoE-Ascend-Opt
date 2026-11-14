@@ -156,9 +156,9 @@ def apply() -> None:
     @wraps(original_get_method)
     def get_method(config, layer, prefix):
         if getattr(config, _MARKER, False) and isinstance(layer, LinearBase):
-            from moe_ascend_npu.patches.dsv41_w8a8 import W8A8LinearMethod, enabled_for
+            from moe_ascend_npu.patches.dsv41_w8a16 import W8A16LinearMethod, enabled_for
 
-            return W8A8LinearMethod() if enabled_for(config, prefix) else UnquantizedLinearMethod()
+            return W8A16LinearMethod() if enabled_for(config, prefix) else UnquantizedLinearMethod()
         if getattr(config, _MARKER, False) and os.environ.get("MOE_DSV41_NPU_EXPERTS") == "1":
             from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
             if isinstance(layer, FusedMoE):
@@ -176,12 +176,12 @@ def apply() -> None:
     loader._get_quantization_config = get_config
     Fp8Config.get_quant_method = get_method
     deepseek_v4._prepare_deepseek_v4_weights = prepare
-    from moe_ascend_npu.patches import dsv41_w8a8
+    from moe_ascend_npu.patches import dsv41_w8a16
 
-    dsv41_w8a8.apply()
+    dsv41_w8a16.apply()
     logger.debug(
-        "V4.1/910B: BF16 checkpoint decoding; G256 W8A8 target=%s draft=%s shared=%s",
-        dsv41_w8a8.enabled(),
-        dsv41_w8a8.enabled() and os.environ.get("MOE_DSV41_DRAFT_W8A8", "1") == "1",
-        dsv41_w8a8.enabled() and os.environ.get("MOE_DSV41_SHARED_W8A8", "1") == "1",
+        "V4.1/910B: BF16 checkpoint decoding; G256 W8A16 target=%s draft=%s shared=%s",
+        dsv41_w8a16.enabled(),
+        dsv41_w8a16.enabled() and os.environ.get("MOE_DSV41_DRAFT_W8A16", "1") == "1",
+        dsv41_w8a16.enabled() and os.environ.get("MOE_DSV41_SHARED_W8A16", "1") == "1",
     )

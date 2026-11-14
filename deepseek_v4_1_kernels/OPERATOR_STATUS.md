@@ -1,5 +1,24 @@
 # V4.1 / 910B 算子交付清单
 
+2026-11-14：独立 [G256 W8A16 实验](native/w8a16/README.md) 保留单 mixed kernel、
+双 bridge panel、独立 A1/B1 事件、MMAD/FIX unit flag2/3与8×8 swizzle；B8的batch/M/N
+tile共用persistent任务池。统一默认tile，无具体K/N组合特判；已撤回未交付实验。
+当前固定版本44项独立数值/Graph/canary/one-hot、21项配对fixture Graph及CPU单测6项通过。
+21项二维shape两轮普通msprof配对均快于torch_npu：M6约1.25–1.99倍、M4096约1.05–1.30倍；
+双方FP16/BF16 scale/product舍入边界不同，不能称等精度比较。B8不在Torch二维接口直接支持域。
+Torch配对M4096 MFU：wo_b/shared_up约91%，其他二维投影约55–85%；B8不参与Torch对照。
+另完成36项W8A8量化+GEMM配对，包含七种几何的M1/6/16/48/4096及wo_b M256；
+所有W8A8权重含B8统一NZ启动repack，36项独立数值/变更输入Graph通过，两轮普通msprof通过。
+M6的wkv/wo_b/shared_down更快，wq_a/wo_a/shared_up更慢，wq_b一轮相当、一轮更快；
+M4096仅wkv更快，其他六项更慢。当前W8A16不能全面超过W8A8；完整分项与双轮结果见README。
+全shape 90% MFU和小M 800GB/s目标仍未完成。
+后续按用户2026-11-14指令，模型dense/shared接入已从W8A8切换为W8A16，
+启动时INT8与raw FP16 scale做N16 repack，forward不量化激活。
+73项相关CPU检查、12项接入数值/改变输入Graph，以及DP8/EP8的target/draft
+Graph1..8、16短请求、八路4096-token prefill和3840-token前缀重放通过。
+这不构成任务质量或W8A16全模型性能提升验收；本轮接入合同见
+[包架构](../moe_ascend_npu/docs/architecture.md#v41-dense--shared-w8a16-接入合同)。
+
 2026-11-13：persistent 发射已分离 constexpr 最大 worker 预算与运行时 blockDim，
 删除 host 可排除的空闲核 return。构建、数值/Graph、JIT 复用及性能复测结论见
 [本轮验收](docs/native_refactor_validation.md#persistent-blockdim)；本轮未重新验收全模型。

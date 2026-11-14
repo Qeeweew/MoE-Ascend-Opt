@@ -414,3 +414,32 @@ sglang launch-server --model-path ... \
 5. **SOC 版本**：仅验证 `Ascend910_9382`（910B3）；其它 SoC 需调整 `build_kernels.sh` 参数并可能需修改 kernel tiling。
 6. **patch 依赖 SGLang 内部 API**：基于 sglang 0.5.13.post1 的具体符号（类名/方法名/参数顺序）。SGLang 升级后若这些符号变动，patch 可能失效，需重新对齐。
 7. **rank 0 假设**：offload 的 `create_weights` 当前仅 rank 0 处理权重存储，多卡场景需注意（`tp_rank != 0` 直接 return）。
+
+## V4.1 dense / shared W8A16 接入合同
+
+2026-11-14：主模型、draft dense 与独立 shared experts 已将原 W8A8 路径切换为
+`dsv41_w8a16.W8A16LinearMethod`。沿用逐本地矩阵 BF16 checkpoint staging、
+INT8 G256 权重量化；scale 保留 raw FP16，不再乘128。加载完成后调用
+`ops.w8a16.repack_weight`，权重物理布局为 `[N/16,K,16]`，scale为
+`[N/16,K/256,16]`。Parameter仍保留上游 `[N,K]` 形状及loader属性，
+`wo_a` 的上游3D view按同一storage指针转交batched W8A16，不解释为原始NK矩阵。
+只在post-load执行一次repack，不存FP16/BF16展开权重，不在forward中量化激活。
+
+M与输入/输出地址是运行时数据，K/N、weight batches及dtype来自实际层；tile策略
+沿用独立W8A16。每种实际输入几何在Graph前bind/prepare；热调用只读取预备的
+plan、调用者输出与当前stream的共享workspace。workspace按device/stream/dtype/
+BN/BK隔离并持有稳定地址，Graph中缺少预热直接报错，不编译或临时分配workspace。
+不改device布局、事件与同步，沿用native/w8a16的资源/事件合同。
+
+删除模型forward的INT8激活/scale scratch与quantize发射，主开关及draft/shared
+独立BF16对照开关改为`MOE_DSV41_W8A16`、`MOE_DSV41_DRAFT_W8A16`、
+`MOE_DSV41_SHARED_W8A16`。验证覆盖merged shard加载、raw scale/repack、
+普通与batched投影、BF16输出/addend、改变输入Graph及真实模型调用冒烟；
+独立kernel既有性能结论不替代集成或全模型质量验收。
+
+已通过73项相关CPU检查、12项真实NPU接入数值/改变输入Graph检查，及8×910B3
+DP8/EP8真实checkpoint服务冒烟：target/draft Graph1..8，16个短请求、八路4096-token
+prefill与3840-token前缀命中重放，输出logprob均有限。默认native构建已包含w8a16。
+加载完成后的两步forward设备trace在8张卡均观测到`w8a16_kernel`，
+未出现旧`w8a8` GEMM或其激活量化任务；此采样仅核对执行身份，不作延迟对比。
+原始结果位于忽略目录`runs/w8a16-integration-20261114/`；未重新测量全模型性能或质量。

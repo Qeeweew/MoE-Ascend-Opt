@@ -1,4 +1,4 @@
-"""Target/draft dense projections and shared experts -> G256 W8A8.
+"""Target/draft dense projections and shared experts -> G256 W8A16.
 
 Weights quantize as each local checkpoint matrix finishes loading. Only one
 BF16 local matrix is staged; persistent parameters are INT8 from construction.
@@ -18,11 +18,11 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 logger = logging.getLogger(__name__)
 
 _WO_A = weakref.WeakValueDictionary()
-_SCRATCH = {}
+_WORKSPACES = {}
 
 
 def enabled():
-    return os.environ.get("MOE_DSV41_W8A8") == "1"
+    return os.environ.get("MOE_DSV41_W8A16") == "1"
 
 
 def enabled_for(quant_config, prefix=""):
@@ -30,51 +30,13 @@ def enabled_for(quant_config, prefix=""):
         return False
     # Keep target weights fixed when comparing the former BF16 exceptions.
     if "shared_experts" in prefix.split("."):
-        return os.environ.get("MOE_DSV41_SHARED_W8A8", "1") == "1"
+        return os.environ.get("MOE_DSV41_SHARED_W8A16", "1") == "1"
     if getattr(quant_config, "_moe_dsv41_is_draft", False):
-        return os.environ.get("MOE_DSV41_DRAFT_W8A8", "1") == "1"
+        return os.environ.get("MOE_DSV41_DRAFT_W8A16", "1") == "1"
     return True
 
 
-class QuantScratch:
-    """One reusable quantization arena per stream, shared by every projection."""
-
-    def __init__(self):
-        self.q = self.scale = None
-        # Captured graphs may still address an older generation after growth.
-        self.retired = []
-        self.captured = False
-
-    def get(self, x):
-        batched = x.ndim == 3
-        m, k = x.shape[0], x.shape[-1]
-        b = x.shape[1] if batched else 1
-        count, groups = m * b * k, m * b * (k // 256)
-        capturing = torch.npu.is_current_stream_capturing()
-        if self.q is None or self.q.numel() < count:
-            if capturing:
-                raise RuntimeError("warm W8A8 scratch before Graph capture")
-            if self.q is not None and self.captured:
-                self.retired.append((self.q, self.scale))
-            self.q = self.scale = None
-            self.captured = False
-            q = torch.empty(count, dtype=torch.int8, device=x.device)
-            scale = torch.empty(count // 256, dtype=torch.float16, device=x.device)
-            self.q, self.scale = q, scale
-        self.captured |= capturing
-        qshape = (b, m, k) if batched else (m, k)
-        sshape = (b, k // 256, m) if batched else (k // 256, m)
-        return self.q[:count].view(qshape), self.scale[:groups].view(sshape)
-
-
-def scratch(x):
-    key = (x.device.index, torch.npu.current_stream().npu_stream)
-    if key not in _SCRATCH:
-        _SCRATCH[key] = QuantScratch()
-    return _SCRATCH[key].get(x)
-
-
-class W8A8LinearMethod(UnquantizedLinearMethod):
+class W8A16LinearMethod(UnquantizedLinearMethod):
     """Keep SGLang's checkpoint sharding and collectives around the new GEMM."""
 
     def create_weights(
@@ -101,13 +63,14 @@ class W8A8LinearMethod(UnquantizedLinearMethod):
     def setup(self, layer, partitions):
         self.n, self.k = layer.weight.shape
         if self.k % 256 or self.n % 128:
-            raise ValueError(f"W8A8 G256 requires K256/N128, got N{self.n}/K{self.k}")
+            raise ValueError(f"W8A16 G256 requires K256/N128, got N{self.n}/K{self.k}")
         self.parts = tuple(partitions)
         self.loaded, self.pending = set(), None
         self.batches = 1
-        self.layout = "NZ"
+        self.finalized = False
+        self.plans = {}
         layer.register_buffer(
-            "w8a8_scale",
+            "w8a16_scale",
             torch.empty(
                 (self.k // 256, self.n), dtype=torch.float16, device=layer.weight.device
             ),
@@ -116,6 +79,8 @@ class W8A8LinearMethod(UnquantizedLinearMethod):
         original = layer.weight.weight_loader
 
         def load(param, value, *args, **kwargs):
+            if self.finalized:
+                raise RuntimeError("load W8A16 checkpoint weights before repacking")
             if self.pending is None:
                 self.pending = torch.nn.Parameter(
                     torch.empty(
@@ -130,44 +95,58 @@ class W8A8LinearMethod(UnquantizedLinearMethod):
                 self.loaded.update(range(len(self.parts)))
             else:
                 if not isinstance(shard, int) or not 0 <= shard < len(self.parts):
-                    raise ValueError(f"unknown W8A8 merged checkpoint shard: {shard}")
+                    raise ValueError(f"unknown W8A16 merged checkpoint shard: {shard}")
                 self.loaded.add(shard)
             if len(self.loaded) == len(self.parts):
-                from deepseek_v4_1_kernels.ops.w8a8 import (
-                    fold_weight_scales_,
-                    quantize_bf16_group,
-                    w8a8_quant_rows,
-                )
+                from deepseek_v4_1_kernels.ops.w8a8 import quantize_bf16_group
 
                 quantize_bf16_group(
                     self.pending,
                     param,
-                    layer.w8a8_scale,
+                    layer.w8a16_scale,
                     K=self.k,
-                    ROWS=w8a8_quant_rows(self.n),
                     GROUP_SIZE=256,
                 )
-                fold_weight_scales_(layer.w8a8_scale, group_size=256)
                 self.pending = None
             return result
 
         layer.weight.weight_loader = load
 
     def process_weights_after_loading(self, layer):
-        import torch_npu
+        from deepseek_v4_1_kernels.ops.w8a16 import W8A16, repack_weight
 
-        from deepseek_v4_1_kernels.ops.w8a8 import W8A8Group
-
+        if self.finalized:
+            return
         if self.pending is not None or len(self.loaded) != len(self.parts):
-            raise RuntimeError("incomplete W8A8 checkpoint matrix")
-        if self.batches == 1:
-            layer.weight.data = torch_npu.npu_format_cast(layer.weight.data, 29)
-        else:
-            # wo_a is read as a 3D checkpoint view by the official model.
-            # Keep ND so that view remains a zero-copy operation.
-            self.layout = "linear"
+            raise RuntimeError("incomplete W8A16 checkpoint matrix")
+        weight, scales = repack_weight(layer.weight.detach(), layer.w8a16_scale)
+        # Retain the upstream NK parameter shape and loader attributes. Its
+        # storage now follows N16/K/16 and only our W8A16 path may consume it.
+        layer.weight.data = weight.view(self.n, self.k)
+        layer.w8a16_scale = scales
+        self.weight = layer.weight.view(self.n // 16, self.k, 16)
+        if self.batches > 1:
             _WO_A[layer.weight.data_ptr()] = layer
-        self.op = W8A8Group(group_size=256, weight_layout=self.layout)
+        self.op = W8A16()
+        self.finalized = True
+
+    def _launch(self, layer, x, output):
+        stream = torch.npu.current_stream(x.device).npu_stream
+        geometry = (x.device, x.dtype, tuple(x.shape), stream)
+        prepared = self.plans.get(geometry)
+        if prepared is None:
+            if torch.npu.is_current_stream_capturing():
+                raise RuntimeError("warm the actual W8A16 shape and stream before Graph capture")
+            call = self.op.bind(x, self.weight, layer.w8a16_scale, out=output)
+            key = (x.device, x.dtype, stream, call.plan[1], call.plan[2])
+            workspace = _WORKSPACES.setdefault(key, call.workspace)
+            # Retain no activation/output: eager output lifetimes and captured
+            # addresses belong to the caller, while geometry is address-free.
+            prepared = call.native, call.plan, workspace
+            self.plans[geometry] = prepared
+        native, plan, workspace = prepared
+        native.w8a16(x, self.weight, layer.w8a16_scale, output, workspace, *plan)
+        return output
 
     def apply(self, layer, x, bias=None):
         shape = x.shape[:-1] + (self.n,)
@@ -179,14 +158,7 @@ class W8A8LinearMethod(UnquantizedLinearMethod):
         if x.numel() == 0:
             return output
         flat = x.reshape(-1, self.k)
-        call = self.op.bind(
-            flat,
-            layer.weight,
-            layer.w8a8_scale,
-            out=output.view(-1, self.n),
-            scratch=scratch(flat),
-        )
-        call()
+        self._launch(layer, flat, output.view(-1, self.n))
         if bias is not None:
             output.add_(bias)
         return output
@@ -195,16 +167,15 @@ class W8A8LinearMethod(UnquantizedLinearMethod):
         return self.apply(layer, x, bias).add_(addend)
 
     def batched(self, layer, x):
-        if x.shape[0] == 0:
-            return x.new_empty((0, self.batches, self.n // self.batches))
-        return self.op.bind(x, layer.weight, layer.w8a8_scale, scratch=scratch(x))()
+        out = x.new_empty((x.shape[0], self.batches, self.n // self.batches))
+        return self._launch(layer, x, out) if x.shape[0] else out
 
 
 def project_wo_a(x, weight):
     layer = _WO_A.get(weight.data_ptr())
     if layer is None:
         raise RuntimeError(
-            "W8A8 wo_a weight was not finalized after checkpoint loading"
+            "W8A16 wo_a weight was not finalized after checkpoint loading"
         )
     return layer.quant_method.batched(layer, x)
 
@@ -217,7 +188,7 @@ def apply():
     torch.npu.config.allow_internal_format = True
 
     original = MqaAttentionBase.__init__
-    if getattr(original, "_dsv41_w8a8", False):
+    if getattr(original, "_dsv41_w8a16", False):
         return
 
     @wraps(original)
@@ -228,12 +199,12 @@ def apply():
             # Upstream intentionally gives wo_a no FP8 quant method; its
             # forward reads the parameter directly for a batched contraction.
             layer.weight.data = torch.empty_like(layer.weight, dtype=torch.int8)
-            method = W8A8LinearMethod()
+            method = W8A16LinearMethod()
             method.setup(layer, (layer.weight.shape[0],))
             method.batches = self.n_local_groups
             layer.quant_method = method
 
-    init._dsv41_w8a8 = True
+    init._dsv41_w8a16 = True
     MqaAttentionBase.__init__ = init
 
     original_post_load = DeepseekV4ForCausalLM.post_load_weights
@@ -259,7 +230,7 @@ def apply():
                 if any(f".experts.{field}" in name for field in
                        ("gate_up_packed", "gate_up_scales", "down_packed", "down_scales"))
                 else "g256_scales"
-                if name.endswith("w8a8_scale")
+                if name.endswith("w8a16_scale")
                 else "dense_int8"
                 if tensor.dtype == torch.int8
                 else str(tensor.dtype)
@@ -274,7 +245,7 @@ def apply():
             )
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
-                "W8A8 resident weights GiB by storage: %s; total=%.3f; allocated=%.3f reserved=%.3f",
+                "W8A16 resident weights GiB by storage: %s; total=%.3f; allocated=%.3f reserved=%.3f",
                 {k: round(v / 2**30, 4) for k, v in totals.items()},
                 sum(totals.values()) / 2**30,
                 torch.npu.memory_allocated() / 2**30,

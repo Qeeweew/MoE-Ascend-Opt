@@ -34,8 +34,8 @@ ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash scripts/serve_dsv41_8npu.sh
 | `PYTORCH_NPU_ALLOC_CONF` | `expandable_segments:True,per_process_memory_fraction:0.94`，为 CANN 独立分配保留空间 |
 | `DSV41_NATIVE_DIR` | `deepseek_v4_1_kernels/build/native`，包含运行时维度 MoE GEMM 的统一扩展 |
 | `TASK_QUEUE_ENABLE` | `0`，Torch 与 ACL 直接提交 |
-| `MOE_DSV41_W8A8` | `1`，主模型/draft dense、shared experts 均使用 G256 |
-| `MOE_DSV41_DRAFT_W8A8` / `MOE_DSV41_SHARED_W8A8` | `1` / `1`；分别设 `0` 恢复原 BF16 对照 |
+| `MOE_DSV41_W8A16` | `1`，主模型/draft dense、shared experts 均使用 G256 |
+| `MOE_DSV41_DRAFT_W8A16` / `MOE_DSV41_SHARED_W8A16` | `1` / `1`；分别设 `0` 恢复原 BF16 对照 |
 | `MOE_DSV41_MOE_SP` | `1`，在符合条件的 MoE 边界启用本地 token 分片 |
 | `MOE_DSV41_MOE_SCRATCH_REUSE` | `1`，串行阶段复用同一专家激活存储 |
 | `MOE_DSV41_MOE_COMPACT_PREFILL` | `1`，eager EP prefill 按本地容量缩容，满足安全上界时可跳过计数；decode/verify Graph 保留保守容量 |
@@ -91,9 +91,10 @@ DSpark三层draft仍使用分页SWA。实施合同、参考实现与验收入口
 ## 数据与通信合同
 
 主 attention、SWA、C1/C2 KV 保留 BF16；Indexer K cache 为 INT8。
-主模型/draft 的 dense 投影和 shared experts 使用 G256 W8A8，输入/输出为 BF16，激活 scale
-保持原值，权重 scale 在加载时一次性预折叠 `G/2`。普通 INT8 权重使用 NZ，
-batched `wo_a` 保留 ND。shared experts 独立复制到每张 NPU。
+主模型/draft 的 dense 投影和 shared experts 使用 G256 W8A16，输入/输出为 BF16，
+forward不量化激活。加载后INT8权重repack为N16布局，FP16权重scale保持raw值，
+不再预折叠`G/2`；普通投影和batched `wo_a`均使用该布局。
+shared experts 独立复制到每张 NPU。
 
 路由专家保留 MXFP4 压缩权重与 8-bit 分组 scale（主模型/draft 统一为交错 FP16 高字节，符号标记与精确缩放覆盖次正规数），decode/medium/prefill 均使用 Ascend C grouped GEMM；
 模型边界为 BF16，专家中间张量为 FP16，统计与累加按算子合同使用 FP32。

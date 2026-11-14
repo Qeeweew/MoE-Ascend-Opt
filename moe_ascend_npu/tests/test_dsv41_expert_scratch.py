@@ -7,7 +7,6 @@ import pytest
 import torch
 from moe_ascend_npu.patches.dsv41_dp_buffers import RowBuffer
 from moe_ascend_npu.patches.dsv41_npu_moe import ExpertScratch
-from moe_ascend_npu.patches.dsv41_w8a8 import QuantScratch
 
 
 @pytest.mark.parametrize("hidden,width", [(8, 4), (4, 8), (8, 3)])
@@ -323,29 +322,6 @@ def test_large_dp_arena_is_released_before_returning_to_single_request(kind):
     assert torch.all(graph_value == 11)
 
 
-def test_quantization_arena_releases_eager_generations_and_preserves_graph():
-    arena = QuantScratch()
-    with patch.object(torch.npu, "is_current_stream_capturing", return_value=False):
-        arena.get(torch.empty(8, 256))
-        old = [weakref.ref(arena.q), weakref.ref(arena.scale)]
-        arena.get(torch.empty(9, 256))
-        assert all(ref() is None for ref in old)
-        assert arena.q.numel() == 9 * 256 and not arena.retired
-    with patch.object(torch.npu, "is_current_stream_capturing", return_value=True):
-        graph = arena.get(torch.empty(9, 256))
-        graph[0].fill_(7)
-        with pytest.raises(RuntimeError, match="before Graph capture"):
-            arena.get(torch.empty(10, 256))
-    with patch.object(torch.npu, "is_current_stream_capturing", return_value=False):
-        arena.get(torch.empty(10, 256))
-        eager = [weakref.ref(arena.q), weakref.ref(arena.scale)]
-        arena.get(torch.empty(11, 256))
-    assert all(ref() is None for ref in eager)
-    assert len(arena.retired) == 1
-    assert graph[0].data_ptr() == arena.retired[0][0].data_ptr()
-    assert torch.all(graph[0] == 7)
-
-
 def test_collective_buffer_reuses_rows_and_preserves_captured_generations():
     arena = RowBuffer(torch.device("cpu"), 8, torch.bfloat16)
     with patch.object(torch.npu, "is_current_stream_capturing", return_value=False):
@@ -388,17 +364,17 @@ def test_prefill_fusion_scope_restores_state_without_output_pool():
     assert prefill_fusion_state() is None
 
 
-def test_w8a8_projection_outputs_are_independently_owned():
+def test_w8a16_projection_outputs_are_independently_owned():
     from types import SimpleNamespace
 
-    from moe_ascend_npu.patches.dsv41_w8a8 import W8A8LinearMethod
+    from moe_ascend_npu.patches.dsv41_w8a16 import W8A16LinearMethod
 
     method = SimpleNamespace(
         k=256, n=25600, apply_into=lambda layer, x, out, bias: out.fill_(7)
     )
     x = torch.zeros(6, 256, dtype=torch.bfloat16)
-    output = W8A8LinearMethod.apply(method, object(), x)
-    again = W8A8LinearMethod.apply(method, object(), x)
+    output = W8A16LinearMethod.apply(method, object(), x)
+    again = W8A16LinearMethod.apply(method, object(), x)
     again.fill_(9)
     assert output.shape == (6, 25600) and torch.all(output == 7)
     assert output.data_ptr() != again.data_ptr()

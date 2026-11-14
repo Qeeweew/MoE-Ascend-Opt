@@ -74,6 +74,10 @@
       "backend": "jit"
     },
     {
+      "name": "w8a16",
+      "backend": "jit"
+    },
+    {
       "name": "projection",
       "backend": "jit"
     },

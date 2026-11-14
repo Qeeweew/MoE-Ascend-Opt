@@ -15,19 +15,21 @@ SGLang，不修改 SGLang 或 sgl-kernel-npu 源码。
 
 ## 精度与计算路径
 
-- 主模型和 draft 的原 FP8 dense 投影、shared experts 默认使用 INT8 W8A8 G256，
-  加载时量化并预折叠权重 scale。普通投影使用 NZ，batched `wo_a` 保留 ND；
-  算子输入/输出为 BF16。G256量化和GEMM统一使用提前编译的 Ascend C，权重加载、prefill/decode、
-  eager/Graph使用同一量化实现，无量化后端选择开关。
-  量化保留FP16 scale和FP32 RNE，按INT8硬件饱和到`[-128,127]`，不额外排除−128。
+- 主模型和 draft 的原 FP8 dense 投影、shared experts 默认使用 INT8 W8A16 G256。
+  启动时由BF16加载矩阵量化INT8权重，保留raw FP16 scale，不乘旧W8A8的128倍。
+  普通投影和batched `wo_a`均repack成ND存储的`[N/16,K,16]`及
+  scale `[N/16,K/256,16]`；Parameter保留上游NK形状，不能再按原始NK读取其内容。
+  激活和输出保持BF16，prefill/decode、eager/Graph直接调用W8A16，forward不量化激活。
+  权重量化使用FP16 scale、FP32 RNE与INT8硬件饱和`[-128,127]`。
 - 主 attention、SWA、C1/C2 KV 为 BF16；Indexer K cache 为 INT8。
 - Engram 主机表保持 FP8/E8M0 压缩，命中行解码为 BF16。
 - routed experts 在主机保持压缩 MXFP4。decode/verify 与小行数 prefill 使用
   CPU × group-32 INT8 激活，CPU 内部完成 FP32 规约；大行数 prefill 使用 NPU
   流式 MXFP4 → BF16。shared experts 独立放 NPU。
 - CPU NUMA TP 与模型 TP 独立：默认四个 NUMA 节点，每节点20个计算 worker。
-- 两个入口共享 mHC 融合、W8A8、原生 Torch-NPU 扩展和 allocator 设置。
+- 两个入口共享 mHC 融合、W8A16、原生 Torch-NPU 扩展和 allocator 设置。
   `TASK_QUEUE_ENABLE=0` 保持现有 Torch 与 ACL 提交顺序。
+  旧`MOE_DSV41_W8A8`系列开关已替换为下表的`MOE_DSV41_W8A16`系列。
 - 单卡默认开启 CED、encoder SWA bounded replay、Radix、DSpark 和 target/draft
   NPU Graph。CED 按最后 KV source 确定切点，晚层仅保留 prompt 尾部140个 query；
   更早的 chunk 只留一个占位 query，不写 target SWA ring。
@@ -48,6 +50,10 @@ SGLang，不修改 SGLang 或 sgl-kernel-npu 源码。
 target/draft Graph1..8、16个短请求、八路4096-token prefill及3840-token缓存前缀重放，
 输出logprob均有限；任务质量、跨batch一致性与完整encoder replay仍未验收。
 此前AF版本的服务性能和接受率不能替代当前版本的对应验收。
+
+2026-11-14的W8A16接入已完成INT8/raw-scale repack及12项独立接入数值/改变输入Graph
+检查，并重新通过上述DP8/EP8短请求、4096-token prefill、前缀重放和Graph1..8冒烟。
+该回归检查有限生成与接入正确性，不构成质量或端到端性能提升结论。
 
 ## 安装与构建
 
@@ -112,7 +118,7 @@ MOE_DSV41_NPU_PREFILL=0 ASCEND_RT_VISIBLE_DEVICES=0 \
 
 | 配置 | 默认值 / 语义 |
 |---|---|
-| `MOE_DSV41_W8A8` | `1`；设 `0` 使用原 dense BF16 路径 |
+| `MOE_DSV41_W8A16` | `1`；设 `0` 使用原 dense BF16 路径 |
 | `DSV41_ENABLE_CED` | `1`；设 `0` 关闭脚本默认 CED |
 | `DSV41_ENABLE_ENCODER_REPLAY` | `1`；单卡请求私有 SWA 与合并 replay，设 `0` 使用分页 target SWA |
 | `DSV41_ENABLE_DSPARK` | `1`；每次五个 draft token 加一个 target anchor |
@@ -132,8 +138,8 @@ MOE_DSV41_NPU_PREFILL=0 ASCEND_RT_VISIBLE_DEVICES=0 \
 | `DSV41_MODEL_PATH` | `/mnt/models/DeepSeek-V4.1-Flash-1017` |
 | `DSV41_PORT` | `31086` |
 | `TASK_QUEUE_ENABLE` | `0` |
-| `MOE_DSV41_W8A8` | `1`；主模型、draft dense 与 shared experts 使用 G256；设 `0` 全部使用 BF16 |
-| `MOE_DSV41_DRAFT_W8A8` / `MOE_DSV41_SHARED_W8A8` | `1` / `1`；分别设 `0` 可恢复 draft dense / shared 的 BF16 对照，主模型 dense 保持原设置 |
+| `MOE_DSV41_W8A16` | `1`；主模型、draft dense 与 shared experts 使用 G256；设 `0` 全部使用 BF16 |
+| `MOE_DSV41_DRAFT_W8A16` / `MOE_DSV41_SHARED_W8A16` | `1` / `1`；分别设 `0` 可恢复 draft dense / shared 的 BF16 对照，主模型 dense 保持原设置 |
 | `DSV41_WATCHDOG_TIMEOUT` / `SGLANG_WARMUP_TIMEOUT` | `1800` / `1800` 秒，供权重加载、预热和 Graph 捕获使用 |
 | `PYTORCH_NPU_ALLOC_CONF` | `expandable_segments:True,per_process_memory_fraction:0.94` |
 

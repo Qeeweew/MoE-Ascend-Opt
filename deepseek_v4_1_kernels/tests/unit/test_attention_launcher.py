@@ -20,7 +20,7 @@ def launcher(tmp_path):
     recorder.write_text(
         "#!/usr/bin/env python3\nimport json, os, sys\n"
         "print(json.dumps(sys.argv[1:]))\n"
-        "keys = ('MOE_DSV41_NPU_EXPERTS', 'MOE_DSV41_MOE_SP', 'MOE_DSV41_W8A8', 'TASK_QUEUE_ENABLE')\n"
+        "keys = ('MOE_DSV41_NPU_EXPERTS', 'MOE_DSV41_MOE_SP', 'MOE_DSV41_W8A16', 'TASK_QUEUE_ENABLE')\n"
         "print(json.dumps({k: os.getenv(k) for k in keys}), file=sys.stderr)\n"
     )
     recorder.chmod(0o755)
@@ -147,7 +147,7 @@ def test_single_card_profile(launcher):
     environment = json.loads(result.stderr.splitlines()[-1])
     assert environment["MOE_DSV41_NPU_EXPERTS"] == "0"
     assert environment["MOE_DSV41_MOE_SP"] == "0"
-    assert environment["MOE_DSV41_W8A8"] == "1"
+    assert environment["MOE_DSV41_W8A16"] == "1"
     assert environment["TASK_QUEUE_ENABLE"] == "0"
 
 

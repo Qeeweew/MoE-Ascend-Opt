@@ -42,18 +42,18 @@ def _forward(
     if hidden_states.dtype != torch.bfloat16:
         raise ValueError("V4.1 MXFP4 overlap expects BF16 activations")
     if hasattr(self, "shared_experts"):
-        from moe_ascend_npu.patches.dsv41_w8a8 import W8A8LinearMethod
+        from moe_ascend_npu.patches.dsv41_w8a16 import W8A16LinearMethod
 
         for projection in (self.shared_experts.gate_up_proj, self.shared_experts.down_proj):
             expected = (
-                torch.int8 if isinstance(projection.quant_method, W8A8LinearMethod)
+                torch.int8 if isinstance(projection.quant_method, W8A16LinearMethod)
                 else torch.bfloat16
             )
             if (
                 projection.weight.dtype != expected
                 or projection.weight.device != hidden_states.device
             ):
-                raise ValueError("V4.1 shared experts require NPU BF16 or G256 W8A8 weights")
+                raise ValueError("V4.1 shared experts require NPU BF16 or G256 W8A16 weights")
     if not hasattr(self, "_dsv41_router"):
         self._dsv41_router = Router(device=hidden_states.device)
 

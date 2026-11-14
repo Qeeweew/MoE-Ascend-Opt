@@ -1,0 +1,366 @@
+{
+  "model_config_sha256": "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
+  "scope": "Current unified BF16 G256 W8A16 versus default-policy W8A8 with all weights repacked to NZ, including B8 activation quantization + GEMM. Seven real K/N geometries (including B8) each at M1/M6/M16/M48/M4096, plus wo_b M256. No per-case tiling overrides. Synthetic values, changed inputs, resident pair; no full-model claim.",
+  "cases": [
+    {
+      "name": "wq_a_m1",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 1,
+        "k": 5120,
+        "n": 1280,
+        "batches": 1
+      }
+    },
+    {
+      "name": "wq_b_m1",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 1,
+        "k": 1280,
+        "n": 32768,
+        "batches": 1
+      }
+    },
+    {
+      "name": "wkv_m1",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 1,
+        "k": 5120,
+        "n": 512,
+        "batches": 1
+      }
+    },
+    {
+      "name": "wo_a_m1",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 1,
+        "k": 4096,
+        "n": 1024,
+        "batches": 8
+      }
+    },
+    {
+      "name": "wo_b_m1",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 1,
+        "k": 8192,
+        "n": 5120,
+        "batches": 1
+      }
+    },
+    {
+      "name": "shared_up_m1",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 1,
+        "k": 5120,
+        "n": 4608,
+        "batches": 1
+      }
+    },
+    {
+      "name": "shared_down_m1",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 1,
+        "k": 2304,
+        "n": 5120,
+        "batches": 1
+      }
+    },
+    {
+      "name": "wq_a_m6",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 6,
+        "k": 5120,
+        "n": 1280,
+        "batches": 1
+      }
+    },
+    {
+      "name": "wq_b_m6",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 6,
+        "k": 1280,
+        "n": 32768,
+        "batches": 1
+      }
+    },
+    {
+      "name": "wkv_m6",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 6,
+        "k": 5120,
+        "n": 512,
+        "batches": 1
+      }
+    },
+    {
+      "name": "wo_a_m6",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 6,
+        "k": 4096,
+        "n": 1024,
+        "batches": 8
+      }
+    },
+    {
+      "name": "wo_b_m6",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 6,
+        "k": 8192,
+        "n": 5120,
+        "batches": 1
+      }
+    },
+    {
+      "name": "shared_up_m6",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 6,
+        "k": 5120,
+        "n": 4608,
+        "batches": 1
+      }
+    },
+    {
+      "name": "shared_down_m6",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 6,
+        "k": 2304,
+        "n": 5120,
+        "batches": 1
+      }
+    },
+    {
+      "name": "wq_a_m16",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 16,
+        "k": 5120,
+        "n": 1280,
+        "batches": 1
+      }
+    },
+    {
+      "name": "wq_b_m16",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 16,
+        "k": 1280,
+        "n": 32768,
+        "batches": 1
+      }
+    },
+    {
+      "name": "wkv_m16",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 16,
+        "k": 5120,
+        "n": 512,
+        "batches": 1
+      }
+    },
+    {
+      "name": "wo_a_m16",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 16,
+        "k": 4096,
+        "n": 1024,
+        "batches": 8
+      }
+    },
+    {
+      "name": "wo_b_m16",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 16,
+        "k": 8192,
+        "n": 5120,
+        "batches": 1
+      }
+    },
+    {
+      "name": "shared_up_m16",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 16,
+        "k": 5120,
+        "n": 4608,
+        "batches": 1
+      }
+    },
+    {
+      "name": "shared_down_m16",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 16,
+        "k": 2304,
+        "n": 5120,
+        "batches": 1
+      }
+    },
+    {
+      "name": "wq_a_m48",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 48,
+        "k": 5120,
+        "n": 1280,
+        "batches": 1
+      }
+    },
+    {
+      "name": "wq_b_m48",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 48,
+        "k": 1280,
+        "n": 32768,
+        "batches": 1
+      }
+    },
+    {
+      "name": "wkv_m48",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 48,
+        "k": 5120,
+        "n": 512,
+        "batches": 1
+      }
+    },
+    {
+      "name": "wo_a_m48",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 48,
+        "k": 4096,
+        "n": 1024,
+        "batches": 8
+      }
+    },
+    {
+      "name": "wo_b_m48",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 48,
+        "k": 8192,
+        "n": 5120,
+        "batches": 1
+      }
+    },
+    {
+      "name": "shared_up_m48",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 48,
+        "k": 5120,
+        "n": 4608,
+        "batches": 1
+      }
+    },
+    {
+      "name": "shared_down_m48",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 48,
+        "k": 2304,
+        "n": 5120,
+        "batches": 1
+      }
+    },
+    {
+      "name": "wq_a_m4096",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 4096,
+        "k": 5120,
+        "n": 1280,
+        "batches": 1
+      }
+    },
+    {
+      "name": "wq_b_m4096",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 4096,
+        "k": 1280,
+        "n": 32768,
+        "batches": 1
+      }
+    },
+    {
+      "name": "wkv_m4096",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 4096,
+        "k": 5120,
+        "n": 512,
+        "batches": 1
+      }
+    },
+    {
+      "name": "wo_a_m4096",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 4096,
+        "k": 4096,
+        "n": 1024,
+        "batches": 8
+      }
+    },
+    {
+      "name": "wo_b_m4096",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 4096,
+        "k": 8192,
+        "n": 5120,
+        "batches": 1
+      }
+    },
+    {
+      "name": "shared_up_m4096",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 4096,
+        "k": 5120,
+        "n": 4608,
+        "batches": 1
+      }
+    },
+    {
+      "name": "shared_down_m4096",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 4096,
+        "k": 2304,
+        "n": 5120,
+        "batches": 1
+      }
+    },
+    {
+      "name": "wo_b_m256",
+      "factory": "deepseek_v4_1_kernels.benchmarks.cases.w8a16:create",
+      "case": {
+        "rows": 256,
+        "k": 8192,
+        "n": 5120,
+        "batches": 1
+      }
+    }
+  ]
+}
