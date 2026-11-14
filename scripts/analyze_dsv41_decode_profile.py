@@ -188,8 +188,8 @@ def summarize_trace(path, *, skip_steps=0):
             host_groups[r["Name"]].append(r)
         host = sorted([
             dict(name=name, calls=len(values),
-                 self_ms_per_step=sum(float(r["Host Self Duration(us)"]) for r in values) / len(target_runs) / 1000,
-                 total_ms_per_step=sum(float(r["Host Total Duration(us)"]) for r in values) / len(target_runs) / 1000)
+                 self_ms_per_step=sum(float(r["Host Self Duration(us)"]) for r in values) / captured_steps / 1000,
+                 total_ms_per_step=sum(float(r["Host Total Duration(us)"]) for r in values) / captured_steps / 1000)
             for name, values in host_groups.items()
         ], key=lambda r: r["self_ms_per_step"], reverse=True)[:25]
     stage_path = path.parent / "step_trace_time.csv"
@@ -197,7 +197,7 @@ def summarize_trace(path, *, skip_steps=0):
     if stage_path.exists():
         with stage_path.open() as source:
             stage = [
-                {k: float(v) / len(target_runs) / 1000 for k, v in r.items() if k not in ("Device_id", "Step")}
+                {k: float(v) / captured_steps / 1000 for k, v in r.items() if k not in ("Device_id", "Step")}
                 for r in csv.DictReader(source)
             ]
     return dict(
@@ -211,6 +211,7 @@ def summarize_trace(path, *, skip_steps=0):
         discarded_prefix=dict(tasks=len(discarded_prefix), task_sum_ms=sum(r["duration"] for r in discarded_prefix) / 1000),
         outside_graphs=summarize_tasks(outside, len(target_runs)),
         host_top_operators=host, device_stage_ms_per_step=stage,
+        host_and_stage_scope="whole capture, including skipped profiler steps",
         graphs=graphs, **summarize_tasks(rows, len(target_runs)),
     )
 
