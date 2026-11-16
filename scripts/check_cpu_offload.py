@@ -20,7 +20,7 @@ if "moe_ascend_npu._bootstrap" in sys.modules:
     raise SystemExit("remove the legacy moe_ascend_npu.pth hook")
 spec = importlib.util.find_spec("nanovllm_ext")
 if spec is None or Path(spec.origin).parent.resolve() != Path(os.environ["NANOVLLM_LIBRARY_DIR"]).resolve():
-    raise SystemExit("build/select the CPU extension with python Int8-gemm/build.py")
+    raise SystemExit("build/select the CPU extension with python cpu_moe/build.py")
 import nanovllm_ext
 try:
     torch.classes.nanovllm.NpuCallbackManager

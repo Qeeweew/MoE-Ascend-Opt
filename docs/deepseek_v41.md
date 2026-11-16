@@ -11,7 +11,7 @@ source /usr/local/Ascend/cann-9.1.0/set_env.sh
 python -m pip install -e ../dsv4.1-npu-opt/sglang/python --no-deps --no-build-isolation
 python -m pip install -e moe_ascend_npu --no-deps --no-build-isolation
 python -m pip install blake3 deepseek-recipe==0.2.0
-python Int8-gemm/build.py --jobs 2
+python cpu_moe/build.py --jobs 2
 python -m sglang.srt.hardware_backend.npu.dsv41.kernels.build \
   --output ../dsv4.1-npu-opt/sglang/build/cpu-offload-native --jobs 2
 python -m moe_ascend_npu.build --jobs 2
@@ -22,7 +22,7 @@ CPU和补充native组件均在独立workspace构建，按内容身份发布至`v
 补充组件ABI1。补充组件使用独立`moe_offload`注册，并复用SGLang的host helpers
 和DeepJIT headers。修改或切换publication后重启进程。
 
-CPU-only离线构建可用`python Int8-gemm/build.py --cpu-only --output Int8-gemm/build/cpu-only`。
+CPU-only离线构建可用`python cpu_moe/build.py --cpu-only --output cpu_moe/build/cpu-only`。
 它不提供NPU callback或服务入口，适合独立CPU验证。
 旧安装若仍有自动补丁`moe_ascend_npu.pth`，升级时移除该hook；当前机器已移除。
 
@@ -50,7 +50,7 @@ capture/verify/decode沿用CPU callback Graph路径。
 | `DSV41_MODEL_PATH` | `/mnt/models/DeepSeek-V4.1-Flash-1017` |
 | `DSV41_NATIVE_DIR` | SGLang的`build/cpu-offload-native` |
 | `MOE_OFFLOAD_NATIVE_DIR` | 本仓库`moe_ascend_npu/build/prefill` |
-| `NANOVLLM_LIBRARY_DIR` | `Int8-gemm/build/cpu/current` |
+| `NANOVLLM_LIBRARY_DIR` | `cpu_moe/build/cpu/current` |
 | `NANOVLLM_TP_SIZE` / `NANOVLLM_TP_THREADS_PER_NODE` | CPU NUMA TP=4 / 每节点20 worker |
 | `DSV41_MAX_RUNNING_REQUESTS` | 8，同时生成默认Graph batch列表 |
 | `DSV41_PREFILL_CHUNK_SIZE` | 32768 |

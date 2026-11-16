@@ -79,7 +79,7 @@ python -m moe_ascend_npu.build
 ASCEND_RT_VISIBLE_DEVICES=7 ASCEND_DEVICE_ID=0 TASK_QUEUE_ENABLE=0 \
 DSV41_NATIVE_DIR="$PWD/../dsv4.1-npu-opt/sglang/build/cpu-offload-native" \
 MOE_OFFLOAD_NATIVE_DIR="$PWD/moe_ascend_npu/build/prefill" \
-PYTHONPATH="$PWD/Int8-gemm/build/cpu/current:$PWD/moe_ascend_npu/tests:${PYTHONPATH:-}" \
+PYTHONPATH="$PWD/cpu_moe/build/cpu/current:$PWD/moe_ascend_npu/tests:${PYTHONPATH:-}" \
   python moe_ascend_npu/tests/test_mxfp4_prefill.py
 ```
 

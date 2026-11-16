@@ -1,6 +1,6 @@
 # MXFP4 × INT8 CPU MoE
 
-CPU引擎位于`Int8-gemm/mxfp4_moe*`，SGLang method为
+CPU引擎位于`cpu_moe/src/core/mxfp4_moe*`，SGLang method为
 `moe_ascend_npu.integrations.mxfp4.MXFP4OffloadMethod`。
 包含gate/up/down、SwiGLU、路由gather/scatter、NUMA切分与CPU规约。
 NPU模型适配来自SGLang分支，本仓库不再有通用NPU补丁。
@@ -55,7 +55,7 @@ NPU使用BF16计算，与CPU INT8激活路径不逐位相同。
 ## 构建和验证
 
 安装与服务命令见[部署](deepseek_v41.md)。独立CPU API保持原名：
-使用离线publication时，先将`Int8-gemm/build/cpu/current`加入`PYTHONPATH`；
+使用离线publication时，先将`cpu_moe/build/cpu/current`加入`PYTHONPATH`；
 启动脚本和测试入口会自动选择该路径。
 
 ```python
@@ -69,14 +69,14 @@ out = moe.forward(x_cpu, ids_int32_cpu, routing_fp32_cpu)
 ```
 
 ```bash
-bash Int8-gemm/test/run_mxfp4.sh
-python Int8-gemm/build.py
-LIBRARY=$(readlink -e Int8-gemm/build/cpu/current/nanovllm_ext*.so)
-NANOVLLM_TP_THREADS_PER_NODE=2 python Int8-gemm/test/test_mxfp4_moe.py --library "$LIBRARY"
-NANOVLLM_TP_THREADS_PER_NODE=2 python Int8-gemm/test/test_mxfp4_moe_checkpoint.py \
+bash cpu_moe/tests/run_mxfp4.sh
+python cpu_moe/build.py
+LIBRARY=$(readlink -e cpu_moe/build/cpu/current/nanovllm_ext*.so)
+NANOVLLM_TP_THREADS_PER_NODE=2 python cpu_moe/tests/test_mxfp4_moe.py --library "$LIBRARY"
+NANOVLLM_TP_THREADS_PER_NODE=2 python cpu_moe/tests/test_mxfp4_moe_checkpoint.py \
   /mnt/models/DeepSeek-V4.1-Flash-1017 --library "$LIBRARY" --stream
 ASCEND_RT_VISIBLE_DEVICES=7 ASCEND_DEVICE_ID=0 \
-  python Int8-gemm/test/test_mxfp4_moe_npu.py --library "$LIBRARY" --cpu-tp 4
+  python cpu_moe/tests/test_mxfp4_moe_npu.py --library "$LIBRARY" --cpu-tp 4
 # SGLang adapter和prefill完整命令见moe_ascend_npu/tests/run_all.sh。
 ```
 

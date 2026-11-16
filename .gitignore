@@ -4,6 +4,9 @@
 # independent AscendFlow Git worktree
 /AscendFlow/
 
+# Local model evaluation data.
+/datasets/
+
 # Retired kernel workspace: preserve local environments and experiment output.
 /deepseek_v4_1_kernels/
 
@@ -36,3 +39,5 @@ logs/
 # python cache
 __pycache__/
 *.pyc
+.pytest_cache/
+.ruff_cache/

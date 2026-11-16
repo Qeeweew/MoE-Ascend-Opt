@@ -11,7 +11,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from dsv41_benchmark_utils import fixed_length_prompts, flush_cache
+from scripts.benchmarks.dsv41_benchmark_utils import fixed_length_prompts, flush_cache
 
 
 def request(url, path, body=None):

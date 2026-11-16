@@ -15,7 +15,7 @@ python -m pip install -e moe_ascend_npu --no-deps --no-build-isolation
 python -m pip install blake3 deepseek-recipe==0.2.0
 
 # 分别构建 CPU 引擎、SGLang NPU 后端、offload prefill 补充组件。
-python Int8-gemm/build.py
+python cpu_moe/build.py
 python -m sglang.srt.hardware_backend.npu.dsv41.kernels.build \
   --output ../dsv4.1-npu-opt/sglang/build/cpu-offload-native --jobs 2
 python -m moe_ascend_npu.build
@@ -30,11 +30,14 @@ CPU 内部 NUMA TP 默认4，各节点20个计算 worker，与模型 TP 独立�
 
 | 目录 | 职责 |
 |---|---|
-| `Int8-gemm/` | 压缩权重/repack、NEON GEMM、完整 CPU MoE、NUMA 线程池与 NPU callback |
+| `cpu_moe/src/core/` | 压缩权重/repack、NEON GEMM、完整 CPU MoE 与 NUMA 线程池 |
+| `cpu_moe/src/bindings/`、`src/bridge/` | Torch 绑定与 NPU callback；构建入口见 [CPU 工程](cpu_moe/README.md) |
+| `cpu_moe/tests/`、`benchmarks/` | CPU 独立参考、桥接验收与微基准 |
 | `moe_ascend_npu/src/moe_ascend_npu/integrations/` | SGLang 插件、checkpoint 接入、shared/routed 调度 |
 | `moe_ascend_npu/src/moe_ascend_npu/offload/` | Graph/eager context、streaming prefill、pinned NUMA memory |
 | `moe_ascend_npu/native/mxfp4_prefill/` | 唯一保留的 NPU 补充组件，使用独立 `moe_offload` namespace |
-| `scripts/` | 单卡启动、检查、性能与 replay 验证客户端 |
+| `scripts/` | 单卡启动、检查与 HTTP 冒烟；[工具入口](scripts/README.md) |
+| `scripts/benchmarks/`、`profiling/` | 性能客户端、profile 采集与离线分析 |
 | `docs/` | 用法、数值合同、验收边界 |
 
 部署见 [docs/deepseek_v41.md](docs/deepseek_v41.md)，

@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 import torch
-from test_mxfp4_moe import load_library
+from cpu_moe.tests.test_mxfp4_moe import load_library
 
 
 def main():

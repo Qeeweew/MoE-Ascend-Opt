@@ -5,6 +5,8 @@
 | 内容 | 入口 |
 |---|---|
 | 安装、构建、启动与配置 | [部署](deepseek_v41.md) |
+| CPU 源码布局、独立构建和测试 | [CPU 工程](../cpu_moe/README.md) |
+| HTTP 冒烟、基准、profile 与离线测试入口 | [脚本](../scripts/README.md) |
 | 重构边界与当前验证 | [CPU offload 重构](design/cpu_offload_refactor.md) |
 | MXFP4 完整 CPU MoE / NUMA TP / Graph | [CPU MoE](mxfp4_cpu_moe.md) |
 | MXFP4 GEMM 数值合同 | [CPU GEMM](mxfp4_cpu_gemm.md) |

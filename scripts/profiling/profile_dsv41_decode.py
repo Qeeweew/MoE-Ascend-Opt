@@ -18,8 +18,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from benchmark_dsv41_decode import generate, request
-from dsv41_benchmark_utils import fixed_length_prompts, flush_cache, prime_cache
+from scripts.benchmarks.benchmark_dsv41_decode import generate, request
+from scripts.benchmarks.dsv41_benchmark_utils import fixed_length_prompts, flush_cache, prime_cache
 
 TASK = (
     "Explain in detail how CPU caches, memory bandwidth, matrix multiplication, "

@@ -30,8 +30,8 @@ FP32 subnormal，精确构造其位模式；255 是 NaN，加载时拒绝。
 
 ## 实现与优化
 
-- `Int8-gemm/mxfp4_gemm.{h,cpp}`：Torch 独立 API、权重重排、激活量化、基线 kernel 和 GEMM dispatch。
-- `Int8-gemm/mxfp4_gemm_neon.h`：显式 NEON/SDOT 调度，逐 K8 解码，K32 内展开四步。
+- `cpu_moe/src/core/mxfp4_gemm.{h,cpp}`：Torch 独立 API、权重重排、激活量化、基线 kernel 和 GEMM dispatch。
+- `cpu_moe/src/core/mxfp4_gemm_neon.h`：显式 NEON/SDOT 调度，逐 K8 解码，K32 内展开四步。
   FP32 输出累加器跨组保留在寄存器，计算循环没有栈读写。
 - MR=1..8 均有编译期模板特化；单 token 和双 token 使用紧凑激活布局。
   MR=1..4 使用 NR=8，MR=5..8 使用 NR=4；后者复用既有 4 行激活及紧凑尾块，
@@ -49,19 +49,19 @@ FP32 subnormal，精确构造其位模式；255 是 NaN，加载时拒绝。
 
 ```bash
 # 无 Torch/NPU 依赖的正确性和单核性能测试，CPU 0
-bash Int8-gemm/test/run_mxfp4.sh --benchmark 0
+bash cpu_moe/tests/run_mxfp4.sh --benchmark 0
 
 # 使用真实 checkpoint 的完整 w1、w3、w2，逐项对照独立 FP64 参考
-python Int8-gemm/test/check_mxfp4_checkpoint.py /mnt/models/DeepSeek-V4.1-Flash-1017
+python cpu_moe/tests/check_mxfp4_checkpoint.py /mnt/models/DeepSeek-V4.1-Flash-1017
 
 # 独立编译并校验 Torch 入口
-MAX_JOBS=2 python Int8-gemm/test/test_mxfp4_torch.py
+MAX_JOBS=2 python cpu_moe/tests/test_mxfp4_torch.py
 
 # 完整 nanovllm_ext 包构建
-pip install -e Int8-gemm/ --no-build-isolation
+pip install -e cpu_moe/ --no-build-isolation
 
-# 项目原有测试
-PYTHONPATH="$PWD/moe_ascend_npu${PYTHONPATH:+:$PYTHONPATH}" bash moe_ascend_npu/tests/run_all.sh
+# CPU、SGLang adapter 与 NPU Graph 联合验收，显式绑定物理 NPU7
+bash moe_ascend_npu/tests/run_all.sh 7
 ```
 
 安装后实验性调用方式：

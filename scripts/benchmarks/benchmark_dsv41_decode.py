@@ -20,7 +20,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from dsv41_benchmark_utils import fixed_length_prompts, flush_cache, prime_cache
+from scripts.benchmarks.dsv41_benchmark_utils import fixed_length_prompts, flush_cache, prime_cache
 
 PROMPTS = [
     "The capital of France is",
@@ -284,7 +284,7 @@ def main():
         )
         report["input_ids"] = prompts
     elif args.chat:
-        from dsv41_benchmark_utils import encode_chat
+        from scripts.benchmarks.dsv41_benchmark_utils import encode_chat
 
         prompts = [
             encode_chat(args.model_path, [{"role": "user", "content": text}])

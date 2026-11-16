@@ -15,7 +15,7 @@ import statistics
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from benchmark_dsv41_decode import distribution
+from scripts.benchmarks.benchmark_dsv41_decode import distribution
 
 
 def family(kind):

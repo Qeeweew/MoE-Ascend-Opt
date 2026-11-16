@@ -79,7 +79,7 @@ def run(args, report):
         ))
     print("PASS four short requests, concurrency two", flush=True)
 
-    from dsv41_benchmark_utils import fixed_length_prompts, flush_cache
+    from scripts.benchmarks.dsv41_benchmark_utils import fixed_length_prompts, flush_cache
 
     prompts = fixed_length_prompts(args.model_path, 512, 2)
     flush_cache(args.url)

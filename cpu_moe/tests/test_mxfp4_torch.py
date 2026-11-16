@@ -1,6 +1,6 @@
 """Build and check the experimental Torch entry point without NPU dependencies.
 
-python Int8-gemm/test/test_mxfp4_torch.py
+python cpu_moe/tests/test_mxfp4_torch.py
 """
 import argparse
 from pathlib import Path
@@ -20,7 +20,9 @@ def main():
     else:
         load(
             name="mxfp4_gemm_cpu_test",
-            sources=[str(root / "mxfp4_gemm.cpp"), str(root / "mxfp4_torch.cpp")],
+            sources=[str(root / "src/core/mxfp4_gemm.cpp"),
+                     str(root / "src/bindings/mxfp4_torch.cpp")],
+            extra_include_paths=[str(root / "src/core")],
             extra_cflags=["-O3", "-std=c++17", "-march=armv8.2-a+dotprod"],
             is_python_module=False,
         )

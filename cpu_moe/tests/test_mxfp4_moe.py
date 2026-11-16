@@ -1,6 +1,6 @@
 """Independent routed MoE reference and CPU-internal NUMA TP.
 
-MAX_JOBS=2 python Int8-gemm/test/test_mxfp4_moe.py [--library path.so]
+MAX_JOBS=2 python cpu_moe/tests/test_mxfp4_moe.py [--library path.so]
 """
 import argparse
 import os
@@ -19,8 +19,9 @@ def load_library(path=None):
         torch.ops.load_library(str(path))
         return str(Path(path).resolve())
     root = Path(__file__).resolve().parents[1]
-    return load(name="mxfp4_moe_cpu_test", sources=[str(root / x) for x in
-        ("mxfp4_gemm.cpp", "mxfp4_moe.cpp", "mxfp4_moe_torch.cpp")],
+    return load(name="mxfp4_moe_cpu_test", sources=[str(root / "src" / x) for x in
+        ("core/mxfp4_gemm.cpp", "core/mxfp4_moe.cpp", "bindings/mxfp4_moe_torch.cpp")],
+        extra_include_paths=[str(root / "src/core")],
         extra_cflags=["-O3", "-std=c++17", "-march=armv8.2-a+dotprod+fp16", "-pthread"],
         extra_ldflags=["-lnuma", "-pthread"], is_python_module=False)
 

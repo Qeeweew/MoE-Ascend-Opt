@@ -32,8 +32,9 @@ def main():
                         str(workspace / "lib"), "--build-temp",
                         str(workspace / "temp")], cwd=root, env=env, check=True)
         library, = (workspace / "lib").glob("nanovllm_ext*.so")
-        sources = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                   for p in sorted(root.iterdir()) if p.suffix in (".h", ".cpp", ".py")}
+        source_files = [root / "setup.py", root / "build.py", *sorted((root / "src").rglob("*"))]
+        sources = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+                   for p in source_files if p.suffix in (".h", ".cpp", ".py")}
         digest = hashlib.sha256(library.read_bytes()).hexdigest()
         signature = hashlib.sha256(json.dumps([sources, digest, args.cpu_only], sort_keys=True).encode()).hexdigest()
         release = output / "versions" / signature

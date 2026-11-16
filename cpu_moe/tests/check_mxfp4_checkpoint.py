@@ -1,6 +1,6 @@
 """Validate real checkpoint FP4 bytes/scales using the standalone C++ oracle.
 
-python Int8-gemm/test/check_mxfp4_checkpoint.py /mnt/models/DeepSeek-V4.1-Flash-1017
+python cpu_moe/tests/check_mxfp4_checkpoint.py /mnt/models/DeepSeek-V4.1-Flash-1017
 """
 import argparse
 import json

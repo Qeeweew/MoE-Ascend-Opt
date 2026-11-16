@@ -8,7 +8,9 @@
 - NPU 模型适配与通用算子统一来自 `../dsv4.1-npu-opt/sglang/`，当前环境应安装该
   checkout。不要重新复制 attention、Engram、KV、CED/replay、DSpark、Router 或
   dense/shared 实现；不修改 SGLang 或 sgl-kernel-npu 源码来绕过接入问题。
-- `Int8-gemm/` 保有 MXFP4 CPU core、NUMA worker、Torch binding 与 NPU callback。
+- `cpu_moe/` 保有 MXFP4 CPU core、NUMA worker、Torch binding 与 NPU callback。
+  `src/core/` 为独立计算核心，`src/bindings/` 为 Torch 绑定，`src/bridge/` 为 NPU 桥接；
+  `tests/` 与 `benchmarks/` 分开，构建入口为 `python cpu_moe/build.py`。
   `nanovllm_ext` 名称保留；`NANOVLLM_BUILD_NPU=0` 支持 CPU-only 构建。
 - `moe_ascend_npu/src/moe_ascend_npu/integrations/` 仅接入参数、CPU method、
   checkpoint 所有权和 shared/routed 重叠。通过 SGLang 原生插件加载；不恢复 `.pth`
@@ -45,7 +47,7 @@
 
 - 产物按不可覆盖路径原子发布，构建 workspace与测试产物分目录，不覆盖加载中的库。
   NPU测试显式绑定物理卡。不得 reset NPU 或干扰其他进程。
-- CPU GEMM/repack：`bash Int8-gemm/test/run_mxfp4.sh`。
+- CPU GEMM/repack：`bash cpu_moe/tests/run_mxfp4.sh`。
   CPU MoE与真实权重：`test_mxfp4_moe.py`、`test_mxfp4_moe_checkpoint.py`。
   bridge/adapter：`test_mxfp4_moe_npu.py`、`test_mxfp4_sglang.py`、
   `test_dsv41_shared_overlap.py`。
@@ -56,6 +58,8 @@
   接受率和精度政策；区分有效权重字节、DDRC实测流量与NPU物理HBM。
 - 原始JSON/CSV/trace放忽略的`runs/`，文档只保留用法、合同和验收结论。
   不将短HTTP冒烟描述为完整任务质量、跨batch一致性或长上下文验收。
+- 脚本的基准、profile 和离线测试分别在 `scripts/benchmarks/`、`profiling/`、`tests/`；
+  Python 工具从仓库根目录用 `python -m scripts.<目录>.<模块>` 运行，入口见 `scripts/README.md`。
 
 文档入口 `docs/README.md`，部署 `docs/deepseek_v41.md`。
 `AscendFlow/`为忽略的独立worktree，不属于当前重构；不改动其源码或环境。

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from analyze_dsv41_decode_profile import family, summarize_events, summarize_trace, summarize_tasks, union_us
+from scripts.profiling.analyze_dsv41_decode_profile import family, summarize_events, summarize_trace, summarize_tasks, union_us
 
 
 class TimingAnalysisTest(unittest.TestCase):

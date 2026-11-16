@@ -62,7 +62,7 @@ MoE 的计数为本次活跃专家的压缩权重字节数除以完整 CPU MoE �
 
 ```bash
 g++ -O3 -Wall -Wextra -std=c++17 -march=armv8.2-a+dotprod -pthread \
-  Int8-gemm/test/benchmark_numa_read.cpp -lnuma -o /tmp/benchmark_numa_read
+  cpu_moe/benchmarks/benchmark_numa_read.cpp -lnuma -o /tmp/benchmark_numa_read
 /tmp/benchmark_numa_read --nodes 0,1,2,3 --threads 20 --mib-per-node 2048
 /tmp/benchmark_numa_read --nodes 0,1,2,3 --threads 24 --mib-per-node 2048
 /tmp/benchmark_numa_read --nodes 0,2,4,6 --threads 20 --mib-per-node 2048

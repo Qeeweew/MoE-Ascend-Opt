@@ -90,7 +90,7 @@ decode 不传输专家权重。大量 `EVENT_WAIT` 是等待 CPU 计算，不能
 ASCEND_RT_VISIBLE_DEVICES=0 DSV41_PROFILE_DIR="$PWD/runs/dsv41_cpu_profile" \
   bash scripts/serve_dsv41_cpu_offload.sh
 
-python scripts/benchmark_dsv41_decode.py \
+python -m scripts.benchmarks.benchmark_dsv41_decode \
   --concurrency 1 --chat --prompt-offset 1 --tokens 256 --rounds 2 \
   --profile-prefix "$PWD/runs/dsv41_cpu_profile/cpu_moe" --dspark-profile \
   --output runs/dsv41_cpu_profile/http.json
@@ -292,17 +292,17 @@ CPU统计仅选择完整落在该区间内的callback。两边均开启CPU CSV�
 # 保留Graph，显式绑定物理卡；开启时将0改为1。
 mkdir -p runs/decode
 DSV41_ENABLE_DSPARK=0 ASCEND_RT_VISIBLE_DEVICES=0 \
-  NANOVLLM_LIBRARY_DIR="$PWD/Int8-gemm/build/decode_bandwidth_20261028/lib" \
+  NANOVLLM_LIBRARY_DIR="$PWD/cpu_moe/build/decode_bandwidth_20261028/lib" \
   NANOVLLM_MXFP4_PROFILE="$PWD/runs/decode/off_moe" \
   bash scripts/serve_dsv41_cpu_offload.sh
 
-python scripts/benchmark_dsv41_decode.py --concurrency 1 2 4 8 \
+python -m scripts.benchmarks.benchmark_dsv41_decode --concurrency 1 2 4 8 \
   --tokens 128 --rounds 3 \
   --profile-prefix "$PWD/runs/decode/off_moe" \
   --output runs/decode/off_http.json
 
 # 两个chat单请求分别使用offset=1、2。
-python scripts/benchmark_dsv41_decode.py --concurrency 1 --chat --prompt-offset 1 \
+python -m scripts.benchmarks.benchmark_dsv41_decode --concurrency 1 --chat --prompt-offset 1 \
   --tokens 128 --rounds 3 --output runs/decode/chat.json
 ```
 

@@ -31,7 +31,7 @@ def main():
     args = parser.parse_args()
     if args.workers < 1 or args.max_tokens < 1:
         parser.error("workers and max-tokens must be positive")
-    from dsv41_benchmark_utils import encode_chat
+    from scripts.benchmarks.dsv41_benchmark_utils import encode_chat
 
     questions = [json.loads(line) for line in args.questions.read_text().splitlines()]
     for question in questions:
