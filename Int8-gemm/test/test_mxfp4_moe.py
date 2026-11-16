@@ -12,10 +12,11 @@ from torch.utils.cpp_extension import load
 
 def load_library(path=None):
     if path:
-        # The complete package links against libtorch_npu.
-        if "nanovllm_ext" in str(path):
+        path = Path(path).resolve()
+        # The CPU-only extension must also run without Torch-NPU installed.
+        if b"libtorch_npu.so" in path.read_bytes():
             import torch_npu  # noqa: F401
-        torch.ops.load_library(str(Path(path).resolve()))
+        torch.ops.load_library(str(path))
         return str(Path(path).resolve())
     root = Path(__file__).resolve().parents[1]
     return load(name="mxfp4_moe_cpu_test", sources=[str(root / x) for x in

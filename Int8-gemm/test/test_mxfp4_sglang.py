@@ -11,16 +11,16 @@ from unittest.mock import patch
 
 import torch
 from test_mxfp4_moe import load_library, make_weights, reference, compare
-from moe_ascend_npu.patches.mxfp4_offload import MXFP4OffloadMethod, MXFP4CPUDispatcher, is_mxfp4_config
+from moe_ascend_npu.integrations.mxfp4 import MXFP4OffloadMethod, MXFP4CPUDispatcher, is_mxfp4_config
 
 
 def indexed_stream(weights, x, ids, routing):
     """Real indexed reader + native repack, with cross-shard weights-first input."""
     from safetensors.torch import save_file
-    from moe_ascend_npu.patches.dsv41_checkpoint import ExpertCheckpoint
+    from sglang.srt.hardware_backend.npu.dsv41.checkpoint import ExpertCheckpoint
 
     with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
-        "MOE_DSV41_910B": "1", "MOE_DSV41_STREAM_EXPERTS": "1"
+        "SGLANG_DSV41_910B": "1"
     }):
         root = Path(tmp)
         shards = [{}, {}]
@@ -127,9 +127,9 @@ def actual_layer(library, weights, x, ids, routing):
     from sglang.srt.runtime_context import get_parallel, publish
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
     from sglang.srt.layers.moe.topk import StandardTopKOutput
-    from moe_ascend_npu.patches import apply_patches
+    from moe_ascend_npu.integrations.sglang import install
 
-    apply_patches()
+    install()
     parser = argparse.ArgumentParser()
     ServerArgs.add_cli_args(parser)
     args = ServerArgs.from_cli_args(parser.parse_args([
@@ -187,7 +187,7 @@ def actual_layer(library, weights, x, ids, routing):
             compare(output.cpu(), reference(x.float(), ids, nw.cpu(), weights), "upstream FusedMoE NPU graph")
             compare(second_output.cpu(), reference(x.float(), ids, nw.cpu(), weights), "second layer NPU graph")
         method = layer.quant_method
-        captured = len(method.contexts)
+        captured = len(method.bridge.contexts)
         queued = []
         rng = torch.Generator().manual_seed(20261028)
         with torch.npu.stream(stream):
@@ -199,8 +199,8 @@ def actual_layer(library, weights, x, ids, routing):
                 ticket = method.start(host_x.npu(), routes)
                 result = method.finish(ticket)
                 queued.append((result, host_x, host_ids, host_routes))
-                assert len(method.contexts) == captured, "eager shapes polluted the pinned Graph cache"
-                assert len(method.eager_contexts) <= 2, "pinned inputs accumulated across row counts"
+                assert len(method.bridge.contexts) == captured, "eager shapes polluted the pinned Graph cache"
+                assert len(method.bridge.eager_contexts) <= 2, "pinned inputs accumulated across row counts"
         stream.synchronize()
         # Isolate the bridge/lifetime contract with bit-exact synchronous CPU
         # results. Independent numerical references are checked above; BF16
@@ -216,11 +216,11 @@ def actual_layer(library, weights, x, ids, routing):
 
 
 def npu_prefill_method():
-    from deepseek_v4_1_kernels.runtime.mxfp4_prefill import PrefillTicket
-    from deepseek_v4_1_kernels.tests.references.mxfp4_prefill import reference as bf16_reference
+    from moe_ascend_npu.offload.prefill import PrefillTicket
+    from references.mxfp4_prefill import reference as bf16_reference
 
-    with patch.dict(os.environ, {"MOE_DSV41_NPU_PREFILL": "1", "MOE_DSV41_910B": "1",
-            "MOE_DSV41_STREAM_EXPERTS": "1", "DSV41_NPU_PREFILL_MIN_TOKENS": "8",
+    with patch.dict(os.environ, {"MOE_CPU_OFFLOAD_NPU_PREFILL": "1", "SGLANG_DSV41_910B": "1",
+            "DSV41_NPU_PREFILL_MIN_TOKENS": "8",
             "DSV41_NPU_PREFILL_TILE_ROWS": "64"}):
         method=MXFP4OffloadMethod(cpu_tp_size=4)
         method.threads_per_node=2

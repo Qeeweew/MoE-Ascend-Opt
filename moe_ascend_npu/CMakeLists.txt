@@ -1,48 +1,40 @@
-cmake_minimum_required(VERSION 3.20 FATAL_ERROR)
-project(moe_ascend_npu LANGUAGES CXX)
-
-option(BUILD_PYTHON "build python SDK" ON)
-
-set(CMAKE_CXX_STANDARD 17)
-
-if(NOT CMAKE_BUILD_TYPE)
-    set(CMAKE_BUILD_TYPE RELEASE)
+cmake_minimum_required(VERSION 3.22)
+project(moe_offload_kernels LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13)
+  message(FATAL_ERROR "DeepJIT requires GCC 13 or newer")
 endif()
-
-add_compile_options(-hno-unused-parameter -lno-unused-function -Wunused-value -Wcast-align)
-add_compile_options(-Wcast-qual -Winvalid-pch -Wwrite-strings -Wsign-compare -Wextra)
-
-if (${CMAKE_BUILD_TYPE} MATCHES "RELEASE")
-    add_compile_options(-O3)
-    add_compile_options(-fvisibility=hidden -fvisibility-inlines-hidden)
-    add_compile_options(-fstack-protector-strong)
-    add_compile_options(-Wl,-z,noexecstack -Wl,-z,relro -Wl,-z,now -fPIE -fPIC -ftrapv -s)
-    message(STATUS "build type set to RELEASE")
-else ()
-    add_compile_options(-g -rdynamic)
-endif()
-
-if(DEFINED ENV{DEBUG_MODE})
-    if("$ENV{DEBUG_MODE}" STREQUAL "ON")
-        add_compile_definitions(DEBUG_MODE)
-        message(STATUS "Debug logging enabled from environment")
-    endif()
-endif()
-
-set(PROJECT_OP_SRC_BASE ${PROJECT_SOURCE_DIR}/csrc)
-set(PROJECT_BUILD_PATH ${PROJECT_SOURCE_DIR}/build)
-set(PROJECT_OUTPUT_PATH ${PROJECT_SOURCE_DIR}/output)
-
-include(cmake/config_git_last_commit.cmake)
-include(cmake/config_envs.cmake)
-include(cmake/config_ascend.cmake)
-find_program(CCACHE_PROGRAM ccache)
-if(CCACHE_PROGRAM)
-    message(STATUS "Found ccache: ${CCACHE_PROGRAM}")
-    set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
-    set(CMAKE_C_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
-else()
-    message(STATUS "ccache not found, proceeding with normal compilation")
-endif()
-
-add_subdirectory(csrc)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+execute_process(COMMAND ${Python3_EXECUTABLE} -c
+  "import torch, torch_npu; from pathlib import Path; print(torch.utils.cmake_prefix_path); print(Path(torch_npu.__file__).parent); print(int(torch._C._GLIBCXX_USE_CXX11_ABI))"
+  OUTPUT_VARIABLE torch_config OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+string(REPLACE "\n" ";" torch_config "${torch_config}")
+list(GET torch_config 0 torch_cmake)
+list(GET torch_config 1 torch_npu_root)
+list(GET torch_config 2 torch_abi)
+list(APPEND CMAKE_PREFIX_PATH "${torch_cmake}")
+find_package(Torch REQUIRED)
+find_library(TORCH_NPU_LIBRARY torch_npu PATHS "${torch_npu_root}/lib" REQUIRED NO_DEFAULT_PATH)
+set(CANN_ROOT "$ENV{ASCEND_HOME_PATH}")
+add_library(moe_offload_kernels SHARED
+  native/library.cpp native/common/jit.cpp
+  native/mxfp4_prefill/binding.cpp native/mxfp4_prefill/launch.cpp)
+# The shared host helpers are snapshotted from the installed SGLang checkout.
+# Isolate their C++ and Torch registrations from SGLang's native publication.
+target_compile_definitions(moe_offload_kernels PRIVATE
+  _GLIBCXX_USE_CXX11_ABI=${torch_abi} DJ_DISABLE_GIL=1
+  native_jit=moe_offload_jit native_host=moe_offload_host)
+target_compile_options(moe_offload_kernels PRIVATE -O2 -Wall -Wextra)
+target_include_directories(moe_offload_kernels PRIVATE native native/common "${CANN_ROOT}/include")
+target_include_directories(moe_offload_kernels SYSTEM PRIVATE
+  "${DEEPJIT_ROOT}/include" "${torch_npu_root}/include" ${TORCH_INCLUDE_DIRS})
+target_link_directories(moe_offload_kernels PRIVATE "${CANN_ROOT}/lib64")
+target_link_libraries(moe_offload_kernels PRIVATE
+  ${TORCH_LIBRARIES} ${TORCH_NPU_LIBRARY} ascendcl runtime dl)
+target_link_options(moe_offload_kernels PRIVATE "LINKER:-z,defs")
+set_target_properties(moe_offload_kernels PROPERTIES
+  CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES
+  BUILD_RPATH "${torch_npu_root}/lib;${TORCH_INSTALL_PREFIX}/lib;${CANN_ROOT}/lib64")
+target_precompile_headers(moe_offload_kernels PRIVATE native/common/torch.h native/common/jit.h)

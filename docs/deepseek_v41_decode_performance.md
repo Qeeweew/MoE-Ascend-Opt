@@ -1,5 +1,7 @@
 # DeepSeek V4.1 decode：DSpark 与 CPU MoE
 
+以下为重构前的历史构建结果。当前 W8A16 / SGLang 插件版本需重新测量，不能直接沿用这些性能结论。
+
 ## 当前 W8A8 路径与 CPU 调度优化
 
 2026-11-03，910B3 物理 NPU0/1（均邻接 NUMA6）、Kunpeng 920，模型 TP/EP=1，
@@ -88,7 +90,7 @@ decode 不传输专家权重。大量 `EVENT_WAIT` 是等待 CPU 计算，不能
 ASCEND_RT_VISIBLE_DEVICES=0 DSV41_PROFILE_DIR="$PWD/runs/dsv41_cpu_profile" \
   bash scripts/serve_dsv41_cpu_offload.sh
 
-deepseek_v4_1_kernels/.venv/bin/python scripts/benchmark_dsv41_decode.py \
+python scripts/benchmark_dsv41_decode.py \
   --concurrency 1 --chat --prompt-offset 1 --tokens 256 --rounds 2 \
   --profile-prefix "$PWD/runs/dsv41_cpu_profile/cpu_moe" --dspark-profile \
   --output runs/dsv41_cpu_profile/http.json
@@ -288,22 +290,22 @@ CPU统计仅选择完整落在该区间内的callback。两边均开启CPU CSV�
 
 ```bash
 # 保留Graph，显式绑定物理卡；开启时将0改为1。
-mkdir -p deepseek_v4_1_kernels/runs/decode
+mkdir -p runs/decode
 DSV41_ENABLE_DSPARK=0 ASCEND_RT_VISIBLE_DEVICES=0 \
   NANOVLLM_LIBRARY_DIR="$PWD/Int8-gemm/build/decode_bandwidth_20261028/lib" \
-  NANOVLLM_MXFP4_PROFILE="$PWD/deepseek_v4_1_kernels/runs/decode/off_moe" \
+  NANOVLLM_MXFP4_PROFILE="$PWD/runs/decode/off_moe" \
   bash scripts/serve_dsv41_cpu_offload.sh
 
 python scripts/benchmark_dsv41_decode.py --concurrency 1 2 4 8 \
   --tokens 128 --rounds 3 \
-  --profile-prefix "$PWD/deepseek_v4_1_kernels/runs/decode/off_moe" \
-  --output deepseek_v4_1_kernels/runs/decode/off_http.json
+  --profile-prefix "$PWD/runs/decode/off_moe" \
+  --output runs/decode/off_http.json
 
 # 两个chat单请求分别使用offset=1、2。
 python scripts/benchmark_dsv41_decode.py --concurrency 1 --chat --prompt-offset 1 \
-  --tokens 128 --rounds 3 --output deepseek_v4_1_kernels/runs/decode/chat.json
+  --tokens 128 --rounds 3 --output runs/decode/chat.json
 ```
 
 CSV测量需使用已包含该测量入口的CPU扩展；构建和覆盖规则见[部署指南](deepseek_v41.md)。
 原始HTTP、callback CSV、DDRC计数、校准、异常空档和启动参数保存在本地忽略目录
-`deepseek_v4_1_kernels/runs/decode_bandwidth_20261028/`，入口为`summary.json`。
+`runs/decode_bandwidth_20261028/`，入口为`summary.json`。

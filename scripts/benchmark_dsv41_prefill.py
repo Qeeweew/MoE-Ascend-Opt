@@ -30,7 +30,7 @@ def request(url, path, body=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default="http://127.0.0.1:31088")
+    parser.add_argument("--url", default="http://127.0.0.1:31086")
     parser.add_argument("--model-path", default="/mnt/models/DeepSeek-V4.1-Flash-1017")
     parser.add_argument("--input-tokens", type=int, nargs="+", default=[8192])
     parser.add_argument("--concurrency", type=int, nargs="+", default=[1])
@@ -53,7 +53,7 @@ def main():
         parser.error("max-total-input-tokens must allow at least one case")
     server = request(args.url, "/server_info")
     assert not server.get("disable_cuda_graph", False), "keep NPU Graph enabled"
-    ranks = server["attn_dp_size"]
+    ranks = (server.get("attn_dp_size") or 1)
     report = {"server_info": server, "output_tokens": 1, "cases": []}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if args.resume and args.output.exists():
@@ -107,7 +107,7 @@ def main():
                         meta["prompt_tokens"] == length and meta["cached_tokens"] == 0
                     ), response
                     assert meta["completion_tokens"] == 1 and (
-                        expected_rank is None or meta["dp_rank"] == expected_rank
+                        expected_rank is None or meta["dp_rank"] in (None, expected_rank)
                     ), response
                     assert response["text"].strip() == "42", response
                     return response

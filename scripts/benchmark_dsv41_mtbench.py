@@ -22,16 +22,16 @@ def request(url, path, body=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default="http://127.0.0.1:31088")
+    parser.add_argument("--url", default="http://127.0.0.1:31086")
     parser.add_argument("--questions", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--max-tokens", type=int, default=256)
-    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--question-ids", type=int, nargs="+")
     args = parser.parse_args()
     if args.workers < 1 or args.max_tokens < 1:
         parser.error("workers and max-tokens must be positive")
-    from sglang.srt.entrypoints.openai.encoding_dsv41 import encode_messages
+    from dsv41_benchmark_utils import encode_chat
 
     questions = [json.loads(line) for line in args.questions.read_text().splitlines()]
     for question in questions:
@@ -44,8 +44,6 @@ def main():
         parser.error("no matching questions")
     args.output.mkdir(parents=True, exist_ok=False)
     info = request(args.url, "/server_info")
-    if args.workers > info["attn_dp_size"]:
-        parser.error("workers must not exceed the number of attention DP ranks")
     (args.output / "server_info_before.json").write_text(json.dumps(info, indent=2) + "\n")
 
     def conversation(question, rank):
@@ -53,11 +51,10 @@ def main():
         turns = []
         for turn, prompt in enumerate(question["turns"]):
             messages.append({"role": "user", "content": prompt})
-            encoded = encode_messages(messages, thinking_mode="chat")
+            encoded = encode_chat(info["model_path"], messages)
             start = time.monotonic()
             result = request(args.url, "/generate", {
                 "input_ids" if isinstance(encoded, list) else "text": encoded,
-                "routed_dp_rank": rank,
                 "sampling_params": {"temperature": 0, "max_new_tokens": args.max_tokens},
             })
             meta = result["meta_info"]
@@ -68,14 +65,13 @@ def main():
             messages.append({"role": "assistant", "content": result["text"]})
             # Preserve every completed turn if a later request fails.
             (args.output / f"question_{question['question_id']}.json").write_text(
-                json.dumps({"question": question, "dp_rank": rank, "turns": turns},
+                json.dumps({"question": question, "worker": rank, "turns": turns},
                            indent=2, ensure_ascii=False) + "\n")
         return {"question_id": question["question_id"], "category": question["category"],
                 "turns": turns}
 
     completed = []
-    # One sequential queue per physical attention-DP rank avoids cross-client
-    # state and preserves a real two-turn conversation for each question.
+    # Each client keeps one question's turns in order; the server batches clients.
     def rank_queue(rank):
         return [conversation(q, rank) for q in questions[rank::args.workers]]
 

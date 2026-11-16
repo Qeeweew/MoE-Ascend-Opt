@@ -118,12 +118,7 @@ NPU5单专家尺寸的本地相对不同远端约快12–32%；同socket另一�
 这证明pinned物理页归属影响纯H2D，不证明现有Torch驱动分配实际落在何处，
 也不能把纯传输差距直接外推到含4×20 NUMA worker写入、AIV和Cube的完整流水线。
 
-```bash
-python -m deepseek_v4_1_kernels.benchmarks.pinned_h2d \
-  --physical 5 --cpu-node 0 --memory-nodes 0 1 2 3 4 5 6 7 \
-  --output deepseek_v4_1_kernels/runs/mxfp4_prefill/pinned_h2d_numa.json
-python -m deepseek_v4_1_kernels.benchmarks.pinned_h2d \
-  --physical 0 --cpu-node 6 --memory-nodes 6 7 0 1 --bytes 18800640 268435456
-```
+上述为历史独立测量，原 pinned H2D benchmark 入口未纳入当前代码树。
+当前 streaming prefill 的 NUMA 注册与设备读取验证见 [prefill 合同](mxfp4_prefill.md)。
 
 CPU绑定与内存策略仅作用于测试子进程，不更改系统配置。原始记录保留在忽略的`runs/`。

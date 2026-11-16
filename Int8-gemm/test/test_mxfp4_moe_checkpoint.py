@@ -47,10 +47,10 @@ def main():
         import os
         from unittest.mock import patch
         from types import SimpleNamespace
-        from moe_ascend_npu.patches.dsv41_checkpoint import ExpertCheckpoint
-        from moe_ascend_npu.patches.mxfp4_offload import MXFP4OffloadMethod
+        from sglang.srt.hardware_backend.npu.dsv41.checkpoint import ExpertCheckpoint
+        from moe_ascend_npu.integrations.mxfp4 import MXFP4OffloadMethod
 
-        with patch.dict(os.environ, {"MOE_DSV41_910B": "1", "MOE_DSV41_STREAM_EXPERTS": "1"}):
+        with patch.dict(os.environ, {"SGLANG_DSV41_910B": "1"}):
             method = MXFP4OffloadMethod(cpu_tp_size=4)
             layer = torch.nn.Module()
             method.create_weights(layer, 3, h, inter, torch.bfloat16)

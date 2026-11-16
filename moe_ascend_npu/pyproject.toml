@@ -4,22 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "moe-ascend-npu"
-version = "0.1.0"
-description = "MoE Ascend NPU: standalone W4A16 fused-MoE NPU kernels + CPU offload, applied to SGLang via monkey patch"
+version = "0.2.0"
+description = "Compressed MXFP4 CPU offload for DeepSeek V4.1 on Ascend 910B"
 readme = "README.md"
-requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
-dependencies = [
-    "sglang",
-    "sgl_kernel_npu",
-    "torch",
-    "torch_npu",
-    "triton",
-]
+requires-python = ">=3.12"
+license = {text = "Apache-2.0"}
+dependencies = ["sglang", "torch", "torch_npu"]
+
+[project.entry-points."sglang.srt.plugins"]
+moe_cpu_offload = "moe_ascend_npu.integrations.sglang:plugin"
 
 [tool.setuptools.packages.find]
-where = ["."]
+where = ["src"]
 include = ["moe_ascend_npu*"]
-
-[tool.setuptools.package-data]
-moe_ascend_npu = ["lib/*.so"]
+namespaces = false

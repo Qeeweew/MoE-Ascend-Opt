@@ -4,6 +4,21 @@ import json
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from functools import cache
+from pathlib import Path
+
+
+@cache
+def _recipe(model_path):
+    from tokenizers import Tokenizer
+    from sglang.srt.parser.deepseek_recipe_renderer import DeepSeekRecipe
+
+    return DeepSeekRecipe("dsv41", Tokenizer.from_file(str(Path(model_path) / "tokenizer.json")))
+
+
+def encode_chat(model_path, messages):
+    """Use the same recipe/tokenizer contract as the current SGLang server."""
+    return _recipe(str(model_path)).encode({"messages": messages, "thinking": False})
 
 
 def flush_cache(url):
@@ -31,7 +46,9 @@ def prime_cache(url, prompts, dp_size):
         with urllib.request.urlopen(req, timeout=600) as response:
             result = json.load(response)
         meta = result["meta_info"]
-        assert meta["completion_tokens"] == 1 and meta["dp_rank"] == index % dp_size, result
+        assert meta["completion_tokens"] == 1, result
+        if dp_size > 1:
+            assert meta["dp_rank"] == index % dp_size, result
         assert meta["prompt_tokens"] == len(prompts[index]) and meta["cached_tokens"] == 0, result
         return result
 
@@ -42,7 +59,6 @@ def prime_cache(url, prompts, dp_size):
 
 
 def fixed_length_prompts(model_path, length, count, *, task=None):
-    from sglang.srt.entrypoints.openai.encoding_dsv41 import encode_messages
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(model_path)
@@ -58,20 +74,15 @@ def fixed_length_prompts(model_path, length, count, *, task=None):
     content = tokenizer.decode(background[:length])
     prompts = []
     for index in range(count):
-        encoded = tokenizer.encode(
-            encode_messages(
-                [
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Request identifier: {index}.\n{content}\n"
-                            + (task or "Compute 17 + 25. Answer with the number only.")
-                        ),
-                    }
-                ],
-                thinking_mode="chat",
-            ),
-            add_special_tokens=False,
+        encoded = encode_chat(
+            model_path,
+            [{
+                "role": "user",
+                "content": (
+                    f"Request identifier: {index}.\n{content}\n"
+                    + (task or "Compute 17 + 25. Answer with the number only.")
+                ),
+            }],
         )
         # Remove only background tokens, preserving the distinct request prefix,
         # final question and official assistant prefix. No common 128-token page

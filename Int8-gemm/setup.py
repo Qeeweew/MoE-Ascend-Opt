@@ -1,27 +1,24 @@
 import os
 from setuptools import setup
-from torch.utils.cpp_extension import BuildExtension
-from torch_npu.utils.cpp_extension import NpuExtension
+from torch.utils.cpp_extension import BuildExtension, CppExtension
+
+with_npu = os.environ.get("NANOVLLM_BUILD_NPU", "1") == "1"
+sources = ["bindings.cpp", "mxfp4_gemm.cpp", "mxfp4_torch.cpp",
+           "mxfp4_moe.cpp", "mxfp4_moe_torch.cpp"]
+extension = CppExtension
+if with_npu:
+    from torch_npu.utils.cpp_extension import NpuExtension
+    extension = NpuExtension
+    sources += ["mxfp4_moe_npu.cpp", "npu_callback.cpp"]
 
 setup(
     name="nanovllm_ext",
+    version="0.1.0",
     ext_modules=[
-        NpuExtension(
+        extension(
             name="nanovllm_ext",
-            sources=[
-                "q8_gemm.cpp",
-                "moe_infer.cpp",
-                "nanovllm_ops.cpp",
-                "moe_common.cpp",
-                "moe_decode_gemv.cpp",
-                "gemm_kernels.cpp",
-                "mxfp4_gemm.cpp",
-                "mxfp4_torch.cpp",
-                "mxfp4_moe.cpp",
-                "mxfp4_moe_torch.cpp",
-                "mxfp4_moe_npu.cpp",
-            ],
-            define_macros=[("WITH_NPU", None)],
+            sources=sources,
+            define_macros=[("WITH_NPU", None)] if with_npu else [],
             extra_compile_args=[
                 "-O3",
                 "-ffast-math",

@@ -30,7 +30,7 @@ TASK = (
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default="http://127.0.0.1:31088")
+    parser.add_argument("--url", default="http://127.0.0.1:31086")
     parser.add_argument("--model-path", default="/mnt/models/DeepSeek-V4.1-Flash-1017")
     parser.add_argument("--input-tokens", type=int, default=16384)
     parser.add_argument("--tokens", type=int, default=1024)
@@ -59,7 +59,7 @@ def main():
         args.model_path, args.input_tokens, max(args.concurrency), task=TASK
     )
     (args.output / "input_ids.json").write_text(json.dumps(prompts) + "\n")
-    dp_size = info["attn_dp_size"]
+    dp_size = (info.get("attn_dp_size") or 1)
     has_events = any(s.get("dspark_info_record") for s in info["internal_states"])
     if args.events_only and not has_events:
         parser.error("--events-only requires server SGLANG_DSPARK_DEBUG_DUMP=all")
@@ -96,7 +96,7 @@ def main():
 
             with ThreadPoolExecutor(concurrency) as pool:
                 futures = [pool.submit(
-                    generate, args.url, prompts[i], args.tokens, barrier, i % dp_size,
+                    generate, args.url, prompts[i], args.tokens, barrier, None,
                     on_event=lambda item, response, i=i: event(i, item, response),
                 ) for i in range(concurrency)]
                 deadline = time.monotonic() + 600

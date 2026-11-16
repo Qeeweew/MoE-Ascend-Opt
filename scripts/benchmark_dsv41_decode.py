@@ -123,7 +123,7 @@ def generate(url, text, tokens, barrier=None, dp_rank=None, *, on_event=None):
     assert final is not None and events, final
     assert final["meta_info"]["completion_tokens"] == tokens, final
     if dp_rank is not None:
-        assert final["meta_info"]["dp_rank"] == dp_rank, final
+        assert final["meta_info"]["dp_rank"] in (None, dp_rank), final
     assert (final["meta_info"].get("finish_reason") or {}).get("type") != "abort", final
     elapsed = (events[-1][0] - events[0][0]) / 1e9
     return {
@@ -284,10 +284,10 @@ def main():
         )
         report["input_ids"] = prompts
     elif args.chat:
-        from sglang.srt.entrypoints.openai.encoding_dsv41 import encode_messages
+        from dsv41_benchmark_utils import encode_chat
 
         prompts = [
-            encode_messages([{"role": "user", "content": text}], thinking_mode="chat")
+            encode_chat(args.model_path, [{"role": "user", "content": text}])
             for text in prompts
         ]
     for concurrency in args.concurrency:
@@ -298,7 +298,7 @@ def main():
             if args.input_tokens:
                 flush_cache(args.url)
             case_prompts = [prompts[(i + args.prompt_offset) % len(prompts)] for i in range(concurrency)]
-            priming = prime_cache(args.url, case_prompts, report["server_info"]["attn_dp_size"]) if args.prime_cache else None
+            priming = prime_cache(args.url, case_prompts, (report["server_info"].get("attn_dp_size") or 1)) if args.prime_cache else None
             barrier = threading.Barrier(concurrency)
             with ThreadPoolExecutor(max_workers=concurrency) as pool:
                 futures = [
@@ -308,7 +308,7 @@ def main():
                         case_prompts[i],
                         args.tokens,
                         barrier,
-                        i % report["server_info"]["attn_dp_size"]
+                        i % (report["server_info"].get("attn_dp_size") or 1)
                         if args.balance_dp
                         else args.dp_rank,
                     )

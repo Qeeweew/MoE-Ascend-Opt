@@ -90,12 +90,10 @@ def main():
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.runtime_context import get_parallel, publish
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-    from moe_ascend_npu.patches import apply_patches
-    from moe_ascend_npu.patches import dsv41_moe
+    from moe_ascend_npu.integrations.sglang import install
     from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 
-    apply_patches()
-    dsv41_moe.apply()
+    install()
     p = argparse.ArgumentParser()
     ServerArgs.add_cli_args(p)
     server_args = ServerArgs.from_cli_args(p.parse_args([
@@ -181,6 +179,9 @@ def main():
                         pieces = layer(x, batch, return_moe_output=True)
                         compare(pieces.get_merged().cpu(), cpu.bfloat16().float() + shared.float(),
                                 f"SGLang V4.1 MoE M={m} return_moe_output")
+                        pieces = layer(x, batch, leave_output_sum=True)
+                        compare(pieces.get_merged().cpu(), cpu.bfloat16().float() + shared.float(),
+                                f"SGLang V4.1 MoE M={m} leave_output_sum")
                         compare(layer(x, batch, skip_shared_experts=True).cpu(), cpu,
                                 f"SGLang V4.1 MoE M={m} skip_shared_experts")
                 # Stable replay timing includes routing, D2H, activation
@@ -192,7 +193,7 @@ def main():
                 for _ in range(10): graph.replay()
                 torch.npu.synchronize()
                 elapsed_ms = (time.perf_counter() - start) * 100
-                contexts = layer.experts.quant_method.contexts
+                contexts = layer.experts.quant_method.bridge.contexts
                 key = (0, int(stream.npu_stream), m, 6, torch.bfloat16)
                 stamps = contexts[key].timing()
                 submit, compute_start, compute_end, join = stamps
