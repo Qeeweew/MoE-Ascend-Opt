@@ -10,6 +10,9 @@
 | `profiling/` | DSpark profile 采集、trace/事件分析和历史报告 |
 | `tests/` | profile 分析器的离线单元测试 |
 
+HTTP 冒烟覆盖原生生成、前缀 replay、Chat Completions，以及 `/v1/responses` 的
+非流式和 SSE 流式输出。启动前检查会验证 Responses handler 的依赖能否导入。
+
 ```bash
 # 检查或启动：显式选择物理 NPU；默认保留 Graph、DSpark、CED 和 Radix。
 ASCEND_RT_VISIBLE_DEVICES=7 bash scripts/serve_dsv41_cpu_offload.sh --check-only

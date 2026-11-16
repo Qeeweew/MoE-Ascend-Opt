@@ -1,6 +1,7 @@
 """Check the actual installed sources and native publications before loading."""
 
 import importlib.util
+from importlib.metadata import version
 import os
 from pathlib import Path
 import sys
@@ -18,6 +19,13 @@ if not source.is_relative_to(expected / "python"):
     raise SystemExit(f"SGLang imported from {source}; install {expected}/python first")
 if "moe_ascend_npu._bootstrap" in sys.modules:
     raise SystemExit("remove the legacy moe_ascend_npu.pth hook")
+try:
+    from sglang.srt.entrypoints.openai.serving_responses import OpenAIServingResponses
+except ImportError as error:
+    raise SystemExit(
+        f"Responses API dependencies are incompatible: {error}\n"
+        "Install the current SGLang dependency: python -m pip install --no-deps openai==2.8.0"
+    ) from error
 spec = importlib.util.find_spec("nanovllm_ext")
 if spec is None or Path(spec.origin).parent.resolve() != Path(os.environ["NANOVLLM_LIBRARY_DIR"]).resolve():
     raise SystemExit("build/select the CPU extension with python cpu_moe/build.py")
@@ -41,4 +49,5 @@ if os.environ.get("MOE_CPU_OFFLOAD_NPU_PREFILL", "1") == "1":
         raise SystemExit("prefill packed ABI must be 4")
     owner = NumaPinnedBuffer(65536, prefill_numa_node("npu:0"))
     owner.close()
-print(f"SGLang: {source}\nCPU: {spec.origin}\nSGLang native ABI: {native.abi()}", flush=True)
+print(f"SGLang: {source}\nCPU: {spec.origin}\nSGLang native ABI: {native.abi()}\n"
+      f"Responses: {OpenAIServingResponses.__name__}, openai {version('openai')}", flush=True)

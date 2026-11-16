@@ -13,6 +13,7 @@ CED、DSpark、Router 和 W8A16 dense/shared 不再在本仓库维护副本。
 python -m pip install -e ../dsv4.1-npu-opt/sglang/python --no-deps --no-build-isolation
 python -m pip install -e moe_ascend_npu --no-deps --no-build-isolation
 python -m pip install blake3 deepseek-recipe==0.2.0
+python -m pip install --no-deps openai==2.8.0
 
 # 分别构建 CPU 引擎、SGLang NPU 后端、offload prefill 补充组件。
 python cpu_moe/build.py

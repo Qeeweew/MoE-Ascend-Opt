@@ -11,6 +11,7 @@ source /usr/local/Ascend/cann-9.1.0/set_env.sh
 python -m pip install -e ../dsv4.1-npu-opt/sglang/python --no-deps --no-build-isolation
 python -m pip install -e moe_ascend_npu --no-deps --no-build-isolation
 python -m pip install blake3 deepseek-recipe==0.2.0
+python -m pip install --no-deps openai==2.8.0
 python cpu_moe/build.py --jobs 2
 python -m sglang.srt.hardware_backend.npu.dsv41.kernels.build \
   --output ../dsv4.1-npu-opt/sglang/build/cpu-offload-native --jobs 2
@@ -25,6 +26,12 @@ CPU和补充native组件均在独立workspace构建，按内容身份发布至`v
 CPU-only离线构建可用`python cpu_moe/build.py --cpu-only --output cpu_moe/build/cpu-only`。
 它不提供NPU callback或服务入口，适合独立CPU验证。
 旧安装若仍有自动补丁`moe_ascend_npu.pth`，升级时移除该hook；当前机器已移除。
+
+`--no-deps` 安装 SGLang 后需显式同步其 HTTP 依赖。当前 checkout 要求
+`openai==2.8.0`；旧环境的 2.6.1 缺少 `ResponseFunctionShellToolCall`，会使
+Responses handler 在启动时导入失败，随后 `/v1/responses` 因 state 缺失返回 500。
+启动前检查会直接导入该 handler，缺依赖时在加载模型前退出。
+升级依赖后需重启已运行的服务，重新初始化 handler。
 
 ## 启动
 

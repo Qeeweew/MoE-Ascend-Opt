@@ -27,6 +27,41 @@ def http(url, path, payload=None, *, timeout=600):
     return json.loads(data) if data else None
 
 
+def check_responses(args, model, report):
+    payload = dict(model=model, input="简短回答：17 + 25 等于多少？",
+                   max_output_tokens=32, temperature=0, store=False)
+    result = http(args.url, "/v1/responses", payload, timeout=args.request_timeout)
+    report["responses"] = result
+    if result.get("object") != "response" or result.get("status") not in ("completed", "incomplete"):
+        raise AssertionError(f"invalid Responses result: {result}")
+    if not any(part.get("text") for item in result.get("output", [])
+               for part in (item.get("content") or []) if part.get("type") == "output_text"):
+        raise AssertionError(f"empty Responses output: {result}")
+    print("PASS Responses non-streaming output", flush=True)
+
+    request = urllib.request.Request(
+        args.url + "/v1/responses",
+        data=json.dumps(dict(payload, stream=True)).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    events = report["responses_stream"] = []
+    with urllib.request.urlopen(request, timeout=args.request_timeout) as response:
+        if response.headers.get_content_type() != "text/event-stream":
+            raise AssertionError(f"invalid Responses stream type: {response.headers}")
+        for line in response:
+            if line.startswith(b"data:"):
+                data = line[len(b"data:"):].strip()
+                if data and data != b"[DONE]":
+                    events.append(json.loads(data))
+    terminal = [event for event in events if event.get("type") in (
+        "response.completed", "response.incomplete", "response.failed", "error")]
+    if not terminal or terminal[-1].get("response", {}).get("status") not in ("completed", "incomplete"):
+        raise AssertionError(f"invalid Responses terminal event: {events}")
+    if not any(event.get("type") == "response.output_text.delta" and event.get("delta") for event in events):
+        raise AssertionError(f"empty Responses stream: {events}")
+    print("PASS Responses streaming output and terminal event", flush=True)
+
+
 def run(args, report):
     deadline = time.monotonic() + args.startup_timeout
     while True:
@@ -104,6 +139,7 @@ def run(args, report):
         raise AssertionError(f"empty chat response: {chat}")
     report["chat"] = chat
     print("PASS Chat Completions response", flush=True)
+    check_responses(args, model, report)
 
 
 def main():
