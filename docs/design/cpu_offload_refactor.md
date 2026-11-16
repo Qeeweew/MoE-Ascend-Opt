@@ -15,6 +15,8 @@
 
 删除了旧Qwen/Minimax、Q4_0/Q8_0、动态expert cache、W4A16 MoE，以及本地通用V4.1
 patch/kernel/test副本。旧源码、构建与原始实验仍可由Git历史和本地忽略目录恢复。
+旧kernel工作区的本地构建、日志、环境与缓存已归档至`runs/archive/deepseek_v4_1_kernels/`，
+根目录不再保留该工作区；当前构建与启动不依赖此归档。
 保留的CPU GEMM、完整MoE算法和NUMA线程池源码未改动。
 
 CPU工程由原`Int8-gemm/`整理为`cpu_moe/`，计算核心、Torch绑定和NPU桥接分别位于

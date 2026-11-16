@@ -7,9 +7,6 @@
 # Local model evaluation data.
 /datasets/
 
-# Retired kernel workspace: preserve local environments and experiment output.
-/deepseek_v4_1_kernels/
-
 # Local reference sources (symlink).
 /reference
 
