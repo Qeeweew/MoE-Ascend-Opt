@@ -2,7 +2,7 @@
 
 激活留在 NPU，只传本次路由中出现的压缩专家。CPU 仍保存 NR8/K32 的 4-bit
 权重及每32元素一个字节的 scale，不增加完整主机权重副本，不修改 decode/verify Graph。
-接口为 `moe_ascend_npu.offload.prefill.StreamedMXFP4MoE`；设备原语位于 `moe_ascend_npu.offload.prefill_ops`。
+公共入口为 `moe_ascend_npu.offload.prefill.StreamedMoE`，旧名 `StreamedMXFP4MoE` 可继续使用。本文记录 MXFP4 的 BF16 设备计算。[G32 的 INT8 quant GEMM 与两种格式的比较](quarot_cpu_moe.md)
 
 ## 数值与布局
 
@@ -46,6 +46,7 @@ activation和scatter由`moe_offload.mxfp4_prefill_expert`一次C++调用提交�
 该扩展直接链接补充组件的Ascend C原语和Torch-NPU GEMM，并在每次raw launch前刷新Torch
 host task queue；不缓存NoWait句柄。独立 H2D、AIV decode、Cube compute
 stream 通过事件保护 slot 复用，不同步整个设备，不传回 hidden states。
+长列表的活跃专家数达到两倍 slot 数时，MXFP4 与 G32 使用相同的双 H2D 流调度。两种格式复用同一组物理缓冲，每个 slot 的事件保护其数据和最后一个读者。
 SGLang大块prefill使用融合Router的counts和紧凑分桶，只回读counts（384专家共1536字节），
 不再执行Torch stable sort。显式ids/weights的独立入口保留有效性检查和排序。
 重复专家 slot 全部计入贡献；同一专家跨 tile 只传一次。异常返回前等待 producer 退出。
@@ -77,7 +78,7 @@ pinned ring 使用匿名mmap，对每段VMA执行MPOL_BIND并首次写入后注�
 ```bash
 python -m moe_ascend_npu.build
 ASCEND_RT_VISIBLE_DEVICES=7 ASCEND_DEVICE_ID=0 TASK_QUEUE_ENABLE=0 \
-DSV41_NATIVE_DIR="$PWD/../dsv4.1-npu-opt/sglang/build/cpu-offload-native" \
+DSV41_NATIVE_DIR="$PWD/../dsv4.1-npu-opt/sglang/build/dsv41" \
 MOE_OFFLOAD_NATIVE_DIR="$PWD/moe_ascend_npu/build/prefill" \
 PYTHONPATH="$PWD/cpu_moe/build/cpu/current:$PWD/moe_ascend_npu/tests:${PYTHONPATH:-}" \
   python moe_ascend_npu/tests/test_mxfp4_prefill.py

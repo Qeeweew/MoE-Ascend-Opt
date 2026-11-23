@@ -7,11 +7,13 @@ cd "${repo_root}"
 export ASCEND_RT_VISIBLE_DEVICES="${physical}" ASCEND_DEVICE_ID=0 TASK_QUEUE_ENABLE=0
 export SGLANG_DSV41_910B=1
 export MOE_CPU_OFFLOAD_NPU_PREFILL=0
-export DSV41_NATIVE_DIR="${DSV41_NATIVE_DIR:-${repo_root}/../dsv4.1-npu-opt/sglang/build/cpu-offload-native}"
+export DSV41_NATIVE_DIR="${DSV41_NATIVE_DIR:-${repo_root}/../dsv4.1-npu-opt/sglang/build/dsv41}"
 export MOE_OFFLOAD_NATIVE_DIR="${MOE_OFFLOAD_NATIVE_DIR:-${repo_root}/moe_ascend_npu/build/prefill}"
 export NANOVLLM_TP_THREADS_PER_NODE="${NANOVLLM_TP_THREADS_PER_NODE:-2}"
-export PYTHONPATH="${repo_root}/moe_ascend_npu/tests:${repo_root}/cpu_moe/build/cpu/current:${PYTHONPATH:-}"
+DSV41_NATIVE_DIR=$(dirname -- "$(readlink -e -- "${DSV41_NATIVE_DIR}/libdsv41_kernels.so")")
+MOE_OFFLOAD_NATIVE_DIR=$(dirname -- "$(readlink -e -- "${MOE_OFFLOAD_NATIVE_DIR}/libmoe_offload_kernels.so")")
 library=$(readlink -e -- cpu_moe/build/cpu/current/nanovllm_ext*.so)
+export PYTHONPATH="${repo_root}:${repo_root}/moe_ascend_npu/tests:$(dirname -- "${library}"):${PYTHONPATH:-}"
 export MXFP4_BUILD_DIR="${repo_root}/cpu_moe/build/tests/gemm"
 python_bin=${DSV41_PYTHON:-python}
 bash cpu_moe/tests/run_mxfp4.sh
@@ -24,3 +26,6 @@ bash cpu_moe/tests/run_mxfp4.sh
 "${python_bin}" cpu_moe/tests/test_dsv41_shared_overlap.py --library "${library}"
 "${python_bin}" moe_ascend_npu/tests/test_mxfp4_prefill_jit.py --physical "${physical}"
 "${python_bin}" moe_ascend_npu/tests/test_mxfp4_prefill.py
+"${python_bin}" cpu_moe/tests/test_quarot_moe.py --library "${library}"
+"${python_bin}" cpu_moe/tests/test_quarot_sglang.py
+"${python_bin}" moe_ascend_npu/tests/test_quarot_prefill.py

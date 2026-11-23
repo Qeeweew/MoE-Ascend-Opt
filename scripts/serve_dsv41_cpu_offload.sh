@@ -16,7 +16,7 @@ export NANOVLLM_TP_THREADS_PER_NODE="${NANOVLLM_TP_THREADS_PER_NODE:-20}"
 export NANOVLLM_LIBRARY_DIR="${NANOVLLM_LIBRARY_DIR:-${repo_root}/cpu_moe/build/cpu/current}"
 export PYTHONPATH="${NANOVLLM_LIBRARY_DIR}:${PYTHONPATH:-}"
 export DSV41_SGLANG_ROOT="${DSV41_SGLANG_ROOT:-${repo_root}/../dsv4.1-npu-opt/sglang}"
-export DSV41_NATIVE_DIR="${DSV41_NATIVE_DIR:-${DSV41_SGLANG_ROOT}/build/cpu-offload-native}"
+export DSV41_NATIVE_DIR="${DSV41_NATIVE_DIR:-${DSV41_SGLANG_ROOT}/build/dsv41}"
 export DSV41_JIT_CACHE_DIR="${DSV41_JIT_CACHE_DIR:-${repo_root}/moe_ascend_npu/build/jit-cache}"
 export MOE_OFFLOAD_NATIVE_DIR="${MOE_OFFLOAD_NATIVE_DIR:-${repo_root}/moe_ascend_npu/build/prefill}"
 export MOE_CPU_OFFLOAD_NPU_PREFILL="${MOE_CPU_OFFLOAD_NPU_PREFILL:-1}"
@@ -76,7 +76,7 @@ fi
 exec "${python_bin}" -m moe_ascend_npu.serve \
     --model-path "${DSV41_MODEL_PATH:-/mnt/models/DeepSeek-V4.1-Flash-1017}" \
     --device npu --dtype bfloat16 --kv-cache-dtype bfloat16 --page-size 128 \
-    --tp-size 1 --enable-moe-offload --moe-offload-quant-type mxfp4 \
+    --tp-size 1 --enable-moe-offload \
     --disable-shared-experts-fusion --attention-backend dsv4 \
     --mm-attention-backend ascend_attn --image-processor-backend pil \
     --tool-call-parser deepseekv41 --reasoning-parser deepseek-v41 \

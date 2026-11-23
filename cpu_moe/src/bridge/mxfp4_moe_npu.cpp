@@ -1,4 +1,5 @@
 #include "mxfp4_moe_torch.h"
+#include "quarot_moe_torch.h"
 #include <torch/library.h>
 
 #ifdef WITH_NPU
@@ -27,7 +28,7 @@ struct Pinned {
 };
 
 struct MXFP4MoEContext : torch::CustomClassHolder {
-    c10::intrusive_ptr<MXFP4MoEHandle> handle;
+    c10::intrusive_ptr<RoutedMoEHandle> handle;
     Pinned input, ids, weights, output;
     std::vector<float> input_float;
     int m, h, topk;
@@ -42,11 +43,15 @@ struct MXFP4MoEContext : torch::CustomClassHolder {
         std::lock_guard<std::mutex> lock(mutex);
         return {submit_ns, compute_start_ns, compute_end_ns, join_ns};
     }
-    MXFP4MoEContext(c10::intrusive_ptr<MXFP4MoEHandle> engine, int64_t rows, int64_t k, int64_t dtype_code)
-        : handle(std::move(engine)) {
+    MXFP4MoEContext(c10::IValue engine, int64_t rows, int64_t k, int64_t dtype_code)
+    {
+        if (engine.type() == c10::getCustomClassType<c10::intrusive_ptr<QuaRotMoEHandle>>())
+            handle = engine.toCustomClass<QuaRotMoEHandle>();
+        else
+            handle = engine.toCustomClass<MXFP4MoEHandle>();
         TORCH_CHECK(rows >= 0 && rows <= std::numeric_limits<int>::max() && k > 0 && k <= std::numeric_limits<int>::max(), "invalid MXFP4 context shape");
         TORCH_CHECK(dtype_code >= 0 && dtype_code <= 2, "MXFP4 context dtype: 0=fp16, 1=bf16, 2=fp32");
-        m = int(rows); topk = int(k); h = handle->engine->config().hidden;
+        m = int(rows); topk = int(k); h = handle->config().hidden;
         dtype = dtype_code == 0 ? at::kHalf : dtype_code == 1 ? at::kBFloat16 : at::kFloat;
         input.allocate(size_t(m) * h * (dtype_code == 2 ? 4 : 2));
         ids.allocate(size_t(m) * topk * 4); weights.allocate(size_t(m) * topk * 4);
@@ -82,12 +87,12 @@ public:
         std::lock_guard<std::mutex> lock(mutex);
         std::fprintf(file, "%lld,%lld,%p,%d,%d,%d,%d,%zu,%.9f,%d,%d",
                      static_cast<long long>(start), static_cast<long long>(end),
-                     static_cast<void*>(ctx.handle->engine.get()), ctx.m, ctx.topk,
+                     static_cast<void*>(ctx.handle.get()), ctx.m, ctx.topk,
                      stats.active_experts, stats.routes, stats.streamed_weight_bytes,
                      stats.elapsed_ms, stats.nodes, stats.active_threads);
         // Opt-in diagnostics only, outside engine timing. Count actual route
         // multiplicity rather than inferring it from the number of unique IDs.
-        std::vector<int> counts(ctx.handle->engine->config().experts);
+        std::vector<int> counts(ctx.handle->config().experts);
         const auto* ids = static_cast<const int32_t*>(ctx.ids.data);
         for (size_t j = 0; j < size_t(ctx.m) * ctx.topk; ++j)
             if (ids[j] >= 0) ++counts[ids[j]];
@@ -116,7 +121,7 @@ void compute_callback(void* pointer) noexcept {
         }
         static CallbackProfile profile;
         const int64_t begin = profile.enabled() ? now_ns() : 0;
-        const auto stats = ctx.handle->engine->forward(ctx.m, ctx.topk, input, static_cast<const int32_t*>(ctx.ids.data),
+        const auto stats = ctx.handle->run(ctx.m, ctx.topk, input, static_cast<const int32_t*>(ctx.ids.data),
                                                       static_cast<const float*>(ctx.weights.data), static_cast<float*>(ctx.output.data));
         if (profile.enabled()) profile.record(ctx, begin, now_ns(), stats);
     } catch (const std::exception& e) {
@@ -256,7 +261,7 @@ void forward_wait(at::Tensor& out, const c10::intrusive_ptr<MXFP4MoEContext>& ct
 
 void register_mxfp4_moe_npu(torch::Library& m) {
     m.class_<MXFP4MoEContext>("MXFP4MoEContext")
-        .def(torch::init<c10::intrusive_ptr<MXFP4MoEHandle>, int64_t, int64_t, int64_t>())
+        .def(torch::init<c10::IValue, int64_t, int64_t, int64_t>())
         .def("timing", &MXFP4MoEContext::timing);
     m.def("mxfp4_moe_npu_out(Tensor x, Tensor ids, Tensor weights, __torch__.torch.classes.nanovllm.MXFP4MoEContext context, Tensor(a!) out) -> ()");
     static torch::Library device_impl(torch::Library::IMPL, "nanovllm", c10::DispatchKey::PrivateUse1, __FILE__, __LINE__);

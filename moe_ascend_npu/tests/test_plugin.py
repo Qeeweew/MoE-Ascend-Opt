@@ -22,7 +22,7 @@ def worker(queue):
         "--model-path", "/mnt/models/DeepSeek-V4.1-Flash-1017", "--device", "npu",
         "--enable-moe-offload", "--disable-shared-experts-fusion",
     ]))
-    assert args.enable_moe_offload and args.moe_offload_quant_type == "mxfp4"
+    assert args.enable_moe_offload and args.moe_offload_quant_type == "auto"
     queue.put(True)
 
 

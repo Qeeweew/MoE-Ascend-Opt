@@ -7,7 +7,8 @@ with_npu = os.environ.get("NANOVLLM_BUILD_NPU", "1") == "1"
 root = Path(__file__).resolve().parent
 sources = ["src/bindings/bindings.cpp", "src/core/mxfp4_gemm.cpp",
            "src/bindings/mxfp4_torch.cpp", "src/core/mxfp4_moe.cpp",
-           "src/bindings/mxfp4_moe_torch.cpp"]
+           "src/bindings/mxfp4_moe_torch.cpp", "src/core/quarot_g32.cpp",
+           "src/core/quarot_export.cpp", "src/core/quarot_moe.cpp", "src/bindings/quarot_moe_torch.cpp"]
 extension = CppExtension
 if with_npu:
     from torch_npu.utils.cpp_extension import NpuExtension

@@ -26,27 +26,27 @@ def forward(
 
     if self.tp_size != 1 or self.moe_ep_size != 1 or self._enable_a2a_moe:
         raise ValueError(
-            "V4.1 MXFP4 overlap requires model TP/EP=1; CPU NUMA TP is independent"
+            "V4.1 CPU offload requires model TP/EP=1; CPU NUMA TP is independent"
         )
     if self.num_fused_shared_experts or self._fuse_shared_experts_inside_sbo:
-        raise ValueError("V4.1 MXFP4 overlap requires separate NPU shared experts")
+        raise ValueError("V4.1 CPU offload requires separate NPU shared experts")
     if self.is_hash:
-        raise ValueError("V4.1 MXFP4 overlap does not support hash routing")
+        raise ValueError("V4.1 CPU offload does not support hash routing")
     if hidden_states.dtype != torch.bfloat16:
-        raise ValueError("V4.1 MXFP4 overlap expects BF16 activations")
+        raise ValueError("V4.1 CPU offload expects BF16 activations")
     if hasattr(self, "shared_experts"):
-        from sglang.srt.hardware_backend.npu.dsv41.linear import W8A16LinearMethod
+        from sglang.srt.hardware_backend.npu.dsv41.linear import SharedW8A8Method, W8A16LinearMethod
 
         for projection in (self.shared_experts.gate_up_proj, self.shared_experts.down_proj):
             expected = (
-                torch.int8 if isinstance(projection.quant_method, W8A16LinearMethod)
+                torch.int8 if isinstance(projection.quant_method, (W8A16LinearMethod, SharedW8A8Method))
                 else torch.bfloat16
             )
             if (
                 projection.weight.dtype != expected
                 or projection.weight.device != hidden_states.device
             ):
-                raise ValueError("V4.1 shared experts require NPU BF16 or G256 W8A16 weights")
+                raise ValueError("V4.1 shared experts require NPU weights matching the shared quantization method")
     if not hasattr(self, "_dsv41_router"):
         self._dsv41_router = Router(device=hidden_states.device)
 
@@ -110,18 +110,31 @@ def forward(
     )
     ids, weights = (routing.ids, routing.weights) if prefill else routing
     topk = StandardTopKOutput(weights, ids, logits)
+    g32 = getattr(method, "g32", False)
     ticket = (
         method.start(hidden_states, topk, npu_prefill=True, routing_plan=routing)
         if prefill
         else method.start(hidden_states, topk)
     )
+    quantized = ticket.quantized_input if prefill and g32 else None
     shared = None
     if (
         not skip_shared_experts
         and hasattr(self, "shared_experts")
         and hidden_states.shape[0]
     ):
-        shared = self._forward_shared_experts(hidden_states, gemm_output_zero_allocator)
+        if g32:
+            if quantized is None:
+                from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.h32_quant import h32_quant
+                quantized = h32_quant(hidden_states, False)
+            expert = self.shared_experts
+            gate = SharedW8A8Method.from_quantized(
+                expert.gate_up_proj, *quantized
+            )
+            mid = method.shared_activate(gate)
+            shared, _ = expert.down_proj(mid)
+        else:
+            shared = self._forward_shared_experts(hidden_states, gemm_output_zero_allocator)
     routed = method.finish(ticket)
     if return_moe_output or leave_output_sum:
         return MoEOutput(

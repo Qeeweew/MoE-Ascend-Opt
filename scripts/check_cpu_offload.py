@@ -39,8 +39,11 @@ from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import load_li
 torch.npu.set_device(0)
 native = load_library()
 probe = torch.classes.nanovllm.MXFP4MoE(1, 5120, 2304, 1, [0], 1, 10.0, True)
-if probe.packed_npu_abi() != 4:
-    raise SystemExit("CPU packed export ABI must be 4")
+g32 = torch.classes.nanovllm.QuaRotG32MoE(1, 5120, 2304, 1, [0], 1, 10.0)
+if (probe.weight_format(), probe.packed_npu_abi(), g32.weight_format(), g32.packed_npu_abi()) != (
+    "mxfp4", 4, "quarot_g32", 1
+):
+    raise SystemExit("rebuild the CPU extension with MXFP4 and G32 packed export support")
 if os.environ.get("MOE_CPU_OFFLOAD_NPU_PREFILL", "1") == "1":
     from moe_ascend_npu.offload.native import load_library as load_prefill
     from moe_ascend_npu.offload.numa import NumaPinnedBuffer, prefill_numa_node
@@ -48,6 +51,13 @@ if os.environ.get("MOE_CPU_OFFLOAD_NPU_PREFILL", "1") == "1":
     if load_prefill().mxfp4_packed_abi() != 4:
         raise SystemExit("prefill packed ABI must be 4")
     owner = NumaPinnedBuffer(65536, prefill_numa_node("npu:0"))
-    owner.close()
+    try:
+        pattern = torch.arange(256, dtype=torch.uint8)
+        owner.tensor[:256].copy_(pattern)
+        device_copy = owner.tensor[:256].to("npu", non_blocking=True)
+        if not torch.equal(device_copy.cpu(), pattern):
+            raise SystemExit("NPU readback from the registered streaming ring differs")
+    finally:
+        owner.close()
 print(f"SGLang: {source}\nCPU: {spec.origin}\nSGLang native ABI: {native.abi()}\n"
       f"Responses: {OpenAIServingResponses.__name__}, openai {version('openai')}", flush=True)

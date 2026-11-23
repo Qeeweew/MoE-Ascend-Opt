@@ -42,7 +42,7 @@ def build(output, jobs=2):
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(path, target)
                 staging.rename(snapshot)
-        workspace = output / "cmake"
+        workspace = output / "cmake" / signature
         deadline = time.monotonic() + 600
         run(["cmake", "-S", str(snapshot), "-B", str(workspace),
              "-DCMAKE_CXX_COMPILER=" + os.environ.get("CXX", "g++-13"),
@@ -51,7 +51,8 @@ def build(output, jobs=2):
         run(["cmake", "--build", str(workspace), "-j", str(jobs)], output / "build.log", deadline)
         library = workspace / LIBRARY
         digest = _hash(library)
-        release = output / "versions" / digest
+        publication = hashlib.sha256(f"{signature}:{digest}".encode()).hexdigest()
+        release = output / "versions" / publication
         release.parent.mkdir(exist_ok=True)
         if not release.exists():
             with tempfile.TemporaryDirectory(dir=release.parent) as temporary:

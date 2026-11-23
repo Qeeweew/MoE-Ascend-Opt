@@ -14,12 +14,12 @@ python -m pip install blake3 deepseek-recipe==0.2.0
 python -m pip install --no-deps openai==2.8.0
 python cpu_moe/build.py --jobs 2
 python -m sglang.srt.hardware_backend.npu.dsv41.kernels.build \
-  --output ../dsv4.1-npu-opt/sglang/build/cpu-offload-native --jobs 2
+  --output ../dsv4.1-npu-opt/sglang/build/dsv41 --jobs 2
 python -m moe_ascend_npu.build --jobs 2
 ```
 
 CPU和补充native组件均在独立workspace构建，按内容身份发布至`versions/`，
-启动时固定到不可覆盖路径。SGLang native ABI22、CPU packed export ABI4、
+启动时固定到不可覆盖路径。SGLang native ABI31、CPU packed export MXFP4 ABI4 / G32 ABI1、
 补充组件ABI1。补充组件使用独立`moe_offload`注册，并复用SGLang的host helpers
 和DeepJIT headers。修改或切换publication后重启进程。
 
@@ -55,7 +55,7 @@ capture/verify/decode沿用CPU callback Graph路径。
 | `DSV41_PYTHON` | `python`，已安装新SGLang和offload包的解释器 |
 | `DSV41_SGLANG_ROOT` | 邻接的SGLang checkout，启动检查实际导入来源 |
 | `DSV41_MODEL_PATH` | `/mnt/models/DeepSeek-V4.1-Flash-1017` |
-| `DSV41_NATIVE_DIR` | SGLang的`build/cpu-offload-native` |
+| `DSV41_NATIVE_DIR` | SGLang的`build/dsv41` |
 | `MOE_OFFLOAD_NATIVE_DIR` | 本仓库`moe_ascend_npu/build/prefill` |
 | `NANOVLLM_LIBRARY_DIR` | `cpu_moe/build/cpu/current` |
 | `NANOVLLM_TP_SIZE` / `NANOVLLM_TP_THREADS_PER_NODE` | CPU NUMA TP=4 / 每节点20 worker |
@@ -74,9 +74,16 @@ SGLang原生插件entry point在launcher及scheduler worker中加载。只有
 `SGLANG_DSV41_910B=1`。导入包不会修改SGLang；不再有`.pth`自动补丁。
 插件只适配CPU权重、dispatcher、参数和shared/routed调度。
 
-NPU dense/draft/shared使用SGLang的W8A16 G256，BF16输入输出；attention/KV BF16，
-Indexer K INT8，Engram host FP8+E8M0。CPU权重始终压缩，激活group32 INT8，
-在CPU内完成NUMA分片的FP32规约；NPU streaming使用BF16，与CPU路径不逐位相同。
+服务从 SGLang quant config 自动选择 routed 格式。默认模型使用 MXFP4；设置
+`DSV41_MODEL_PATH=/mnt/models/DeepSeek-V4.1-Flash-1017-quarot-int4-g32` 时，target 使用
+G32，内置 DSpark draft 仍用 MXFP4。`--moe-offload-quant-type auto|mxfp4|quarot_g32`
+可显式校验 target。两者共用 Graph callback、CPU NUMA worker 和大 prefill 的传输调度。
+调用线程沿用进程已有的 CPU 亲和性。
+
+NPU dense 和 draft shared 使用 SGLang W8A16 G256。MXFP4 target 的 shared 同样为 W8A16，
+routed CPU 使用 group32 INT8 激活，streaming prefill 在设备上解码到 BF16。G32 target
+的 shared 使用导出模型的 W8A8。G32 routed 进行 H32 与整行 A8 量化，设备上的整数积
+等价于 INT8 quant GEMM，两次输出和 SwiGLU handoff 均为 BF16。attention/KV 保持 BF16，Indexer K 为 INT8，Engram host 为 FP8+E8M0。
 多模态replay的Engram history归一化由包含`214043b4`修复的SGLang实现负责。
 
 算子、Graph、局部接入验证与完整模型质量分开记录。当前验证状态见

@@ -1,7 +1,7 @@
 # MoE-Ascend-Opt
 
 DeepSeek V4.1 / Ascend 910B + Kunpeng 的 **CPU MoE offload** 工程。
-专家权重始终以 MXFP4 压缩保存在 CPU；decode/verify 由 NUMA CPU 引擎计算，
+专家权重以 MXFP4 或 QuaRot INT4 G32 压缩保存在 CPU，decode/verify 由 NUMA CPU 引擎计算，
 大 eager prefill 可将活跃压缩专家流式送入 NPU。
 
 NPU 模型适配统一使用 `../dsv4.1-npu-opt/sglang/`：attention、Engram、KV、
@@ -18,7 +18,7 @@ python -m pip install --no-deps openai==2.8.0
 # 分别构建 CPU 引擎、SGLang NPU 后端、offload prefill 补充组件。
 python cpu_moe/build.py
 python -m sglang.srt.hardware_backend.npu.dsv41.kernels.build \
-  --output ../dsv4.1-npu-opt/sglang/build/cpu-offload-native --jobs 2
+  --output ../dsv4.1-npu-opt/sglang/build/dsv41 --jobs 2
 python -m moe_ascend_npu.build
 
 ASCEND_RT_VISIBLE_DEVICES=7 bash scripts/serve_dsv41_cpu_offload.sh --check-only

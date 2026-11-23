@@ -9,6 +9,7 @@
 | HTTP 冒烟、基准、profile 与离线测试入口 | [脚本](../scripts/README.md) |
 | 重构边界与当前验证 | [CPU offload 重构](design/cpu_offload_refactor.md) |
 | MXFP4 完整 CPU MoE / NUMA TP / Graph | [CPU MoE](mxfp4_cpu_moe.md) |
+| QuaRot G32 的 ARM 内核、INT8 prefill 与实测 | [G32 CPU MoE](quarot_cpu_moe.md) |
 | MXFP4 GEMM 数值合同 | [CPU GEMM](mxfp4_cpu_gemm.md) |
 | streaming prefill 数值、内存与历史性能 | [NPU prefill](mxfp4_prefill.md) |
 | NUMA 读取带宽 | [带宽](numa_read_bandwidth.md) |

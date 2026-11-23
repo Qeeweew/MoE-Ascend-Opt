@@ -1,5 +1,6 @@
 #pragma once
 
+#include "moe_types.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -7,23 +8,8 @@
 
 namespace mxfp4 {
 
-struct MoeConfig {
-    int experts, hidden, intermediate;
-    // CPU-internal TP: all shards execute in this process and reduce on CPU.
-    int tp_size = 4;
-    // Empty: use the first tp_size NUMA nodes. Explicit nodes define the shards.
-    std::vector<int> nodes;
-    // 0: 20 workers per NUMA shard, limited by the shared thread pool size.
-    int threads_per_node = 0;
-    float swiglu_limit = 10.f;
-    bool bf16_handoff = true;
-};
-
-struct MoeStats {
-    double elapsed_ms = 0;
-    size_t streamed_weight_bytes = 0;  // Once per active expert, all three projections.
-    int active_experts = 0, routes = 0, nodes = 0, active_threads = 0;
-};
+using cpu_moe::MoeConfig;
+using cpu_moe::MoeStats;
 
 // Load complete expert matrices. Intermediate rows/columns are split over NUMA
 // shards internally. forward reduces every shard on CPU and returns the full

@@ -6,6 +6,7 @@ activations, routing permutation, intermediate values and FP32 sums stay NPU.
 
 from __future__ import annotations
 
+import logging
 import os
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
@@ -23,40 +24,135 @@ from moe_ascend_npu.offload.numa import (
 )
 
 
+logger = logging.getLogger(__name__)
+
+
 @dataclass
 class PrefillTicket:
     future: object
     output: torch.Tensor
     dtype: torch.dtype
+    quantized_input: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
-class _Workspace:
-    def __init__(self, ops, tile_rows, slots, numa_node):
-        if tile_rows < 1 or tile_rows % 8 or slots < 2:
-            raise ValueError(
-                "tile rows must align to 8 and at least two transfer slots are required"
-            )
-        self.ops, self.tile_rows, self.slots = ops, tile_rows, slots
-        self.h2d = torch.npu.Stream(device=ops.device)
-        self.decode = torch.npu.Stream(device=ops.device)
-        self.compute = torch.npu.Stream(device=ops.device)
-        self.submit_expert = torch.ops.moe_offload.mxfp4_prefill_expert
-        self.numa_node = numa_node
+class _TransferRing:
+    """One serialized set of host/device slots for matching target and draft layers."""
+
+    def __init__(self, device, capacity, slots, numa_node):
+        if slots < 2:
+            raise ValueError("at least two transfer slots are required")
+        self.numa_node, self.capacity = numa_node, capacity
+        self.h2d = (torch.npu.Stream(device=device), torch.npu.Stream(device=device))
         self.host_owners = []
         try:
             for _ in range(slots):
-                self.host_owners.append(
-                    NumaPinnedBuffer(ops.bytes, numa_node, device=ops.device)
-                )
+                self.host_owners.append(NumaPinnedBuffer(capacity, numa_node, device=device))
+            self.packed = [torch.empty(capacity, dtype=torch.uint8, device=device) for _ in range(slots)]
         except BaseException:
             for owner in self.host_owners:
                 owner.close()
             raise
-        self.host = [owner.tensor for owner in self.host_owners]
-        self.packed = [
-            torch.empty(ops.bytes, dtype=torch.uint8, device=ops.device)
-            for _ in range(slots)
-        ]
+        self.copied = [torch.npu.Event() for _ in range(slots)]
+        self.retired = [torch.npu.Event() for _ in range(slots)]
+        self.used = [False] * slots
+        self.cpu_affinity = node_cpus(numa_node) & os.sched_getaffinity(0)
+        self.executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="moe-prefill", initializer=self._bind
+        )
+        self.producer = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="moe-weights", initializer=self._bind
+        )
+
+    def _bind(self):
+        if self.cpu_affinity:
+            os.sched_setaffinity(0, self.cpu_affinity)
+
+
+class _Workspace:
+    def __init__(self, ops, tile_rows, ring):
+        from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.router import Router
+
+        self.ops, self.tile_rows, self.ring = ops, tile_rows, ring
+        self.slots = len(ring.packed)
+        self.router = Router(device=ops.device)
+        self.prepared_topk = set()
+        self.compute = torch.npu.Stream(device=ops.device)
+        # Only the format's live prefix is exported and transferred.
+        self.numa_node = ring.numa_node
+        self.host_owners = ring.host_owners
+        self.host = [owner.tensor[:ops.bytes] for owner in ring.host_owners]
+        self.packed = [slot[:ops.bytes] for slot in ring.packed]
+
+    def _stage(self, engine, expert, slot, retired):
+        with torch.npu.device(self.ops.device):
+            if retired is not None:
+                retired.synchronize()
+            # Copies use the existing 4x20 NUMA workers. This coordinator does
+            # not add compute workers and never expands the packed payload.
+            engine.copy_expert_packed_npu(expert, self.host[slot])
+
+    def prepare_inputs(self, inputs, order, weights, live):
+        return inputs
+
+    @torch.inference_mode()
+    def execute(self, engine, inputs, order, weights, active, output, input_ready, limit):
+        with torch.npu.device(self.ops.device):
+            pending = {}
+
+            def stage(number, copied):
+                slot = number % self.slots
+                pending[number] = self.ring.producer.submit(self._stage, engine, active[number][0], slot, copied)
+
+            # For long transfers, let two independent DMAs read different
+            # slots. Each slot retains its own copy and final-consumer event.
+            dma_streams = len(self.ring.h2d) if len(active) >= 2 * self.slots else 1
+            try:
+                for number in range(min(self.slots, len(active))):
+                    stage(number, self.ring.copied[number] if self.ring.used[number] else None)
+                self.compute.wait_event(input_ready)
+                with torch.npu.stream(self.compute):
+                    for t in (*inputs, order, weights, output):
+                        t.record_stream(self.compute)
+                    output.zero_()
+                    if active:
+                        _, last, count = active[-1]
+                        inputs = self.prepare_inputs(inputs, order, weights, last + count)
+                for number, (_, first, count) in enumerate(active):
+                    transfer = number % self.slots
+                    pending.pop(number).result()
+                    h2d = self.ring.h2d[transfer % dma_streams]
+                    with torch.npu.stream(h2d):
+                        if self.ring.used[transfer]:
+                            h2d.wait_event(self.ring.retired[transfer])
+                        self.packed[transfer].copy_(self.host[transfer], non_blocking=True)
+                        self.ring.copied[transfer].record(h2d)
+                    following = number + self.slots
+                    if following < len(active):
+                        stage(following, self.ring.copied[transfer])
+                    self.submit(number, transfer, inputs, order, weights, output, first, count, limit)
+                    self.ring.used[transfer] = True
+            except BaseException:
+                wait(tuple(pending.values()))
+                self.synchronize()
+                raise
+            done = torch.npu.Event()
+            done.record(self.compute)
+        return done
+
+    def synchronize(self):
+        # Exception/lifetime boundary: drain all users before reusing buffers.
+        for stream in (*self.ring.h2d, self.compute):
+            stream.synchronize()
+
+
+class _MXFP4Workspace(_Workspace):
+    def __init__(self, ops, tile_rows, ring):
+        super().__init__(ops, tile_rows, ring)
+        self.decode = torch.npu.Stream(device=ops.device)
+        self.submit_expert = torch.ops.moe_offload.mxfp4_prefill_expert
+        self.used_weight = [False] * 2
+        self.ready = [torch.npu.Event() for _ in range(2)]
+        self.consumed = [torch.npu.Event() for _ in range(2)]
         self.gu = [
             torch.empty((2 * ops.i, ops.h), dtype=torch.bfloat16, device=ops.device)
             for _ in range(2)
@@ -75,128 +171,58 @@ class _Workspace:
             (tile_rows, ops.i), dtype=torch.bfloat16, device=ops.device
         )
         self.y = torch.empty_like(self.x)
-        self.copied = [torch.npu.Event() for _ in range(slots)]
-        self.decoded = [torch.npu.Event() for _ in range(slots)]
-        self.ready = [torch.npu.Event() for _ in range(2)]
-        self.consumed = [torch.npu.Event() for _ in range(2)]
-        self.used_transfer = [False] * slots
-        self.used_weight = [False] * 2
-        # Transfer lookahead is independent of the two expanded weight buffers.
-        # Keep enough compressed payloads in flight to hide CPU staging behind
-        # H2D/decode/compute; otherwise the producer waits on every third DMA.
-        # Restrict only these two coordinators. The existing 4x20 compute
-        # workers keep their own NUMA bindings, and caller affinity is respected.
-        self.cpu_affinity = node_cpus(numa_node) & os.sched_getaffinity(0)
-        self.executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="mxfp4-prefill", initializer=self._bind
-        )
-        self.producer = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="mxfp4-weights", initializer=self._bind
-        )
 
-    def _bind(self):
-        if self.cpu_affinity:
-            os.sched_setaffinity(0, self.cpu_affinity)
-
-    def _stage(self, engine, expert, slot, retired):
-        with torch.npu.device(self.ops.device):
-            if retired is not None:
-                retired.synchronize()
-            # Copies use the existing 4x20 NUMA workers. This coordinator does
-            # not add compute workers and never expands the packed payload.
-            engine.copy_expert_packed_npu(expert, self.host[slot])
-
-    @torch.inference_mode()
-    def execute(self, engine, x, order, weights, active, output, input_ready, limit):
+    def submit(self, number, transfer, inputs, order, weights, output, first, count, limit):
+        x, = inputs
         ops = self.ops
-        with torch.npu.device(ops.device):
-            self.compute.wait_event(input_ready)
-            with torch.npu.stream(self.compute):
-                output.zero_()
-                for t in (x, order, weights, output):
-                    t.record_stream(self.compute)
-            pending = {}
-            try:
-                for number in range(min(self.slots, len(active))):
-                    retired = (
-                        self.copied[number] if self.used_transfer[number] else None
-                    )
-                    pending[number] = self.producer.submit(
-                        self._stage, engine, active[number][0], number, retired
-                    )
-                for number, (expert, first, count) in enumerate(active):
-                    transfer, weight = number % self.slots, number % 2
-                    pending.pop(number).result()
-                    with torch.npu.stream(self.h2d):
-                        if self.used_transfer[transfer]:
-                            self.h2d.wait_event(self.decoded[transfer])
-                        self.packed[transfer].copy_(
-                            self.host[transfer], non_blocking=True
-                        )
-                        self.copied[transfer].record(self.h2d)
-                    following = number + self.slots
-                    if following < len(active):
-                        pending[following] = self.producer.submit(
-                            self._stage,
-                            engine,
-                            active[following][0],
-                            transfer,
-                            self.copied[transfer],
-                        )
-                    with torch.npu.stream(self.decode):
-                        self.decode.wait_event(self.copied[transfer])
-                        if self.used_weight[weight]:
-                            self.decode.wait_event(self.consumed[weight])
-                        # Fixed workspace addresses need no repeated validation
-                        # or allocator bookkeeping; caller tensors are protected above.
-                        tensors = (
-                            self.packed[transfer],
-                            self.gu[weight],
-                            self.down[weight],
-                        )
-                        ops._launch(
-                            ops._decode,
-                            tensors,
-                            stream=self.decode,
-                            protect=False,
-                        )
-                        self.decoded[transfer].record(self.decode)
-                        self.ready[weight].record(self.decode)
-                    with torch.npu.stream(self.compute):
-                        self.compute.wait_event(self.ready[weight])
-                        self.submit_expert(
-                            x,
-                            order,
-                            weights,
-                            output,
-                            self.gu[weight],
-                            self.down[weight],
-                            self.x,
-                            self.gateup,
-                            self.activated,
-                            self.y,
-                            first,
-                            count,
-                            limit,
-                        )
-                        self.consumed[weight].record(self.compute)
-                    self.used_transfer[transfer] = self.used_weight[weight] = True
-            finally:
-                # No producer may still write pinned memory after an error.
-                wait(tuple(pending.values()))
-            done = torch.npu.Event()
-            done.record(self.compute)
-        return done
+        weight = number % 2
+        with torch.npu.stream(self.decode):
+            self.decode.wait_event(self.ring.copied[transfer])
+            if self.used_weight[weight]:
+                self.decode.wait_event(self.consumed[weight])
+            # Fixed workspace addresses need no repeated validation
+            # or allocator bookkeeping; caller tensors are protected above.
+            tensors = (
+                self.packed[transfer],
+                self.gu[weight],
+                self.down[weight],
+            )
+            ops._launch(
+                ops._decode,
+                tensors,
+                stream=self.decode,
+                protect=False,
+            )
+            self.ring.retired[transfer].record(self.decode)
+            self.ready[weight].record(self.decode)
+        with torch.npu.stream(self.compute):
+            self.compute.wait_event(self.ready[weight])
+            self.submit_expert(
+                x,
+                order,
+                weights,
+                output,
+                self.gu[weight],
+                self.down[weight],
+                self.x,
+                self.gateup,
+                self.activated,
+                self.y,
+                first,
+                count,
+                limit,
+            )
+            self.consumed[weight].record(self.compute)
+        self.used_weight[weight] = True
 
     def synchronize(self):
-        # Exception/lifetime boundary: drain all users before reusing buffers.
-        for stream in (self.h2d, self.decode, self.compute):
-            stream.synchronize()
+        self.decode.synchronize()
+        super().synchronize()
 
     @property
     def workspace_bytes(self):
         tensors = (
-            self.packed
+            self.ring.packed
             + self.gu
             + self.down
             + [self.x, self.gateup, self.activated, self.y]
@@ -204,11 +230,35 @@ class _Workspace:
         return sum(t.numel() * t.element_size() for t in tensors)
 
 
+class _G32Workspace(_Workspace):
+    def __init__(self, ops, tile_rows, ring):
+        super().__init__(ops, tile_rows, ring)
+        with torch.npu.stream(self.compute):
+            self.execution = ops.allocate(self.packed, tile_rows)
+
+    def prepare_inputs(self, inputs, order, weights, live):
+        qx, scales = inputs
+        tokens = order[:live] // weights.shape[1]
+        return qx, scales.index_select(0, tokens)
+
+    def submit(self, number, transfer, inputs, order, weights, output, first, count, limit):
+        with torch.npu.stream(self.compute):
+            self.compute.wait_event(self.ring.copied[transfer])
+            self.execution.run(transfer, inputs, order, weights, output, first, count)
+            # G32 GEMM reads the compressed slot directly, including down.
+            self.ring.retired[transfer].record(self.compute)
+
+    @property
+    def workspace_bytes(self):
+        return self.slots * self.ring.capacity + self.execution.workspace_bytes
+
+
+_rings = {}
 _workspaces = {}
 _workspace_lock = Lock()
 
 
-class StreamedMXFP4MoE:
+class StreamedMoE:
     def __init__(
         self,
         engine,
@@ -222,34 +272,63 @@ class StreamedMXFP4MoE:
         limit=10.0,
         library_dir=None,
         numa_node=None,
+        topk=None,
     ):
         self.engine, self.experts, self.limit = engine, experts, float(limit)
-        if engine.packed_npu_abi() != 4:
+        weight_format = engine.weight_format()
+        self.weight_format = weight_format
+        abi = {"mxfp4": 4, "quarot_g32": 1}[weight_format]
+        if engine.packed_npu_abi() != abi:
             raise RuntimeError("incompatible CPU NPU-export ABI; rebuild nanovllm_ext")
         device = npu_device(device)
         layout = tuple(engine.packed_layout())
         numa_node = prefill_numa_node(device, numa_node)
         key = (
             str(torch.device(device)),
-            hidden,
-            intermediate,
-            layout,
+            weight_format, hidden, intermediate, layout,
             tile_rows,
             slots,
             str(library_dir),
             numa_node,
+            self.limit if weight_format == "quarot_g32" else None,
         )
+        if tile_rows < 1 or tile_rows % 8:
+            raise ValueError("tile rows must align to 8")
         with _workspace_lock:
             if key not in _workspaces:
-                ops = MXFP4PrefillOps(
-                    layout, hidden, intermediate, device=device, library_dir=library_dir
-                )
-                _workspaces[key] = _Workspace(ops, tile_rows, slots, numa_node)
+                if weight_format == "mxfp4":
+                    ops = MXFP4PrefillOps(layout, hidden, intermediate, device=device, library_dir=library_dir)
+                    workspace_type = _MXFP4Workspace
+                else:
+                    from .quarot_prefill import G32PrefillOps
+
+                    ops = G32PrefillOps(layout, hidden, intermediate, device=device, limit=self.limit,
+                                        library_dir=library_dir)
+                    workspace_type = _G32Workspace
+                # MXFP4 is the largest supported wire format at this geometry.
+                # Sharing the same pages also gives both formats the same DMA placement.
+                capacity = 3 * hidden * intermediate * 17 // 32
+                if ops.bytes > capacity:
+                    raise ValueError("packed expert exceeds transfer slot capacity")
+                ring_key = (str(device), capacity, slots, numa_node)
+                if ring_key not in _rings:
+                    _rings[ring_key] = _TransferRing(device, capacity, slots, numa_node)
+                workspace = workspace_type(ops, tile_rows, _rings[ring_key])
+                _workspaces[key] = workspace
             self.workspace = _workspaces[key]
+            if topk is not None and topk not in self.workspace.prepared_topk:
+                ops = self.workspace.ops
+                prepare = ops.library.precompile_mxfp4_prefill
+                prepare("scatter", ops.cores, 0, 0, [], hidden, topk)
+                gather_width = hidden if weight_format == "mxfp4" else hidden // 2
+                prepare("gather", ops.cores, 0, 0, [], gather_width, topk)
+                if weight_format == "mxfp4":
+                    prepare("activate", ops.cores, 0, 0, [], intermediate, 0)
+                self.workspace.prepared_topk.add(topk)
         self.device = self.workspace.ops.device
 
     @torch.inference_mode()
-    def start(self, x, ids, weights, *, routing_plan=None):
+    def start(self, x, ids, weights, *, routing_plan=None, quantized_input=None):
         if torch.npu.is_current_stream_capturing():
             raise RuntimeError(
                 "streamed prefill is eager-only; decode/verify use the existing CPU Graph path"
@@ -284,17 +363,10 @@ class StreamedMXFP4MoE:
             # Only the small counts vector crosses to the weight producer.
             summary = routing_plan.counts.cpu().tolist()
             order = routing_plan.order
-            active, offset = [], 0
-            for expert, count in enumerate(summary):
-                if count:
-                    active.append((expert, offset, count))
-                offset += count
         else:
-            from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.router import Router
-
             invalid = ((ids < -1) | (ids >= self.experts)).any()
             invalid_weight = ((~torch.isfinite(weights)) & (ids >= 0)).any()
-            plan = Router(device=self.device).bucket(ids, weights, 0, self.experts)
+            plan = self.workspace.router.bucket(ids, weights, 0, self.experts)
             summary = (
                 torch.cat(
                     (
@@ -307,20 +379,34 @@ class StreamedMXFP4MoE:
                 .tolist()
             )
             if summary[-2] or summary[-1]:
-                raise ValueError("invalid MXFP4 route id/weight")
+                raise ValueError("invalid routed expert id/weight")
             order = plan.order
-            active, offset = [], 0
-            for expert, count in enumerate(summary[:-2]):
-                if count:
-                    active.append((expert, offset, count))
-                offset += count
+            summary = summary[:-2]
+        active, offset = [], 0
+        for expert, count in enumerate(summary):
+            if count:
+                active.append((expert, offset, count))
+            offset += count
+        logger.debug("streaming %s prefill: tokens=%d active_experts=%d packed_bytes=%d",
+                     self.weight_format, x.shape[0], len(active), len(active) * ops.bytes)
         output = torch.empty(x.shape, dtype=torch.float32, device=x.device)
+        inputs = (x,)
+        if self.weight_format == "quarot_g32" and active and quantized_input is None:
+            # Counts are already on the host. H32 can overlap CPU export, and
+            # the shared expert consumes these exact codes on the caller stream.
+            from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.h32_quant import h32_quant
+            quantized_input = h32_quant(x, False)
+        if self.weight_format == "quarot_g32" and quantized_input is not None:
+            qx, scales = quantized_input
+            ops._check(qx, torch.int8, x.shape, "H32 activation codes")
+            ops._check(scales, torch.float32, (x.shape[0],), "H32 token scales")
+            inputs = qx, scales
         input_ready = torch.npu.Event()
         input_ready.record(torch.npu.current_stream(x.device))
-        future = self.workspace.executor.submit(
+        future = self.workspace.ring.executor.submit(
             self.workspace.execute,
             self.engine,
-            x,
+            inputs,
             order,
             weights,
             active,
@@ -328,16 +414,16 @@ class StreamedMXFP4MoE:
             input_ready,
             self.limit,
         )
-        return PrefillTicket(future, output, x.dtype)
+        return PrefillTicket(future, output, x.dtype, quantized_input)
 
     def finish(self, ticket):
-        try:
-            done = ticket.future.result()
-        except BaseException:
-            self.workspace.synchronize()
-            raise
+        done = ticket.future.result()
         torch.npu.current_stream(self.device).wait_event(done)
         return ticket.output.to(ticket.dtype)
 
     def __call__(self, x, ids, weights):
         return self.finish(self.start(x, ids, weights))
+
+
+# Existing MXFP4 callers use the same queue and default format.
+StreamedMXFP4MoE = StreamedMoE

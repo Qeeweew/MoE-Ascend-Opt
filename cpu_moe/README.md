@@ -1,6 +1,6 @@
-# MXFP4 CPU MoE
+# 压缩 CPU MoE
 
-DeepSeek V4.1 的压缩 CPU 专家引擎。Python 扩展名保留 `nanovllm_ext`；
+DeepSeek V4.1 的 MXFP4 和 QuaRot H32 INT4 G32 CPU 专家引擎。G32 的调用、存储及基准见[ARM 实现](../docs/quarot_cpu_moe.md)。Python 扩展名保留 `nanovllm_ext`；
 SGLang 接入与 streaming prefill 位于相邻的 `moe_ascend_npu/`。
 
 | 目录 | 职责 |

@@ -20,7 +20,7 @@ find_library(TORCH_NPU_LIBRARY torch_npu PATHS "${torch_npu_root}/lib" REQUIRED 
 set(CANN_ROOT "$ENV{ASCEND_HOME_PATH}")
 add_library(moe_offload_kernels SHARED
   native/library.cpp native/common/jit.cpp
-  native/mxfp4_prefill/binding.cpp native/mxfp4_prefill/launch.cpp)
+  native/mxfp4_prefill/binding.cpp native/mxfp4_prefill/g32_expert.cpp native/mxfp4_prefill/launch.cpp)
 # The shared host helpers are snapshotted from the installed SGLang checkout.
 # Isolate their C++ and Torch registrations from SGLang's native publication.
 target_compile_definitions(moe_offload_kernels PRIVATE

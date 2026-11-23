@@ -22,6 +22,8 @@ ASCEND_RT_VISIBLE_DEVICES=7 bash scripts/serve_dsv41_cpu_offload.sh
 python -m scripts.smoke_cpu_offload --help
 python -m scripts.benchmarks.benchmark_dsv41_decode --help
 python -m scripts.benchmarks.benchmark_dsv41_prefill --help
+# 真实专家 A/B，支持 910B streaming、CPU callback 和均匀或偏斜路由
+python -m scripts.benchmarks.benchmark_streamed_experts --help
 python -m scripts.benchmarks.benchmark_dsv41_mtbench --help
 
 # Profile 采集与离线分析；采集的性能不能用作吞吐基准。
