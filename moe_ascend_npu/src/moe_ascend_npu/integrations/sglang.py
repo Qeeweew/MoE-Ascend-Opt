@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from functools import wraps
 
 logger = logging.getLogger(__name__)
+_cli_installed = False
 _installed = False
 
 
@@ -41,34 +42,40 @@ def _install_cache_graph_hooks():
     """Install graph-outside maintenance boundaries for NPU Graph replay and worker steps."""
     from moe_ascend_npu.offload.expert_cache import get_unified_cache_manager
 
-    try:
-        from sglang.srt.hardware_backend.npu.graph_runner.npu_graph_runner import (
-            NPUGraphRunner,
-        )
-
-        if not getattr(NPUGraphRunner.replay, "_unified_g32_cache_patched", False):
-            original_capture = NPUGraphRunner.capture
-            original_replay = NPUGraphRunner.replay
-
-            @wraps(original_capture)
+    def _patch_graph_runner_cls(runner_cls):
+        orig_replay = getattr(runner_cls, "replay", None)
+        orig_capture = getattr(runner_cls, "capture", None)
+        if orig_replay is None or getattr(orig_replay, "_unified_g32_cache_patched", False):
+            return
+        if orig_capture is not None:
+            @wraps(orig_capture)
             def capture(self, *args, **kwargs):
                 manager = get_unified_cache_manager()
                 if manager is not None:
                     manager.initialize()
-                return original_capture(self, *args, **kwargs)
+                return orig_capture(self, *args, **kwargs)
+            runner_cls.capture = capture
 
-            @wraps(original_replay)
-            def replay(self, forward_batch, *args, **kwargs):
-                manager = get_unified_cache_manager()
-                if manager is not None:
-                    manager.before_replay()
-                return original_replay(self, forward_batch, *args, **kwargs)
+        @wraps(orig_replay)
+        def replay(self, *args, **kwargs):
+            manager = get_unified_cache_manager()
+            if manager is not None:
+                manager.before_replay()
+            return orig_replay(self, *args, **kwargs)
 
-            replay._unified_g32_cache_patched = True
-            NPUGraphRunner.capture = capture
-            NPUGraphRunner.replay = replay
-    except ImportError:
-        logger.debug("NPUGraphRunner not available; skipping graph replay hook")
+        replay._unified_g32_cache_patched = True
+        runner_cls.replay = replay
+
+    for mod_path, cls_name in (
+        ("sglang.srt.model_executor.runner.decode_cuda_graph_runner", "DecodeCudaGraphRunner"),
+        ("sglang.srt.hardware_backend.npu.graph_runner.npu_graph_runner", "NPUGraphRunner"),
+    ):
+        try:
+            import importlib
+            mod = importlib.import_module(mod_path)
+            _patch_graph_runner_cls(getattr(mod, cls_name))
+        except (ImportError, AttributeError):
+            pass
 
     def _wrap_worker_cls(cls):
         original = getattr(cls, "forward_batch_generation", None)
@@ -111,35 +118,23 @@ def _install_cache_graph_hooks():
         _wrap_worker_cls(DSparkWorkerV2)
     except ImportError:
         pass
+    try:
+        from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
+
+        _wrap_worker_cls(EAGLEWorkerV2)
+    except ImportError:
+        pass
 
 
-def install():
-    global _installed
-    if _installed:
+def _install_cli_args():
+    global _cli_installed
+    if _cli_installed:
         return
-
-    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-    from sglang.srt.model_loader import loader
-    from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
-    from sglang.srt.runtime_context import get_server_args
     from sglang.srt.server_args import ServerArgs
-
-    from moe_ascend_npu.integrations.moe import forward as offload_forward
-    from moe_ascend_npu.integrations.qwen4 import (
-        install_qwen4_patches,
-        is_qwen4_g32_checkpoint,
-    )
-    from moe_ascend_npu.integrations.routed import (
-        CPUOffloadMethod,
-        is_dsv41_expert_config,
-    )
 
     original_cli = ServerArgs.add_cli_args
     original_from_cli = ServerArgs.from_cli_args
-    original_init = FusedMoE.__init__
-    signature = inspect.signature(original_init)
-    original_loading = loader.device_loading_context
-    original_forward = DeepseekV2MoE.forward
+
 
     def add_cli_args(parser, *args, **kwargs):
         original_cli(parser, *args, **kwargs)
@@ -191,6 +186,40 @@ def install():
         # Validate cache configuration early on CLI parse
         _cache_config_from_server_args(value)
         return value
+
+
+    ServerArgs.add_cli_args = staticmethod(add_cli_args)
+    ServerArgs.from_cli_args = classmethod(from_cli_args)
+    _cli_installed = True
+
+
+def install():
+    global _installed
+    _install_cli_args()
+    if os.environ.get("MOE_OFFLOAD_LAUNCHER_ONLY") == "1":
+        return
+    if _installed:
+        return
+
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+    from sglang.srt.model_loader import loader
+    from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+    from sglang.srt.runtime_context import get_server_args
+
+    from moe_ascend_npu.integrations.moe import forward as offload_forward
+    from moe_ascend_npu.integrations.qwen4 import (
+        install_qwen4_patches,
+        is_qwen4_g32_checkpoint,
+    )
+    from moe_ascend_npu.integrations.routed import (
+        CPUOffloadMethod,
+        is_dsv41_expert_config,
+    )
+
+    original_init = FusedMoE.__init__
+    signature = inspect.signature(original_init)
+    original_loading = loader.device_loading_context
+    original_forward = DeepseekV2MoE.forward
 
     def _current_hf_config():
         try:
@@ -283,8 +312,6 @@ def install():
             return offload_forward(*arguments, leave_output_sum=leave_output_sum)
         return original_forward(*arguments, leave_output_sum=leave_output_sum)
 
-    ServerArgs.add_cli_args = staticmethod(add_cli_args)
-    ServerArgs.from_cli_args = classmethod(from_cli_args)
     FusedMoE.__init__ = init
     loader.device_loading_context = device_loading_context
     DeepseekV2MoE.forward = forward

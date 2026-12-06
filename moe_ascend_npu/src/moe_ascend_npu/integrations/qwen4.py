@@ -187,7 +187,14 @@ def qwen4_moe_forward(
 
 
 def _stream_qwen4_g32_weights(model, weights, original_load_weights):
-    """Intercept ``quarot_h32_int4_g32_v1`` routed expert tensors before SGLang's generic loader."""
+    """Intercept ``quarot_h32_int4_g32_v1`` routed expert tensors before SGLang's generic loader.
+
+    Qwen4 G32 checkpoints store four 3D fused tensors per layer
+    (``gate_up_proj.{weight,scale}``, ``down_proj.{weight,scale}``).  Buffer the
+    compact uint8 tensors per layer until all four arrive, then flush them in
+    strict expert-major order (all 6 projections per expert consecutively) and
+    immediately free the layer staging tensors.
+    """
     from moe_ascend_npu.integrations.routed import CPUOffloadMethod
 
     offload_params: dict[str, torch.nn.Parameter] = {}
@@ -210,53 +217,45 @@ def _stream_qwen4_g32_weights(model, weights, original_load_weights):
     if not offload_params:
         return original_load_weights(model, weights)
 
+    layer_staging: dict[int, dict[str, tuple[str, torch.Tensor]]] = {}
+
+    def _flush_layer(layer_idx: int) -> None:
+        staged = layer_staging.pop(layer_idx)
+        bucket = layer_offload_params[layer_idx]
+        gu_w_name, gu_w = staged["gu_w"]
+        gu_s_name, gu_s = staged["gu_s"]
+        dn_w_name, dn_w = staged["dn_w"]
+        dn_s_name, dn_s = staged["dn_s"]
+        p_w13 = bucket["w13_weight"]
+        p_s13 = bucket["w13_weight_scale_inv"]
+        p_w2 = bucket["w2_weight"]
+        p_s2 = bucket["w2_weight_scale_inv"]
+        num_e = int(gu_w.shape[0])
+        inter = int(gu_w.shape[1]) // 2
+        for e in range(num_e):
+            p_w13.weight_loader(p_w13, gu_w[e, :inter], gu_w_name, shard_id="w1", expert_id=e)
+            p_s13.weight_loader(p_s13, gu_s[e, :inter], gu_s_name, shard_id="w1", expert_id=e)
+            p_w13.weight_loader(p_w13, gu_w[e, inter:], gu_w_name, shard_id="w3", expert_id=e)
+            p_s13.weight_loader(p_s13, gu_s[e, inter:], gu_s_name, shard_id="w3", expert_id=e)
+            p_w2.weight_loader(p_w2, dn_w[e], dn_w_name, shard_id="w2", expert_id=e)
+            p_s2.weight_loader(p_s2, dn_s[e], dn_s_name, shard_id="w2", expert_id=e)
+        del staged, gu_w, gu_s, dn_w, dn_s
+
     def _filtered_weights():
         for name, loaded_weight in weights:
-            # 1. Fused 3D tensors exported by export_qwen4_g32.py:
-            #    gate_up_proj.{weight,scale} [E, 2*I, ...] & down_proj.{weight,scale} [E, H, ...]
             fmatch = _QWEN4_G32_FUSED_RE.fullmatch(name)
             if fmatch is not None and "mtp." not in name:
-                layer_idx_str, proj, kind = fmatch.groups()
-                bucket = layer_offload_params.get(int(layer_idx_str))
-                if bucket is not None:
+                layer_idx = int(fmatch.group(1))
+                proj, kind = fmatch.group(2), fmatch.group(3)
+                if layer_idx in layer_offload_params:
                     is_scale = kind != "weight"
-                    suffix = "weight_scale_inv" if is_scale else "weight"
-                    if proj == "gate_up_proj":
-                        param = bucket.get(f"w13_{suffix}")
-                        if param is not None:
-                            num_e = int(loaded_weight.shape[0])
-                            inter = int(loaded_weight.shape[1]) // 2
-                            for e in range(num_e):
-                                param.weight_loader(
-                                    param,
-                                    loaded_weight[e, :inter],
-                                    name,
-                                    shard_id="w1",
-                                    expert_id=e,
-                                )
-                                param.weight_loader(
-                                    param,
-                                    loaded_weight[e, inter:],
-                                    name,
-                                    shard_id="w3",
-                                    expert_id=e,
-                                )
-                            continue
-                    else:
-                        param = bucket.get(f"w2_{suffix}")
-                        if param is not None:
-                            num_e = int(loaded_weight.shape[0])
-                            for e in range(num_e):
-                                param.weight_loader(
-                                    param,
-                                    loaded_weight[e],
-                                    name,
-                                    shard_id="w2",
-                                    expert_id=e,
-                                )
-                            continue
+                    slot_key = ("gu_" if proj == "gate_up_proj" else "dn_") + ("s" if is_scale else "w")
+                    staged = layer_staging.setdefault(layer_idx, {})
+                    staged[slot_key] = (name, loaded_weight.to(device="cpu").contiguous())
+                    if len(staged) == 4:
+                        _flush_layer(layer_idx)
+                    continue
 
-            # 2. Per-expert 2D tensors (legacy/unit test format)
             match = _QWEN4_G32_EXPERT_RE.fullmatch(name)
             if match is not None and "mtp." not in name:
                 prefix, expert_str, proj, kind = match.groups()
@@ -289,6 +288,10 @@ def _stream_qwen4_g32_weights(model, weights, original_load_weights):
                     )
                     continue
             yield name, loaded_weight
+
+        if layer_staging:
+            missing = {k: sorted(v.keys()) for k, v in layer_staging.items()}
+            raise ValueError(f"incomplete Qwen4 G32 fused expert layers in checkpoint: {missing}")
 
     return original_load_weights(model, _filtered_weights())
 
