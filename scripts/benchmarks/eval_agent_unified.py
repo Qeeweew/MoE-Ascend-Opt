@@ -131,7 +131,7 @@ MODEL_SUITES: Dict[str, ModelSuiteSpec] = {
         spec_max_steps=5,
         spec_draft_tokens=6,
         mem_fraction_static=0.84,
-        default_cache_slots=1536,
+        default_cache_slots=1280,
     ),
 }
 
