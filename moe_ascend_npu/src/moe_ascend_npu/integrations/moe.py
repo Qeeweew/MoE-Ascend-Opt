@@ -1,8 +1,15 @@
-"""V4.1 single-NPU scheduling: CPU routed experts overlap NPU shared MLP.
+"""V4.1 single-NPU scheduling: hybrid cached/CPU routed experts overlap NPU shared MLP.
 
-The Graph captures D2H -> start callback -> shared MLP -> join callback -> H2D.
-The start callback only wakes an independent CPU coordinator. No NPU stream
-waits for CPU computation until after the shared MLP has finished.
+In Decode/Verify:
+  - When ``UnifiedG32ExpertPool`` is enabled, ``HybridG32Executor`` splits routes
+    into NPU cached hits and CPU misses, launches the async CPU callback on
+    ``miss_ids``, executes NPU 1C2V cached hits + shared MLP concurrently (reusing
+    a single ``h32_quant`` pass!), and joins CPU misses into the combined output.
+  - When cache is disabled, the Graph captures D2H -> start callback -> shared MLP
+    -> join callback -> H2D unchanged.
+In Prefill:
+  - ``StreamedMoE`` executes Streaming Co-Residency (resident PCIe skip + zero-PCIe
+    HBM->HBM warm-start promotion) overlapped with NPU shared MLP.
 """
 
 import torch
@@ -35,18 +42,29 @@ def forward(
     if hidden_states.dtype != torch.bfloat16:
         raise ValueError("V4.1 CPU offload expects BF16 activations")
     if hasattr(self, "shared_experts"):
-        from sglang.srt.hardware_backend.npu.dsv41.linear import SharedW8A8Method, W8A16LinearMethod
+        from sglang.srt.hardware_backend.npu.dsv41.linear import (
+            SharedW8A8Method,
+            W8A16LinearMethod,
+        )
 
-        for projection in (self.shared_experts.gate_up_proj, self.shared_experts.down_proj):
+        for projection in (
+            self.shared_experts.gate_up_proj,
+            self.shared_experts.down_proj,
+        ):
             expected = (
-                torch.int8 if isinstance(projection.quant_method, (W8A16LinearMethod, SharedW8A8Method))
+                torch.int8
+                if isinstance(
+                    projection.quant_method, (W8A16LinearMethod, SharedW8A8Method)
+                )
                 else torch.bfloat16
             )
             if (
                 projection.weight.dtype != expected
                 or projection.weight.device != hidden_states.device
             ):
-                raise ValueError("V4.1 shared experts require NPU weights matching the shared quantization method")
+                raise ValueError(
+                    "V4.1 shared experts require NPU weights matching the shared quantization method"
+                )
     if not hasattr(self, "_dsv41_router"):
         self._dsv41_router = Router(device=hidden_states.device)
 
@@ -64,9 +82,6 @@ def forward(
             metadata = get_attn_backend().forward_metadata
             metadata_valid = getattr(metadata, "routed_rows", None)
             if metadata_valid is None and hasattr(metadata, "accepted"):
-                # Model EP=1 does not always publish SGLang's optional count.
-                # Our scheduler metadata still identifies Graph padding. Skip
-                # its expert weights instead of spending CPU memory bandwidth.
                 metadata_valid = metadata.accepted.sum(dtype=torch.int32)
             if metadata_valid is not None:
                 metadata_valid = metadata_valid.reshape(1)
@@ -76,12 +91,8 @@ def forward(
                     else torch.minimum(valid.reshape(1), metadata_valid)
                 )
     if valid is not None:
-        # SGLang stores the count as a scalar; the standalone kernel ABI uses
-        # one element. This is a view and preserves the Graph input address.
         valid = valid.reshape(1)
-    # Native Router supports the real 384/top6 model and 128/top3 draft layouts.
-    # The checkpoint correction bias changes selection only; scale 1.5 is folded
-    # into the normalized coefficients exactly once, never multiplied on output.
+
     alternate = getattr(self.gate, "e_score_correction_bias_vl", None)
     tokens = input_ids_global
     image_mask = None
@@ -109,8 +120,55 @@ def forward(
         image_mask=image_mask,
     )
     ids, weights = (routing.ids, routing.weights) if prefill else routing
-    topk = StandardTopKOutput(weights, ids, logits)
     g32 = getattr(method, "g32", False)
+    run_shared = (
+        not skip_shared_experts
+        and hasattr(self, "shared_experts")
+        and hidden_states.shape[0] > 0
+    )
+
+    # Decode/Verify Unified G32 Hybrid Cache path (NPU hits + async CPU misses + shared MLP)
+    if not prefill and g32 and getattr(method, "hybrid_executor", None) is not None:
+        quantized = None
+        shared_fn = None
+        if run_shared:
+            from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.h32_quant import (
+                h32_quant,
+            )
+            from sglang.srt.hardware_backend.npu.dsv41.linear import SharedW8A8Method
+
+            quantized = h32_quant(hidden_states, False)
+            expert = self.shared_experts
+
+            def _run_shared(_x, q):
+                gate = SharedW8A8Method.from_quantized(expert.gate_up_proj, *q)
+                mid = method.shared_activate(gate)
+                out, _ = expert.down_proj(mid)
+                return out
+
+            shared_fn = _run_shared
+
+        routed, shared = method.hybrid_executor(
+            hidden_states,
+            ids,
+            weights,
+            valid_tokens=valid,
+            quantized_input=quantized,
+            shared_fn=shared_fn,
+            return_separate_shared=True,
+        )
+        if return_moe_output or leave_output_sum:
+            return MoEOutput(
+                routed,
+                shared,
+                self.experts,
+                self.routed_scaling_factor,
+                self._shared_expert_tp1,
+            )
+        return routed if shared is None else routed + shared
+
+    # Prefill Streaming Co-Residency OR CPU-only Decode/Verify fallback
+    topk = StandardTopKOutput(weights, ids, logits)
     ticket = (
         method.start(hidden_states, topk, npu_prefill=True, routing_plan=routing)
         if prefill
@@ -118,23 +176,24 @@ def forward(
     )
     quantized = ticket.quantized_input if prefill and g32 else None
     shared = None
-    if (
-        not skip_shared_experts
-        and hasattr(self, "shared_experts")
-        and hidden_states.shape[0]
-    ):
+    if run_shared:
         if g32:
+            from sglang.srt.hardware_backend.npu.dsv41.linear import SharedW8A8Method
+
             if quantized is None:
-                from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.h32_quant import h32_quant
+                from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.h32_quant import (
+                    h32_quant,
+                )
+
                 quantized = h32_quant(hidden_states, False)
             expert = self.shared_experts
-            gate = SharedW8A8Method.from_quantized(
-                expert.gate_up_proj, *quantized
-            )
+            gate = SharedW8A8Method.from_quantized(expert.gate_up_proj, *quantized)
             mid = method.shared_activate(gate)
             shared, _ = expert.down_proj(mid)
         else:
-            shared = self._forward_shared_experts(hidden_states, gemm_output_zero_allocator)
+            shared = self._forward_shared_experts(
+                hidden_states, gemm_output_zero_allocator
+            )
     routed = method.finish(ticket)
     if return_moe_output or leave_output_sum:
         return MoEOutput(
@@ -144,6 +203,4 @@ def forward(
             self.routed_scaling_factor,
             self._shared_expert_tp1,
         )
-    # All CPU NUMA TP partials have already been reduced. Model TP=1 needs no
-    # HCCL operation and the replicated shared expert is added exactly once.
     return routed if shared is None else routed + shared

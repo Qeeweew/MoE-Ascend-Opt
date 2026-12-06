@@ -1,8 +1,11 @@
-"""Expert-major CPU loading, Graph callbacks and streaming prefill for V4.1."""
+"""Expert-major CPU loading, Graph callbacks, unified cache and streaming prefill."""
+
+from __future__ import annotations
 
 import logging
 import os
 import time
+from itertools import count
 
 import torch
 from sglang.srt.layers.moe.token_dispatcher.base import BaseDispatcher
@@ -10,6 +13,7 @@ from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutp
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
 
 logger = logging.getLogger(__name__)
+_layer_id_fallback = count(0)
 
 
 class CPUDispatcher(BaseDispatcher):
@@ -46,11 +50,21 @@ class CPUOffloadMethod(FusedMoEMethodBase):
     # The model's TopK applies routed_scaling_factor once to the coefficients.
     fuse_routed_scaling_factor_in_topk = True
 
-    def __init__(self, cpu_tp_size=None, *, weight_format="mxfp4"):
+    def __init__(
+        self,
+        cpu_tp_size=None,
+        *,
+        weight_format="mxfp4",
+        cache_config=None,
+        role="target",
+        model_family="dsv41",
+    ):
         if weight_format not in ("mxfp4", "quarot_g32"):
             raise ValueError(f"unknown CPU expert format {weight_format}")
         self.weight_format = weight_format
         self.g32 = weight_format == "quarot_g32"
+        self.role = str(role)
+        self.model_family = str(model_family)
         self.cpu_tp_size = (
             int(os.environ.get("NANOVLLM_TP_SIZE", "4"))
             if cpu_tp_size is None
@@ -64,6 +78,19 @@ class CPUOffloadMethod(FusedMoEMethodBase):
         self.handle = None
         self.bridge = None
         self.npu_prefill = None
+        self.cache_pool = None
+        self.hybrid_executor = None
+        self.shared_activate = None
+        self.layer_id = None
+        self.limit = 0.0
+        self.topk = None
+
+        if cache_config is None and self.g32:
+            from moe_ascend_npu.offload.expert_cache import UnifiedCacheConfig
+
+            cache_config = UnifiedCacheConfig.from_env()
+        self.cache_config = cache_config
+
         if os.environ.get("MOE_CPU_OFFLOAD_NPU_PREFILL", "0") not in ("0", "1"):
             raise ValueError("MOE_CPU_OFFLOAD_NPU_PREFILL must be 0 or 1")
         self.npu_prefill_min_tokens = int(
@@ -93,7 +120,7 @@ class CPUOffloadMethod(FusedMoEMethodBase):
                 "CPU MoE offload requires separate native shared experts; shared weights can have a different format"
             )
         if attrs.get("with_bias", False):
-            raise ValueError("DeepSeek routed CPU experts do not have GEMM biases")
+            raise ValueError("CPU offload routed experts do not support GEMM biases")
         self.e, self.h, self.i = (
             num_experts,
             hidden_size,
@@ -103,21 +130,26 @@ class CPUOffloadMethod(FusedMoEMethodBase):
         if self.global_i != self.i:
             raise ValueError("CPU TP loads complete expert matrices")
         self.params_dtype = params_dtype
+        self.layer_id = getattr(layer, "layer_id", None)
         if self.h % 32 or self.i % 32:
             raise ValueError("CPU MoE hidden/intermediate TP shards must align to 32")
-        if self.g32 and (self.h % 256 or self.i % 256):
-            raise ValueError("G32 NPU projections require full 256-channel panels")
+        if self.g32 and (self.h % 256 or self.i < 256 or self.i % 64):
+            raise ValueError(
+                f"G32 NPU projections require H%256==0 and I>=256 with I%64==0, got H={self.h}, I={self.i}"
+            )
         self.loaded = [[False] * 6 for _ in range(self.e)]
         self._pending_expert = None
         self._pending = {}
         self.staging_peak_bytes = 0
         self.repack_seconds = 0.0
-        for name in ("w13_weight", "w13_weight_scale_inv",
-                     "w2_weight", "w2_weight_scale_inv"):
+        for name in (
+            "w13_weight",
+            "w13_weight_scale_inv",
+            "w2_weight",
+            "w2_weight_scale_inv",
+        ):
             param = torch.nn.Parameter(
-                torch.empty(
-                    (0,), dtype=torch.uint8, device="cpu"
-                ),
+                torch.empty((0,), dtype=torch.uint8, device="cpu"),
                 requires_grad=False,
             )
             param.weight_loader = self.weight_loader
@@ -140,7 +172,7 @@ class CPUOffloadMethod(FusedMoEMethodBase):
         expected = (rows, cols)
         if tuple(raw.shape) != expected or not raw.is_contiguous():
             raise ValueError(
-                f"CPU MoE {shard_id} expects contiguous raw bytes {expected}"
+                f"CPU MoE {shard_id} expects contiguous raw bytes {expected}, got {tuple(raw.shape)}"
             )
         if self._pending_expert not in (None, expert_id):
             raise ValueError(
@@ -195,8 +227,22 @@ class CPUOffloadMethod(FusedMoEMethodBase):
             import nanovllm_ext  # noqa: F401
 
             handle_type = getattr(torch.classes.nanovllm, name)
-        args = (self.e, self.h, self.global_i, self.cpu_tp_size, [], self.threads_per_node, self.limit)
-        self.handle = handle_type(*args) if self.g32 else handle_type(*args, self.params_dtype == torch.bfloat16)
+        args = (
+            self.e,
+            self.h,
+            self.global_i,
+            self.cpu_tp_size,
+            [],
+            self.threads_per_node,
+            self.limit,
+        )
+        if self.g32:
+            try:
+                self.handle = handle_type(*args, (self.global_i % 256 == 0), True)
+            except (TypeError, RuntimeError):
+                self.handle = handle_type(*args)
+        else:
+            self.handle = handle_type(*args, self.params_dtype == torch.bfloat16)
 
     def process_weights_after_loading(self, layer):
         missing = [e for e, flags in enumerate(self.loaded) if not all(flags)]
@@ -209,13 +255,52 @@ class CPUOffloadMethod(FusedMoEMethodBase):
 
         self.bridge = CPUBridge(self.handle)
         layer.dispatcher = CPUDispatcher()
-        if self.g32:
-            from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.elementwise import PackedClippedSwiGLU
+        if self.layer_id is None:
+            self.layer_id = getattr(layer, "layer_id", None)
+        if self.layer_id is None:
+            self.layer_id = next(_layer_id_fallback)
 
-            self.shared_activate = PackedClippedSwiGLU(dimension=self.i, dtype="bf16", limit=self.limit)
+        if self.g32 and self.limit > 0.0 and self.model_family == "dsv41":
+            from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.elementwise import (
+                PackedClippedSwiGLU,
+            )
+
+            self.shared_activate = PackedClippedSwiGLU(
+                dimension=self.i, dtype="bf16", limit=self.limit
+            )
+
+        # Register into UnifiedG32ExpertPool when cache budget is enabled
+        if self.g32 and self.cache_config is not None and self.cache_config.enabled:
+            from moe_ascend_npu.offload.expert_cache import get_unified_cache_manager
+            from moe_ascend_npu.offload.hybrid_executor import HybridG32Executor
+
+            manager = get_unified_cache_manager(self.cache_config)
+            self.cache_pool = manager.register_layer(
+                role=self.role,
+                layer_id=self.layer_id,
+                handle=self.handle,
+                num_experts=self.e,
+                hidden=self.h,
+                intermediate=self.i,
+                topk=self.topk or (8 if self.model_family == "qwen4" else 6),
+                device=f"npu:{torch.npu.current_device()}",
+            )
+            if self.cache_pool is not None:
+                self.hybrid_executor = HybridG32Executor(
+                    self.cache_pool,
+                    self.layer_id,
+                    self.bridge,
+                    limit=self.limit,
+                )
+
         if os.environ.get("MOE_CPU_OFFLOAD_NPU_PREFILL", "0") == "1":
             from moe_ascend_npu.offload.prefill import StreamedMoE
 
+            warmstart = (
+                bool(self.cache_config.prefill_warmstart)
+                if self.cache_config is not None
+                else (os.environ.get("MOE_PREFILL_WARMSTART", "1") != "0")
+            )
             # Reserve ONE shared device/pinned workspace before KV planning,
             # rather than allocating a weight ring independently for 40 layers.
             self.npu_prefill = StreamedMoE(
@@ -224,19 +309,27 @@ class CPUOffloadMethod(FusedMoEMethodBase):
                 self.i,
                 self.e,
                 device=f"npu:{torch.npu.current_device()}",
-                limit=self.limit, topk=self.topk,
+                limit=self.limit,
+                topk=self.topk,
                 tile_rows=int(os.environ.get("DSV41_NPU_PREFILL_TILE_ROWS", "1024")),
                 slots=int(os.environ.get("DSV41_NPU_PREFILL_TRANSFER_SLOTS", "8")),
+                cache_pool=self.cache_pool,
+                layer_id=self.layer_id,
+                prefill_warmstart=warmstart,
             )
+
         logger.debug(
-            "CPU %s layer %s: repacked %d experts, NUMA TP=%d, workers/node=%d, %.2f s; packed=%d bytes, input peak=%d bytes",
-            self.weight_format, getattr(layer, "layer_id", "?"),
+            "CPU %s (%s) layer %s: repacked %d experts, NUMA TP=%d, workers/node=%d, %.2f s; "
+            "packed=%d bytes, cache=%s",
+            self.weight_format,
+            self.model_family,
+            self.layer_id,
             self.e,
             self.cpu_tp_size,
             self.threads_per_node,
             self.repack_seconds,
             self.handle.packed_bytes(),
-            self.staging_peak_bytes,
+            self.cache_config.policy if self.cache_pool is not None else "off",
         )
 
     def apply(self, layer, dispatch_output):
@@ -249,21 +342,38 @@ class CPUOffloadMethod(FusedMoEMethodBase):
         weights = dispatch_output.topk_output.topk_weights.float().contiguous()
         if x.device.type == "cpu":
             out = self.handle.forward(x, ids, weights)
+        elif self.hybrid_executor is not None:
+            out = self.hybrid_executor(x, ids, weights)
         else:
             out = self.bridge.apply(x, ids, weights)
-        # Both engines return the complete CPU TP output.
         return StandardCombineInput(hidden_states=out.to(x.dtype))
 
-    def start(self, x, topk_output, *, npu_prefill=False, routing_plan=None, quantized_input=None):
+    def start(
+        self,
+        x,
+        topk_output,
+        *,
+        npu_prefill=False,
+        routing_plan=None,
+        quantized_input=None,
+    ):
         if self.handle is None:
             raise RuntimeError("CPU expert weights have not been processed")
         ids = topk_output.topk_ids.to(torch.int32).contiguous()
         weights = topk_output.topk_weights.float().contiguous()
-        if (npu_prefill and self.npu_prefill is not None
-                and x.shape[0] >= self.npu_prefill_min_tokens
-                and not torch.npu.is_current_stream_capturing()):
-            return self.npu_prefill.start(x.contiguous(), ids, weights,
-                                          routing_plan=routing_plan, quantized_input=quantized_input)
+        if (
+            npu_prefill
+            and self.npu_prefill is not None
+            and x.shape[0] >= self.npu_prefill_min_tokens
+            and not torch.npu.is_current_stream_capturing()
+        ):
+            return self.npu_prefill.start(
+                x.contiguous(),
+                ids,
+                weights,
+                routing_plan=routing_plan,
+                quantized_input=quantized_input,
+            )
         return self.bridge.start(x, ids, weights)
 
     def finish(self, ticket):
