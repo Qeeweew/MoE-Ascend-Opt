@@ -211,7 +211,7 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
     offload_env = {
         "MOE_CPU_OFFLOAD": "1",
         "MOE_CPU_OFFLOAD_NPU_PREFILL": "1",
-        "DSV41_NPU_PREFILL_MIN_TOKENS": "4096",
+        "DSV41_NPU_PREFILL_MIN_TOKENS": "512",
         "NANOVLLM_TP_SIZE": "4",
         "NANOVLLM_TP_THREADS_PER_NODE": "20",
         "SGLANG_QUAROT_G32_DENSE_W8A16": "1",

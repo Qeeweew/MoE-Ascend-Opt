@@ -530,6 +530,37 @@ class HybridG32Executor:
         topk = ids.shape[1]
         if not self.pool._initialized:
             self.pool.initialize(seed_uniform=True)
+        # Native g32_cache_route_split bounds M*K <= 8192 (Decode/Verify batches).
+        # Medium eager incremental prefills (e.g. M=997, K=10) are chunked cleanly.
+        max_native_rows = max(1, 8192 // max(1, topk))
+        if (
+            self.kernel_ops.use_native
+            and rows > max_native_rows
+            and valid_tokens is None
+            and not torch.npu.is_current_stream_capturing()
+        ):
+            routed_out = torch.empty_like(x)
+            shared_out = torch.empty_like(x) if (shared_fn is not None and return_separate_shared) else None
+            for s in range(0, rows, max_native_rows):
+                e = min(s + max_native_rows, rows)
+                q_sub = None if quantized_input is None else (quantized_input[0][s:e], quantized_input[1][s:e])
+                sub = self.forward(
+                    x[s:e],
+                    ids[s:e],
+                    weights[s:e],
+                    valid_tokens=None,
+                    quantized_input=q_sub,
+                    shared_fn=shared_fn,
+                    return_separate_shared=return_separate_shared,
+                    track=track,
+                )
+                if return_separate_shared:
+                    routed_out[s:e], sh_sub = sub
+                    if shared_out is not None and sh_sub is not None:
+                        shared_out[s:e] = sh_sub
+                else:
+                    routed_out[s:e] = sub
+            return (routed_out, shared_out) if return_separate_shared else routed_out
 
         x_c = x if x.is_contiguous() else x.contiguous()
         ids_c = (
