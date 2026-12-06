@@ -1,0 +1,70 @@
+{
+  "schema_version": "agent_eval_v1",
+  "hf_endpoint_probed": true,
+  "hf_endpoint_reachable": null,
+  "total_samples": 65,
+  "tracks": {
+    "coding_agent": {
+      "file": "coding_agent_multiturn.jsonl",
+      "num_samples": 6,
+      "subtypes": {
+        "multiturn_32k": 2,
+        "multiturn_64k": 2,
+        "multiturn_128k": 2
+      },
+      "target_context_tokens": [
+        32768,
+        65536,
+        131072
+      ],
+      "bytes": 42877,
+      "sha256": "2c21e32ab7a47cca95fd9762b4f57c12bcae4208899248d4bc5d0637bd71f488",
+      "source": "local_curated_deterministic_v1"
+    },
+    "tool_call": {
+      "file": "bfcl_tool_calling.jsonl",
+      "num_samples": 30,
+      "subtypes": {
+        "simple_typed": 6,
+        "multiple_select": 10,
+        "parallel_multi_call": 6,
+        "nested_schema": 4,
+        "irrelevance_abstention": 4
+      },
+      "target_context_tokens": [],
+      "bytes": 54767,
+      "sha256": "7e98d5c5c3564be2671350ae2f923888a413a2e2d12ecc80b4f4c467edea1321",
+      "source": "local_curated_deterministic_v1"
+    },
+    "reasoning": {
+      "file": "reasoning_math_code.jsonl",
+      "num_samples": 20,
+      "subtypes": {
+        "math_aime": 10,
+        "algorithmic_code": 10
+      },
+      "target_context_tokens": [],
+      "bytes": 13083,
+      "sha256": "7229a055a52379238bcdbdc93eca24c2bd36131e7c2152e21160a96a323deb8e",
+      "source": "local_curated_deterministic_v1"
+    },
+    "long_context": {
+      "file": "long_context_retrieval.jsonl",
+      "num_samples": 9,
+      "subtypes": {
+        "multi_needle_kv": 3,
+        "multi_hop_trace": 3,
+        "code_metric_qa": 3
+      },
+      "target_context_tokens": [
+        32768,
+        65536,
+        131072
+      ],
+      "bytes": 22167,
+      "sha256": "90ca31e1a2b8d20f2624474659910c2234cf20898e546394072d71ea5eac6db0",
+      "source": "local_curated_deterministic_v1"
+    }
+  },
+  "hydration_note": "Large 32K/64K/128K contexts in coding_agent and long_context are stored as compact context_recipe descriptors and hydrated deterministically on demand via prepare_agent_datasets.hydrate_record_context()."
+}
