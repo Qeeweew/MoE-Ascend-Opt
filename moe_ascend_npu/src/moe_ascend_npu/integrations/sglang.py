@@ -1,10 +1,17 @@
-"""The only SGLang patches: CLI, CPU method selection, load ownership, MoE."""
+"""SGLang plugin: CLI/env controls, multi-model MoE offload (DSv4.1 + Qwen4),
+and graph-outside unified cache lifecycle hooks.
+"""
 
+from __future__ import annotations
+
+import argparse
 import inspect
+import logging
 import os
 from contextlib import contextmanager
 from functools import wraps
 
+logger = logging.getLogger(__name__)
 _installed = False
 
 
@@ -19,12 +26,97 @@ def plugin():
             raise SystemExit(f"CPU offload plugin installation failed: {error}") from error
 
 
+def _cache_config_from_server_args(server_args):
+    from moe_ascend_npu.offload.expert_cache import UnifiedCacheConfig
+
+    return UnifiedCacheConfig.from_env(
+        slots=getattr(server_args, "moe_cache_slots", None),
+        cache_gb=getattr(server_args, "moe_cache_gb", None),
+        policy=getattr(server_args, "moe_cache_policy", None),
+        prefill_warmstart=getattr(server_args, "moe_prefill_warmstart", None),
+    )
+
+
+def _install_cache_graph_hooks():
+    """Install graph-outside maintenance boundaries for NPU Graph replay and worker steps."""
+    from moe_ascend_npu.offload.expert_cache import get_unified_cache_manager
+
+    try:
+        from sglang.srt.hardware_backend.npu.graph_runner.npu_graph_runner import (
+            NPUGraphRunner,
+        )
+
+        if not getattr(NPUGraphRunner.replay, "_unified_g32_cache_patched", False):
+            original_capture = NPUGraphRunner.capture
+            original_replay = NPUGraphRunner.replay
+
+            @wraps(original_capture)
+            def capture(self, *args, **kwargs):
+                manager = get_unified_cache_manager()
+                if manager is not None:
+                    manager.initialize()
+                return original_capture(self, *args, **kwargs)
+
+            @wraps(original_replay)
+            def replay(self, forward_batch, *args, **kwargs):
+                manager = get_unified_cache_manager()
+                if manager is not None:
+                    manager.before_replay()
+                return original_replay(self, forward_batch, *args, **kwargs)
+
+            replay._unified_g32_cache_patched = True
+            NPUGraphRunner.capture = capture
+            NPUGraphRunner.replay = replay
+    except ImportError:
+        logger.debug("NPUGraphRunner not available; skipping graph replay hook")
+
+    def _wrap_worker_cls(cls):
+        original = getattr(cls, "forward_batch_generation", None)
+        if original is None or getattr(original, "_unified_g32_cache_round", False):
+            return
+
+        @wraps(original)
+        def forward_batch_generation(self, batch, *args, **kwargs):
+            manager = get_unified_cache_manager()
+            if manager is None:
+                return original(self, batch, *args, **kwargs)
+            depth = getattr(manager.local, "depth", 0)
+            if depth:
+                return original(self, batch, *args, **kwargs)
+            live = batch if batch is not None else kwargs.get("forward_batch", args[0] if args else None)
+            mode = getattr(live, "forward_mode", None)
+            is_decode = mode is not None and (mode.is_decode() or mode.is_target_verify())
+            if is_decode and not getattr(live, "is_extend_in_batch", False):
+                manager.before_step()
+            manager.local.depth = depth + 1
+            try:
+                return original(self, batch, *args, **kwargs)
+            finally:
+                manager.local.depth = depth
+                if depth == 0:
+                    manager.record_use()
+
+        forward_batch_generation._unified_g32_cache_round = True
+        cls.forward_batch_generation = forward_batch_generation
+
+    try:
+        from sglang.srt.managers.tp_worker import TpModelWorker
+
+        _wrap_worker_cls(TpModelWorker)
+    except ImportError:
+        pass
+    try:
+        from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
+
+        _wrap_worker_cls(DSparkWorkerV2)
+    except ImportError:
+        pass
+
+
 def install():
     global _installed
     if _installed:
         return
-    if os.environ.get("SGLANG_DSV41_910B") != "1":
-        raise RuntimeError("set SGLANG_DSV41_910B=1 before importing SGLang")
 
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
     from sglang.srt.model_loader import loader
@@ -33,6 +125,10 @@ def install():
     from sglang.srt.server_args import ServerArgs
 
     from moe_ascend_npu.integrations.moe import forward as offload_forward
+    from moe_ascend_npu.integrations.qwen4 import (
+        install_qwen4_patches,
+        is_qwen4_g32_checkpoint,
+    )
     from moe_ascend_npu.integrations.routed import (
         CPUOffloadMethod,
         is_dsv41_expert_config,
@@ -48,18 +144,62 @@ def install():
     def add_cli_args(parser, *args, **kwargs):
         original_cli(parser, *args, **kwargs)
         parser.add_argument("--enable-moe-offload", action="store_true")
-        parser.add_argument("--moe-offload-quant-type", choices=["auto", "mxfp4", "quarot_g32"], default="auto")
+        parser.add_argument(
+            "--moe-offload-quant-type",
+            choices=["auto", "mxfp4", "quarot_g32"],
+            default="auto",
+        )
+        parser.add_argument(
+            "--moe-cache-slots",
+            type=int,
+            default=None,
+            help="Active NPU expert cache slots K (overrides MOE_CACHE_SLOTS)",
+        )
+        parser.add_argument(
+            "--moe-cache-gb",
+            type=float,
+            default=None,
+            help="Fixed NPU expert cache memory budget in GiB (overrides MOE_CACHE_GB)",
+        )
+        parser.add_argument(
+            "--moe-cache-policy",
+            choices=["cost_aware", "ema_lfu", "static", "off"],
+            default=None,
+            help="Expert cache replacement policy (overrides MOE_CACHE_POLICY)",
+        )
+        parser.add_argument(
+            "--moe-prefill-warmstart",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="Enable zero-PCIe HBM->HBM Prefill-to-Decode warm-start promotion (MOE_PREFILL_WARMSTART)",
+        )
 
     def from_cli_args(cls, args):
         value = original_from_cli(args)
         value.enable_moe_offload = args.enable_moe_offload
         value.moe_offload_quant_type = args.moe_offload_quant_type
+        value.moe_cache_slots = getattr(args, "moe_cache_slots", None)
+        value.moe_cache_gb = getattr(args, "moe_cache_gb", None)
+        value.moe_cache_policy = getattr(args, "moe_cache_policy", None)
+        value.moe_prefill_warmstart = getattr(args, "moe_prefill_warmstart", None)
         if value.enable_moe_offload and (
-            value.tp_size != 1 or value.ep_size != 1
+            value.tp_size != 1
+            or value.ep_size != 1
             or (value.attn_dp_size is not None and value.attn_dp_size != 1)
         ):
             raise ValueError("CPU offload requires model TP/EP/attention DP=1")
+        # Validate cache configuration early on CLI parse
+        _cache_config_from_server_args(value)
         return value
+
+    def _current_hf_config():
+        try:
+            from sglang.srt.runtime_context import get_model_config
+
+            mc = get_model_config()
+            return getattr(mc, "hf_config", None) if mc is not None else None
+        except Exception:
+            return None
 
     @wraps(original_init)
     def init(self, *args, **kwargs):
@@ -67,13 +207,40 @@ def install():
         server_args = get_server_args()
         if getattr(server_args, "enable_moe_offload", False):
             config = bound.arguments.get("quant_config")
-            if not is_dsv41_expert_config(config):
-                raise ValueError("CPU offload requires a V4.1 MXFP4 or G32 expert checkpoint")
-            fmt = "quarot_g32" if getattr(config, "_dsv41_g32", False) else "mxfp4"
+            hf_config = _current_hf_config()
+            cache_cfg = _cache_config_from_server_args(server_args)
             requested = getattr(server_args, "moe_offload_quant_type", "auto")
-            if not getattr(config, "_dsv41_is_draft", False) and requested not in ("auto", fmt):
-                raise ValueError(f"requested CPU format {requested} conflicts with target checkpoint {fmt}")
-            bound.arguments["quant_method"] = CPUOffloadMethod(weight_format=fmt)
+
+            if is_dsv41_expert_config(config):
+                if os.environ.get("SGLANG_DSV41_910B") != "1":
+                    raise RuntimeError("set SGLANG_DSV41_910B=1 before importing SGLang for V4.1")
+                fmt = "quarot_g32" if getattr(config, "_dsv41_g32", False) else "mxfp4"
+                is_draft = bool(getattr(config, "_dsv41_is_draft", False))
+                if not is_draft and requested not in ("auto", fmt):
+                    raise ValueError(
+                        f"requested CPU format {requested} conflicts with target checkpoint {fmt}"
+                    )
+                bound.arguments["quant_method"] = CPUOffloadMethod(
+                    weight_format=fmt,
+                    cache_config=cache_cfg if fmt == "quarot_g32" else None,
+                    role="draft" if is_draft else "target",
+                    model_family="dsv41",
+                )
+            elif is_qwen4_g32_checkpoint(hf_config, config):
+                if requested not in ("auto", "quarot_g32"):
+                    raise ValueError(
+                        f"Qwen4 G32 offload requires quarot_g32 format, got {requested}"
+                    )
+                bound.arguments["quant_method"] = CPUOffloadMethod(
+                    weight_format="quarot_g32",
+                    cache_config=cache_cfg,
+                    role="target",
+                    model_family="qwen4",
+                )
+            else:
+                raise ValueError(
+                    "CPU offload requires a V4.1 MXFP4/G32 or Qwen4 quarot_h32_int4_g32_v1 checkpoint"
+                )
         return original_init(*bound.args, **bound.kwargs)
 
     @contextmanager
@@ -88,11 +255,27 @@ def install():
                 yield module
 
     @wraps(original_forward)
-    def forward(self, hidden_states, forward_batch=None, gemm_output_zero_allocator=None,
-                input_ids=None, input_ids_global=None, skip_shared_experts=False,
-                return_moe_output=False, leave_output_sum=False):
-        arguments = (self, hidden_states, forward_batch, gemm_output_zero_allocator,
-                     input_ids, input_ids_global, skip_shared_experts, return_moe_output)
+    def forward(
+        self,
+        hidden_states,
+        forward_batch=None,
+        gemm_output_zero_allocator=None,
+        input_ids=None,
+        input_ids_global=None,
+        skip_shared_experts=False,
+        return_moe_output=False,
+        leave_output_sum=False,
+    ):
+        arguments = (
+            self,
+            hidden_states,
+            forward_batch,
+            gemm_output_zero_allocator,
+            input_ids,
+            input_ids_global,
+            skip_shared_experts,
+            return_moe_output,
+        )
         if isinstance(self.experts.quant_method, CPUOffloadMethod):
             return offload_forward(*arguments, leave_output_sum=leave_output_sum)
         return original_forward(*arguments, leave_output_sum=leave_output_sum)
@@ -102,4 +285,6 @@ def install():
     FusedMoE.__init__ = init
     loader.device_loading_context = device_loading_context
     DeepseekV2MoE.forward = forward
+    install_qwen4_patches()
+    _install_cache_graph_hooks()
     _installed = True

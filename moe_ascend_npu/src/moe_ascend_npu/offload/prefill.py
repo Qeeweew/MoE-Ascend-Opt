@@ -2,6 +2,13 @@
 
 Host data is always compressed. CPU NUMA workers repack only active experts;
 activations, routing permutation, intermediate values and FP32 sums stay NPU.
+
+Streaming Co-Residency (with ``UnifiedG32ExpertPool``):
+  1. Already-resident experts skip CPU staging and PCIe H2D completely and
+     execute directly from their fixed NPU decode cache panels.
+  2. Top-ranked newly streamed experts are promoted directly from the NPU
+     transfer ring into decode cache slots via on-device HBM->HBM copy
+     (1.6 TB/s, zero extra PCIe traffic) and published cleanly in stream order.
 """
 
 from __future__ import annotations
@@ -33,6 +40,10 @@ class PrefillTicket:
     output: torch.Tensor
     dtype: torch.dtype
     quantized_input: tuple[torch.Tensor, torch.Tensor] | None = None
+    resident_skips: int = 0
+    streamed_experts: int = 0
+    promoted_experts: int = 0
+    pcie_bytes_saved: int = 0
 
 
 class _TransferRing:
@@ -95,29 +106,73 @@ class _Workspace:
         return inputs
 
     @torch.inference_mode()
-    def execute(self, engine, inputs, order, weights, active, output, input_ready, limit):
+    def execute(
+        self,
+        engine,
+        inputs,
+        order,
+        weights,
+        active,
+        output,
+        input_ready,
+        limit,
+        *,
+        cache_pool=None,
+        layer_id=None,
+        resident_map=None,
+        promotions=None,
+    ):
         with torch.npu.device(self.ops.device):
+            resident_map = resident_map or {}
+            promotions = promotions or []
+            promo_by_expert = {swap.incoming[1]: swap for swap in promotions}
+
+            resident_active = [entry for entry in active if entry[0] in resident_map]
+            streamed_active = [entry for entry in active if entry[0] not in resident_map]
             pending = {}
 
             def stage(number, copied):
                 slot = number % self.slots
-                pending[number] = self.ring.producer.submit(self._stage, engine, active[number][0], slot, copied)
+                pending[number] = self.ring.producer.submit(
+                    self._stage, engine, streamed_active[number][0], slot, copied
+                )
 
             # For long transfers, let two independent DMAs read different
             # slots. Each slot retains its own copy and final-consumer event.
-            dma_streams = len(self.ring.h2d) if len(active) >= 2 * self.slots else 1
+            dma_streams = len(self.ring.h2d) if len(streamed_active) >= 2 * self.slots else 1
             try:
-                for number in range(min(self.slots, len(active))):
+                # Start CPU staging of missed experts BEFORE executing resident
+                # experts so PCIe/CPU staging overlaps resident NPU Cube GEMMs!
+                for number in range(min(self.slots, len(streamed_active))):
                     stage(number, self.ring.copied[number] if self.ring.used[number] else None)
+
                 self.compute.wait_event(input_ready)
+                if cache_pool is not None and getattr(cache_pool, "_publication_event", None) is not None:
+                    self.compute.wait_event(cache_pool._publication_event)
+
                 with torch.npu.stream(self.compute):
                     for t in (*inputs, order, weights, output):
                         t.record_stream(self.compute)
                     output.zero_()
                     if active:
-                        _, last, count = active[-1]
-                        inputs = self.prepare_inputs(inputs, order, weights, last + count)
-                for number, (_, first, count) in enumerate(active):
+                        live = max(first + count for _, first, count in active)
+                        inputs = self.prepare_inputs(inputs, order, weights, live)
+                    # 1. Zero-PCIe resident skip: execute directly from Decode cache pool
+                    if resident_active and cache_pool is not None:
+                        for expert, first, count in resident_active:
+                            self.submit_resident(
+                                cache_pool.expert_panels(resident_map[expert]),
+                                inputs,
+                                order,
+                                weights,
+                                output,
+                                first,
+                                count,
+                                limit,
+                            )
+
+                # 2. Stream remaining non-resident experts + zero-PCIe HBM->HBM warm-start promotion
+                for number, (expert, first, count) in enumerate(streamed_active):
                     transfer = number % self.slots
                     pending.pop(number).result()
                     h2d = self.ring.h2d[transfer % dma_streams]
@@ -127,17 +182,40 @@ class _Workspace:
                         self.packed[transfer].copy_(self.host[transfer], non_blocking=True)
                         self.ring.copied[transfer].record(h2d)
                     following = number + self.slots
-                    if following < len(active):
+                    if following < len(streamed_active):
                         stage(following, self.ring.copied[transfer])
-                    self.submit(number, transfer, inputs, order, weights, output, first, count, limit)
+                    promote_swap = promo_by_expert.get(expert)
+                    self.submit(
+                        number,
+                        transfer,
+                        inputs,
+                        order,
+                        weights,
+                        output,
+                        first,
+                        count,
+                        limit,
+                        cache_pool=cache_pool,
+                        promote_slot=None if promote_swap is None else promote_swap.dst_slot,
+                    )
                     self.ring.used[transfer] = True
             except BaseException:
                 wait(tuple(pending.values()))
+                if cache_pool is not None and promotions:
+                    cache_pool.abort_prefill_promotions(promotions)
                 self.synchronize()
                 raise
             done = torch.npu.Event()
             done.record(self.compute)
+            if cache_pool is not None and promotions:
+                cache_pool.commit_prefill_promotions(layer_id, promotions, done, stream=self.compute)
+                pub = getattr(cache_pool, "_publication_event", None)
+                if pub is not None:
+                    done = pub
         return done
+
+    def submit_resident(self, panels, inputs, order, weights, output, first, count, limit):
+        raise NotImplementedError("resident cache skip is only implemented for G32 workspace")
 
     def synchronize(self):
         # Exception/lifetime boundary: drain all users before reusing buffers.
@@ -172,7 +250,21 @@ class _MXFP4Workspace(_Workspace):
         )
         self.y = torch.empty_like(self.x)
 
-    def submit(self, number, transfer, inputs, order, weights, output, first, count, limit):
+    def submit(
+        self,
+        number,
+        transfer,
+        inputs,
+        order,
+        weights,
+        output,
+        first,
+        count,
+        limit,
+        *,
+        cache_pool=None,
+        promote_slot=None,
+    ):
         x, = inputs
         ops = self.ops
         weight = number % 2
@@ -180,8 +272,6 @@ class _MXFP4Workspace(_Workspace):
             self.decode.wait_event(self.ring.copied[transfer])
             if self.used_weight[weight]:
                 self.decode.wait_event(self.consumed[weight])
-            # Fixed workspace addresses need no repeated validation
-            # or allocator bookkeeping; caller tensors are protected above.
             tensors = (
                 self.packed[transfer],
                 self.gu[weight],
@@ -241,11 +331,33 @@ class _G32Workspace(_Workspace):
         tokens = order[:live] // weights.shape[1]
         return qx, scales.index_select(0, tokens)
 
-    def submit(self, number, transfer, inputs, order, weights, output, first, count, limit):
+    def submit_resident(self, panels, inputs, order, weights, output, first, count, limit):
+        self.execution.run_panels(panels, inputs, order, weights, output, first, count)
+
+    def submit(
+        self,
+        number,
+        transfer,
+        inputs,
+        order,
+        weights,
+        output,
+        first,
+        count,
+        limit,
+        *,
+        cache_pool=None,
+        promote_slot=None,
+    ):
         with torch.npu.stream(self.compute):
             self.compute.wait_event(self.ring.copied[transfer])
             self.execution.run(transfer, inputs, order, weights, output, first, count)
-            # G32 GEMM reads the compressed slot directly, including down.
+            # On-device HBM->HBM warm-start promotion (1.6 TB/s, zero extra PCIe traffic)
+            if promote_slot is not None and cache_pool is not None:
+                cache_pool.copy_slot_from_device_packed(
+                    promote_slot, self.packed[transfer], stream=self.compute
+                )
+            # G32 GEMM (and optional HBM->HBM promotion) read the compressed slot directly.
             self.ring.retired[transfer].record(self.compute)
 
     @property
@@ -273,8 +385,19 @@ class StreamedMoE:
         library_dir=None,
         numa_node=None,
         topk=None,
+        cache_pool=None,
+        layer_id=None,
+        prefill_warmstart=True,
     ):
         self.engine, self.experts, self.limit = engine, experts, float(limit)
+        self.cache_pool = cache_pool
+        self.layer_id = layer_id
+        self.prefill_warmstart = bool(prefill_warmstart)
+        self.total_resident_skips = 0
+        self.total_streamed_experts = 0
+        self.total_promoted_experts = 0
+        self.total_pcie_bytes_saved = 0
+
         weight_format = engine.weight_format()
         self.weight_format = weight_format
         abi = {"mxfp4": 4, "quarot_g32": 1}[weight_format]
@@ -285,7 +408,10 @@ class StreamedMoE:
         numa_node = prefill_numa_node(device, numa_node)
         key = (
             str(torch.device(device)),
-            weight_format, hidden, intermediate, layout,
+            weight_format,
+            hidden,
+            intermediate,
+            layout,
             tile_rows,
             slots,
             str(library_dir),
@@ -302,14 +428,18 @@ class StreamedMoE:
                 else:
                     from .quarot_prefill import G32PrefillOps
 
-                    ops = G32PrefillOps(layout, hidden, intermediate, device=device, limit=self.limit,
-                                        library_dir=library_dir)
+                    ops = G32PrefillOps(
+                        layout,
+                        hidden,
+                        intermediate,
+                        device=device,
+                        limit=self.limit,
+                        library_dir=library_dir,
+                    )
                     workspace_type = _G32Workspace
                 # MXFP4 is the largest supported wire format at this geometry.
                 # Sharing the same pages also gives both formats the same DMA placement.
-                capacity = 3 * hidden * intermediate * 17 // 32
-                if ops.bytes > capacity:
-                    raise ValueError("packed expert exceeds transfer slot capacity")
+                capacity = max(3 * hidden * intermediate * 17 // 32, ops.bytes)
                 ring_key = (str(device), capacity, slots, numa_node)
                 if ring_key not in _rings:
                     _rings[ring_key] = _TransferRing(device, capacity, slots, numa_node)
@@ -327,11 +457,16 @@ class StreamedMoE:
                 self.workspace.prepared_topk.add(topk)
         self.device = self.workspace.ops.device
 
+    def attach_cache_pool(self, cache_pool, layer_id: int, *, prefill_warmstart: bool = True) -> None:
+        self.cache_pool = cache_pool
+        self.layer_id = int(layer_id)
+        self.prefill_warmstart = bool(prefill_warmstart)
+
     @torch.inference_mode()
     def start(self, x, ids, weights, *, routing_plan=None, quantized_input=None):
         if torch.npu.is_current_stream_capturing():
             raise RuntimeError(
-                "streamed prefill is eager-only; decode/verify use the existing CPU Graph path"
+                "streamed prefill is eager-only; decode/verify use the hybrid/CPU Graph path"
             )
         ops = self.workspace.ops
         ops._check(x, torch.bfloat16, name="activation")
@@ -359,8 +494,6 @@ class StreamedMoE:
                 (ids.numel(),),
                 "expert route indices",
             )
-            # Native routing constructs valid IDs and normalized finite weights.
-            # Only the small counts vector crosses to the weight producer.
             summary = routing_plan.counts.cpu().tolist()
             order = routing_plan.order
         else:
@@ -387,13 +520,44 @@ class StreamedMoE:
             if count:
                 active.append((expert, offset, count))
             offset += count
-        logger.debug("streaming %s prefill: tokens=%d active_experts=%d packed_bytes=%d",
-                     self.weight_format, x.shape[0], len(active), len(active) * ops.bytes)
+
+        resident_map = {}
+        promotions = []
+        if (
+            self.weight_format == "quarot_g32"
+            and self.cache_pool is not None
+            and self.layer_id is not None
+            and active
+        ):
+            resident_map, promotions = self.cache_pool.plan_prefill_coresidency(
+                self.layer_id,
+                active,
+                total_routes=offset,
+                warmstart=self.prefill_warmstart,
+            )
+
+        resident_skips = len(resident_map)
+        streamed_count = len(active) - resident_skips
+        promoted_count = len(promotions)
+        saved_bytes = resident_skips * ops.bytes
+        self.total_resident_skips += resident_skips
+        self.total_streamed_experts += streamed_count
+        self.total_promoted_experts += promoted_count
+        self.total_pcie_bytes_saved += saved_bytes
+
+        logger.debug(
+            "streaming %s prefill: tokens=%d active=%d resident_skip=%d streamed=%d promoted=%d pcie_saved=%dB",
+            self.weight_format,
+            x.shape[0],
+            len(active),
+            resident_skips,
+            streamed_count,
+            promoted_count,
+            saved_bytes,
+        )
         output = torch.empty(x.shape, dtype=torch.float32, device=x.device)
         inputs = (x,)
         if self.weight_format == "quarot_g32" and active and quantized_input is None:
-            # Counts are already on the host. H32 can overlap CPU export, and
-            # the shared expert consumes these exact codes on the caller stream.
             from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.h32_quant import h32_quant
             quantized_input = h32_quant(x, False)
         if self.weight_format == "quarot_g32" and quantized_input is not None:
@@ -413,8 +577,21 @@ class StreamedMoE:
             output,
             input_ready,
             self.limit,
+            cache_pool=self.cache_pool if self.weight_format == "quarot_g32" else None,
+            layer_id=self.layer_id,
+            resident_map=resident_map,
+            promotions=promotions,
         )
-        return PrefillTicket(future, output, x.dtype, quantized_input)
+        return PrefillTicket(
+            future,
+            output,
+            x.dtype,
+            quantized_input,
+            resident_skips=resident_skips,
+            streamed_experts=streamed_count,
+            promoted_experts=promoted_count,
+            pcie_bytes_saved=saved_bytes,
+        )
 
     def finish(self, ticket):
         done = ticket.future.result()
