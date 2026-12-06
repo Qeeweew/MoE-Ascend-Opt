@@ -1,6 +1,7 @@
 #include "torch.h"
 #include "launch.h"
 #include <ATen/core/dispatch/Dispatcher.h>
+#include <cmath>
 
 namespace native_host {
 namespace {
@@ -15,11 +16,14 @@ void g32_expert(const at::Tensor &x, const at::Tensor &route_scales, const at::T
                 "invalid G32 expert geometry");
     const int64_t h = x.size(1), i = mid.size(1), m = x.size(0), topk = routing.size(1);
     const auto tile = mid.size(0);
-    TORCH_CHECK(tile > 0 && h > 0 && h % 256 == 0 && i > 0 && i % 256 == 0 && topk > 0 &&
+    TORCH_CHECK(tile > 0 && h > 0 && h % 64 == 0 && i > 0 && i % 64 == 0 && topk > 0 &&
+                    !std::isnan(limit) &&
                     first >= 0 && count >= 0 && route_scales.dim() == 1 &&
                     route_scales.numel() <= routing.numel() && first <= route_scales.numel() &&
                     count <= route_scales.numel() - first,
                 "invalid G32 route interval or tile");
+    const double swiglu_limit = (std::isfinite(limit) && limit > 0.0) ? limit : 3.4e38;
+    const bool interleaved = (i % 256 == 0);
     check(x, at::kChar, device);
     check(route_scales, at::kFloat, device);
     check(order, at::kInt, device, {routing.numel()});
@@ -46,6 +50,7 @@ void g32_expert(const at::Tensor &x, const at::Tensor &route_scales, const at::T
     static const auto gemm = dispatcher.findSchemaOrThrow("dsv41::int4_g32_a8", "");
     static const auto swiglu = dispatcher.findSchemaOrThrow("dsv41::swiglu", "");
     static const auto h32 = dispatcher.findSchemaOrThrow("dsv41::h32_quant", "");
+    const bool h32_new_abi = h32.schema().arguments().size() == 5;
     for (int64_t offset = first; offset < first + count; offset += tile) {
         const int64_t rows = std::min(tile, first + count - offset);
         const auto plan = meta.select(0, rows);
@@ -56,9 +61,13 @@ void g32_expert(const at::Tensor &x, const at::Tensor &route_scales, const at::T
         c10::Stack args{prefix(gathered), panels[0], panels[1], panels[2],
                         route_scales.narrow(0, offset, rows), plan, prefix(gu), scratch, false};
         gemm.callBoxed(args);
-        args = {gu, gu, plan.narrow(0, 1, 1), mid, limit, true};
+        args = {gu, gu, plan.narrow(0, 1, 1), mid, swiglu_limit, true};
         swiglu.callBoxed(args);
-        args = {prefix(mid), perm, prefix(qmid), prefix(smid), true, c10::IValue(), int64_t(0)};
+        if (h32_new_abi) {
+            args = {prefix(mid), prefix(qmid), prefix(smid), interleaved, c10::IValue()};
+        } else {
+            args = {prefix(mid), perm, prefix(qmid), prefix(smid), interleaved, c10::IValue(), int64_t(0)};
+        }
         h32.callBoxed(args);
         args = {prefix(qmid), panels[3], panels[4], panels[5], prefix(smid), plan,
                 prefix(y), scratch, false};
