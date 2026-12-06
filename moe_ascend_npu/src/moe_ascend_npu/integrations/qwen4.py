@@ -152,11 +152,18 @@ def qwen4_moe_forward(
 
     if prefill:
         ticket = method.start(x, topk_output, npu_prefill=True)
-        shared_output = (
-            self._forward_shared_experts(x, apply_gate=True)
-            if getattr(self, "shared_expert", None) is not None
-            else None
-        )
+        if getattr(self, "shared_expert", None) is not None:
+            if num_tokens > 4096:
+                shared_output = torch.empty_like(x)
+                for _s in range(0, num_tokens, 4096):
+                    _e = min(_s + 4096, num_tokens)
+                    shared_output[_s:_e] = self._forward_shared_experts(
+                        x[_s:_e], apply_gate=True
+                    )
+            else:
+                shared_output = self._forward_shared_experts(x, apply_gate=True)
+        else:
+            shared_output = None
         routed = method.finish(ticket)
         output = routed if shared_output is None else routed + shared_output
     elif getattr(method, "hybrid_executor", None) is not None:

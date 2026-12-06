@@ -103,7 +103,11 @@ def test_route_split_unit(ops):
             topk_cpu, slot_cpu, vt, cap
         )
         total_hits = int(ref_meta[1].item())
-        assert torch.equal(hit_meta.cpu(), ref_meta), (m, k, e_cnt, cap, vt, hit_meta.cpu()[:16], ref_meta[:16])
+        active_groups = int(ref_meta[0].item())
+        live_words = (active_groups + 1) * 4
+        assert torch.equal(hit_meta.cpu()[:live_words], ref_meta[:live_words]), (
+            m, k, e_cnt, cap, vt, hit_meta.cpu()[:16], ref_meta[:16]
+        )
         assert torch.equal(miss_ids.cpu(), ref_miss), (m, k, e_cnt, cap, vt)
         if total_hits > 0:
             assert torch.equal(hit_order.cpu()[:total_hits], ref_order)

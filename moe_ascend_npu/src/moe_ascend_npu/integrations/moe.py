@@ -185,9 +185,21 @@ def forward(
 
                 quantized = h32_quant(hidden_states, False)
             expert = self.shared_experts
-            gate = SharedW8A8Method.from_quantized(expert.gate_up_proj, *quantized)
-            mid = method.shared_activate(gate)
-            shared, _ = expert.down_proj(mid)
+            _m_tot = hidden_states.shape[0]
+            if prefill and _m_tot > 4096:
+                q_codes, q_scales = quantized
+                shared = torch.empty_like(hidden_states)
+                for _s in range(0, _m_tot, 4096):
+                    _e = min(_s + 4096, _m_tot)
+                    gate = SharedW8A8Method.from_quantized(
+                        expert.gate_up_proj, q_codes[_s:_e], q_scales[_s:_e]
+                    )
+                    mid = method.shared_activate(gate)
+                    shared[_s:_e], _ = expert.down_proj(mid)
+            else:
+                gate = SharedW8A8Method.from_quantized(expert.gate_up_proj, *quantized)
+                mid = method.shared_activate(gate)
+                shared, _ = expert.down_proj(mid)
         else:
             shared = self._forward_shared_experts(
                 hidden_states, gemm_output_zero_allocator

@@ -169,6 +169,12 @@ def _install_cli_args():
             help="Expert cache replacement policy (overrides MOE_CACHE_POLICY)",
         )
         parser.add_argument(
+            "--moe-keep-dspark-on-npu",
+            action="store_true",
+            default=os.environ.get("MOE_OFFLOAD_DSPARK_RESIDENT", "0") == "1",
+            help="Keep DeepSeek-V4.1 3-layer DSpark draft routed experts (~6.72 GiB MXFP4) resident on NPU.",
+        )
+        parser.add_argument(
             "--moe-prefill-warmstart",
             action=argparse.BooleanOptionalAction,
             default=None,
@@ -232,9 +238,9 @@ def install():
         from moe_ascend_npu.integrations.qwen4 import is_qwen4_model_config
 
         try:
-            from sglang.srt.runtime_context import get_model_config
+            from sglang.srt.runtime_context import get_model
 
-            mc = get_model_config()
+            mc = get_model()
             if mc is not None and getattr(mc, "is_draft_model", False):
                 return True
         except Exception:
@@ -269,12 +275,21 @@ def install():
                     raise ValueError(
                         f"requested CPU format {requested} conflicts with target checkpoint {fmt}"
                     )
-                bound.arguments["quant_method"] = CPUOffloadMethod(
-                    weight_format=fmt,
-                    cache_config=cache_cfg if fmt == "quarot_g32" else None,
-                    role="draft" if is_draft else "target",
-                    model_family="dsv41",
+                keep_dspark_npu = is_draft and (
+                    getattr(server_args, "moe_keep_dspark_on_npu", False)
+                    or os.environ.get("MOE_OFFLOAD_DSPARK_RESIDENT", "0") == "1"
                 )
+                if keep_dspark_npu:
+                    # Keep 3-layer DSpark MXFP4 routed experts (~6.72 GiB) resident on NPU
+                    # via ResidentMXFP4Method to eliminate 3x CPU draft round-trips.
+                    pass
+                else:
+                    bound.arguments["quant_method"] = CPUOffloadMethod(
+                        weight_format=fmt,
+                        cache_config=cache_cfg if fmt == "quarot_g32" else None,
+                        role="draft" if is_draft else "target",
+                        model_family="dsv41",
+                    )
             elif is_qwen4_g32_checkpoint(hf_config, config):
                 prefix = str(bound.arguments.get("prefix", "") or "")
                 is_mtp_layer = prefix.startswith("mtp.") or ".mtp." in prefix
@@ -289,12 +304,13 @@ def install():
                         role="target",
                         model_family="qwen4",
                     )
-            elif config is None and (
+            elif (
                 str(bound.arguments.get("prefix", "") or "").startswith("mtp.")
                 or ".mtp." in str(bound.arguments.get("prefix", "") or "")
                 or _is_qwen4_draft_context(hf_config)
             ):
-                # Keep Qwen4 1-layer BF16 MTP draft experts resident on NPU
+                # Keep Qwen4/Qwen3.8 1-layer MTP draft experts resident on NPU
+                # (online INT8 G256 W8A16 or BF16).
                 pass
             else:
                 raise ValueError(
