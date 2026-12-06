@@ -65,6 +65,9 @@ class CPUOffloadMethod(FusedMoEMethodBase):
         self.g32 = weight_format == "quarot_g32"
         self.role = str(role)
         self.model_family = str(model_family)
+        self._cpu_tp_explicit = (cpu_tp_size is not None) or (
+            "NANOVLLM_TP_SIZE" in os.environ
+        )
         self.cpu_tp_size = (
             int(os.environ.get("NANOVLLM_TP_SIZE", "4"))
             if cpu_tp_size is None
@@ -220,6 +223,10 @@ class CPUOffloadMethod(FusedMoEMethodBase):
     def _create_handle(self):
         if self.handle is not None:
             return
+        if not self._cpu_tp_explicit:
+            # Cap at max 4-NUMA globally; use 2-NUMA for compact 35B geometry (H<=2048, I<=512)
+            # where 4-NUMA sharding fragments intermediate panels below cache-line efficiency.
+            self.cpu_tp_size = 2 if (self.h <= 2048 and self.global_i <= 512) else 4
         name = "QuaRotG32MoE" if self.g32 else "MXFP4MoE"
         try:
             handle_type = getattr(torch.classes.nanovllm, name)

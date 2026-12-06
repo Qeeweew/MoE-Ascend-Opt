@@ -212,7 +212,7 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
         "MOE_CPU_OFFLOAD": "1",
         "MOE_CPU_OFFLOAD_NPU_PREFILL": "1",
         "DSV41_NPU_PREFILL_MIN_TOKENS": "512",
-        "NANOVLLM_TP_SIZE": "4",
+        "NANOVLLM_TP_SIZE": "2" if suite_id == "qwen4_35b" else "4",
         "NANOVLLM_TP_THREADS_PER_NODE": "20",
         "SGLANG_QUAROT_G32_DENSE_W8A16": "1",
         "SGLANG_QUAROT_G32_MTP_W8A16": "1",
@@ -250,8 +250,46 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
             }
         )
 
+    host_mapped_env = {
+        "SGLANG_QUAROT_G32_HOST_MAPPED_VRAM": "1",
+        "SGLANG_QUAROT_G32_DENSE_W8A16": "1",
+        "SGLANG_QUAROT_G32_MTP_W8A16": "1",
+    }
+    if suite_id == "dsv41":
+        host_mapped_env.update(
+            {
+                "ASCEND_DEVICE_ID": "0",
+                "SGLANG_DSV41_910B": "1",
+                "TASK_QUEUE_ENABLE": "0",
+                "SGLANG_ENABLE_WAR_BARRIER": "1",
+                "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True,per_process_memory_fraction:0.94",
+                "SGLANG_RAGGED_VERIFY_MODE": "static",
+                "SGLANG_DSPARK_USE_GREEDY_DRAFT": "1",
+            }
+        )
+
     cases.extend(
         [
+            {
+                "name": f"{suite_id}_host_mapped_vram_no_spec",
+                "module": "moe_ascend_npu.serve",
+                "args": common_args + ["--moe-host-mapped-vram"],
+                "env": dict(host_mapped_env),
+            },
+            {
+                "name": f"{suite_id}_host_mapped_vram_fixed_spec",
+                "module": "moe_ascend_npu.serve",
+                "args": common_args + ["--moe-host-mapped-vram"] + spec_fixed_args,
+                "env": dict(host_mapped_env),
+            },
+            {
+                "name": f"{suite_id}_pure_cpu_no_spec",
+                "module": "moe_ascend_npu.serve",
+                "args": common_args
+                + offload_base_args
+                + ["--moe-cache-slots", "0", "--moe-cache-policy", "off"],
+                "env": dict(offload_env),
+            },
             {
                 "name": f"{suite_id}_pure_cpu_fixed_spec",
                 "module": "moe_ascend_npu.serve",

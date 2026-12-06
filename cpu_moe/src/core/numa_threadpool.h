@@ -67,7 +67,10 @@ inline uint64_t read_timer_ticks() noexcept {
 
 inline uint64_t spin_budget_ticks() noexcept {
     static const uint64_t ticks = []() -> uint64_t {
-        int64_t us = read_env_int64("NANOVLLM_SPIN_US", 100);
+        // Default 1500 us bridges NPU inter-layer attention/GDN gaps (~200-800 us)
+        // without sleeping 80 workers into futex on every layer, while still going
+        // idle promptly once a decode request completes.
+        int64_t us = read_env_int64("NANOVLLM_SPIN_US", 1500);
         if (us <= 0) return 0;
 #if defined(__aarch64__)
         uint64_t freq = 0;
@@ -147,6 +150,40 @@ inline void bind_this_thread_to_node(int node) {
         if (numa_bitmask_isbitset(bm, cpu)) CPU_SET(cpu, &cpuset);
     }
     numa_free_cpumask(bm);
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+}
+
+// Pin worker/launcher to a dedicated physical CPU within `node` so CFS does not
+// stack two workers onto the same core. slot >= 0 selects the slot-th CPU in the
+// node; slot < 0 selects the last CPU in the node (reserved for launcher/executor).
+inline void bind_this_thread_to_node_cpu(int node, int slot) {
+    (void)numa_run_on_node(node);
+    // Default to node-wide affinity (0) so Linux can route around any foreign process
+    // sharing a single core on a multi-tenant host; set NANOVLLM_PIN_CORES=1 for strict
+    // 1-to-1 physical core pinning on dedicated machines.
+    if (read_env_int64("NANOVLLM_PIN_CORES", 0) == 0) {
+        bind_this_thread_to_node(node);
+        return;
+    }
+    struct bitmask* bm = numa_allocate_cpumask();
+    numa_node_to_cpus(node, bm);
+    std::vector<int> cpus;
+    cpus.reserve(32);
+    for (int cpu = 0; cpu < (int)bm->size; ++cpu) {
+        if (numa_bitmask_isbitset(bm, cpu)) cpus.push_back(cpu);
+    }
+    numa_free_cpumask(bm);
+    if (cpus.empty()) return;
+    int chosen;
+    if (slot < 0) {
+        size_t back_off = size_t(-slot);
+        chosen = (back_off <= cpus.size()) ? cpus[cpus.size() - back_off] : cpus.front();
+    } else {
+        chosen = cpus[size_t(slot) % cpus.size()];
+    }
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(chosen, &cpuset);
     (void)pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
 }
 
@@ -363,7 +400,7 @@ private:
     }
 
     void worker_loop(int tid) {
-        detail::bind_this_thread_to_node(node_);
+        detail::bind_this_thread_to_node_cpu(node_, tid);
         tls_pool_ = this;
         tls_tid_ = tid;
 
@@ -504,7 +541,7 @@ public:
 
 private:
     void loop() {
-        detail::bind_this_thread_to_node(node_);
+        detail::bind_this_thread_to_node_cpu(node_, -1);
 
         uint32_t last_signal = state_->signal_.load(std::memory_order_acquire);
 

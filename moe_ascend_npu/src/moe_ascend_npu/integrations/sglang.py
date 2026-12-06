@@ -180,6 +180,13 @@ def _install_cli_args():
             default=None,
             help="Enable zero-PCIe HBM->HBM Prefill-to-Decode warm-start promotion (MOE_PREFILL_WARMSTART)",
         )
+        parser.add_argument(
+            "--moe-host-mapped-vram",
+            action="store_true",
+            default=os.environ.get("SGLANG_QUAROT_G32_HOST_MAPPED_VRAM", "0") == "1",
+            help="Baseline mode: store G32 routed experts in ACL_HOST_REG_MAPPED pinned host memory "
+            "and execute 1C2V int4_g32_a8 directly on NPU over PCIe (Engram-style zero-copy VRAM).",
+        )
 
     def from_cli_args(cls, args):
         value = original_from_cli(args)
@@ -189,6 +196,13 @@ def _install_cli_args():
         value.moe_cache_gb = getattr(args, "moe_cache_gb", None)
         value.moe_cache_policy = getattr(args, "moe_cache_policy", None)
         value.moe_prefill_warmstart = getattr(args, "moe_prefill_warmstart", None)
+        value.moe_host_mapped_vram = bool(getattr(args, "moe_host_mapped_vram", False))
+        if value.moe_host_mapped_vram:
+            if value.enable_moe_offload:
+                raise ValueError(
+                    "--moe-host-mapped-vram is mutually exclusive with --enable-moe-offload"
+                )
+            os.environ["SGLANG_QUAROT_G32_HOST_MAPPED_VRAM"] = "1"
         if value.enable_moe_offload and (
             value.tp_size != 1
             or value.ep_size != 1

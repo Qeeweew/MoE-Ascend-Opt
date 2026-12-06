@@ -66,8 +66,25 @@ struct MoE::Impl {
 
     template<class F>
     void on_rows(size_t count, size_t row_width, F&& work) const {
-        if (count <= 8 || count * row_width <= 65536) {
+        if (count <= 1) {
             for (size_t r = 0; r < count; ++r) work(r);
+            return;
+        }
+        // For small-batch decode/verify (e.g. M=2..4 inH32 or M=1..4 quantize_hidden),
+        // parallelize on Node 0's local thread pool (zero cross-NUMA barrier) instead
+        // of burning 22-93 us on a single core.
+        if (count * row_width <= 65536) {
+            const bool worth_local_pool =
+                !nodes.empty() && nodes[0].threads > 1 &&
+                (count >= 4 || (count >= 2 && row_width >= 2048));
+            if (!worth_local_pool) {
+                for (size_t r = 0; r < count; ++r) work(r);
+                return;
+            }
+            const int active = std::min<int>(int(count), nodes[0].threads);
+            nodes[0].executor->pool->execute_per_thread(active, [&](int tid) {
+                for (size_t r = size_t(tid); r < count; r += size_t(active)) work(r);
+            });
             return;
         }
         // The row callback uses only preallocated memory.
@@ -229,23 +246,28 @@ cpu_moe::MoeStats MoE::forward(int m, int topk, const float* x, const int32_t* i
                             : 0.f;
 
     // For small-M decode/verify with few miss experts (e.g. Qwen3.8 I=640 -> node.width=160 -> 5 tiles/expert),
-    // split gate/up into independent 8-row panels with contiguous per-thread assignment for 100% core balance,
-    // deferring the fast in-place H32 butterfly to quantize_hidden (bit-exact!).
+    // split gate/up into 16-row (64-byte cache-line aligned, zero false sharing) or 8-row panels with
+    // contiguous per-thread assignment, deferring the fast in-place H32 butterfly to parallel quantize_hidden (bit-exact!).
+    // Once there are >= 2*active_threads 32-row tiles (e.g. M=4 verify), use the 32-row fused H32 path directly.
     const size_t total_32_jobs = blocks.size() * size_t(i / tile);
-    const bool fine_gate_panels = !has_packed_rows && (total_32_jobs < size_t(stats.active_threads) * 4);
+    const bool fine_gate_panels = !has_packed_rows && (total_32_jobs < size_t(stats.active_threads) * 2);
 
     if (fine_gate_panels) {
         cpu_moe::on_nodes(impl_->nodes, [&](size_t, const Impl::Node& node) {
-            const int panels8 = node.width / 8;
-            const size_t total_jobs = blocks.size() * size_t(panels8);
+            // Prefer 16-row (64B cache-line aligned) panels when enough jobs exist to balance all threads.
+            const bool use16 = (node.width % 16 == 0) &&
+                               (blocks.size() * size_t(node.width / 16) >= size_t(node.threads) * 2);
+            const int p_width = use16 ? 16 : 8;
+            const int n_panels = node.width / p_width;
+            const size_t total_jobs = blocks.size() * size_t(n_panels);
             node.executor->pool->execute_per_thread(node.threads, [&](int tid) {
+                alignas(64) float gate[4 * 16], up[4 * 16];
                 const size_t job_begin = total_jobs * size_t(tid) / size_t(node.threads);
                 const size_t job_end = total_jobs * size_t(tid + 1) / size_t(node.threads);
-                alignas(64) float gate[4 * 8], up[4 * 8];
                 for (size_t job = job_begin; job < job_end; ++job) {
-                    const auto& block = blocks[job / size_t(panels8)];
+                    const auto& block = blocks[job / size_t(n_panels)];
                     const auto& expert = *node.experts[block.expert];
-                    const int col = int(job % size_t(panels8)) * 8;
+                    const int col = int(job % size_t(n_panels)) * p_width;
                     const int8_t* inputs[4];
                     float scales[4];
                     for (int r = 0; r < block.count; ++r) {
@@ -253,13 +275,13 @@ cpu_moe::MoeStats MoE::forward(int m, int topk, const float* x, const int32_t* i
                         inputs[r] = ws.input.data() + size_t(token) * h;
                         scales[r] = ws.input_scale[token];
                     }
-                    project(expert.gate, col, 8, block.count, inputs, scales, gate, 8);
-                    project(expert.up, col, 8, block.count, inputs, scales, up, 8);
+                    project(expert.gate, col, p_width, block.count, inputs, scales, gate, p_width);
+                    project(expert.up, col, p_width, block.count, inputs, scales, up, p_width);
                     for (int r = 0; r < block.count; ++r) {
                         auto* dst = ws.rotated.data() + (block.first + r) * i + node.offset + col;
-                        for (int j = 0; j < 8; j += 4) {
-                            auto a = cpu_moe::bf16_round(vld1q_f32(gate + r * 8 + j));
-                            auto b = cpu_moe::bf16_round(vld1q_f32(up + r * 8 + j));
+                        for (int j = 0; j < p_width; j += 4) {
+                            auto a = cpu_moe::bf16_round(vld1q_f32(gate + r * p_width + j));
+                            auto b = cpu_moe::bf16_round(vld1q_f32(up + r * p_width + j));
                             vst1q_f32(dst + j, cpu_moe::bf16_round(cpu_moe::clipped_swiglu(a, b, limit)));
                         }
                     }
@@ -327,30 +349,72 @@ cpu_moe::MoeStats MoE::forward(int m, int topk, const float* x, const int32_t* i
         impl_->on_rows(ws.plan.tokens.size(), size_t(i), quantize_hidden);
     }
     cpu_moe::on_nodes(impl_->nodes, [&](size_t, const Impl::Node& node) {
-        const int d_tile = (node.down_width / tile < node.threads && node.down_width % 16 == 0) ? 16 : tile;
+        // Contiguous 8-row panel partitioning eliminates the 2.0x strided-tile imbalance
+        // on Qwen4-35B (down_width=1024/512 across 20 threads) and keeps memory access
+        // strictly sequential. For small-M decode/verify, accumulate into an L1 stack
+        // buffer across all active experts and store to remote-NUMA `output` ONCE.
+        const int panels8 = node.down_width / 8;
         node.executor->pool->execute_per_thread(node.threads, [&](int tid) {
+            const int p_begin = panels8 * tid / node.threads;
+            const int p_end = panels8 * (tid + 1) / node.threads;
+            const int col_begin = p_begin * 8;
+            const int my_cols = (p_end - p_begin) * 8;
+            if (my_cols <= 0) return;
+
+            if (!has_packed_rows && m <= 4 && my_cols <= 64) {
+                alignas(64) float acc[4 * 64];
+                alignas(64) float down[4 * 64];
+                for (int r = 0; r < m; ++r) std::fill_n(acc + r * my_cols, my_cols, 0.f);
+                for (const auto& block : blocks) {
+                    const auto& matrix = node.experts[block.expert]->down;
+                    const float* scales = ws.hidden_scale.data() + block.first;
+                    const int8_t* inputs[4];
+                    for (int r = 0; r < block.count; ++r)
+                        inputs[r] = ws.hidden.data() + (block.first + r) * i;
+                    project(matrix, col_begin, my_cols, block.count, inputs, scales, down, my_cols);
+                    for (int r = 0; r < block.count; ++r) {
+                        const size_t pos = block.first + r;
+                        const int token = ws.plan.tokens[pos];
+                        const float w = weights[size_t(token) * topk + ws.plan.slots[pos]];
+                        float* dst = acc + token * my_cols;
+                        const float* src = down + r * my_cols;
+                        for (int j = 0; j < my_cols; j += 4) {
+                            auto value = cpu_moe::bf16_round(vld1q_f32(src + j));
+                            vst1q_f32(dst + j, vfmaq_n_f32(vld1q_f32(dst + j), value, w));
+                        }
+                    }
+                }
+                const int dest = node.down_begin + col_begin;
+                for (int r = 0; r < m; ++r) {
+                    std::memcpy(output + size_t(r) * h + dest, acc + r * my_cols, size_t(my_cols) * sizeof(float));
+                }
+                return;
+            }
+
             alignas(64) float down[16 * tile];
-            for (int col = tid * d_tile; col < node.down_width; col += node.threads * d_tile) {
-                int dest = node.down_begin + col;
-                for (int r = 0; r < m; ++r) std::fill_n(output + size_t(r) * h + dest, d_tile, 0.f);
+            for (int off = 0; off < my_cols; off += tile) {
+                const int chunk = std::min(tile, my_cols - off);
+                const int col = col_begin + off;
+                const int dest = node.down_begin + col;
+                for (int r = 0; r < m; ++r) std::fill_n(output + size_t(r) * h + dest, chunk, 0.f);
                 for (const auto& block : blocks) {
                     const auto& matrix = node.experts[block.expert]->down;
                     const float* scales = ws.hidden_scale.data() + block.first;
                     if (block.count >= 8) {
-                        project_packed(matrix, col, d_tile, block.count, ws.packed.data() + block.first * i, scales, down, d_tile);
+                        project_packed(matrix, col, chunk, block.count, ws.packed.data() + block.first * i, scales, down, chunk);
                     } else {
                         const int8_t* inputs[4];
                         for (int r = 0; r < block.count; ++r)
                             inputs[r] = ws.hidden.data() + (block.first + r) * i;
-                        project(matrix, col, d_tile, block.count, inputs, scales, down, d_tile);
+                        project(matrix, col, chunk, block.count, inputs, scales, down, chunk);
                     }
                     for (int r = 0; r < block.count; ++r) {
                         const size_t pos = block.first + r;
                         const int token = ws.plan.tokens[pos];
                         float w = weights[size_t(token) * topk + ws.plan.slots[pos]];
                         auto* out = output + size_t(token) * h + dest;
-                        for (int j = 0; j < d_tile; j += 4) {
-                            auto value = cpu_moe::bf16_round(vld1q_f32(down + r * d_tile + j));
+                        for (int j = 0; j < chunk; j += 4) {
+                            auto value = cpu_moe::bf16_round(vld1q_f32(down + r * chunk + j));
                             vst1q_f32(out + j, vfmaq_n_f32(vld1q_f32(out + j), value, w));
                         }
                     }

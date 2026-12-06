@@ -2,6 +2,7 @@
 #include <arm_neon.h>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 
 // The exported row unit and token scale are applied in this order.
 #if defined(__GNUC__) && !defined(__clang__)
@@ -103,17 +104,74 @@ inline void dot_step(const uint8_t* packed, const int8x16_t (&a)[Rows],
 template<int Rows>
 void panels(const Matrix& w, int column, int columns, const int8_t* const* codes,
             const float* scales, float* out, int stride) {
-    const int groups = w.depth / 32;
+    const int depth = w.depth;
+    const int groups = depth / 32;
+    const int pf_dist = (depth <= 640) ? 512 : 1536;
+    if constexpr (Rows == 1) {
+        const int8_t* x0 = codes[0];
+        const float sc0 = scales[0];
+        const int8x16_t mask_hi = vdupq_n_s8(-16);
+        const uint8x8_t mask15 = vdup_n_u8(15);
+        const uint8x8_t ones8 = vdup_n_u8(1);
+        for (int col = column; col < column + columns; col += 8) {
+            const uint8_t* packed = w.codes.data() + size_t(col) * (depth / 2);
+            const uint8_t* factors = w.factors.data() + size_t(col) * (depth / 64);
+            int32x4_t acc0 = vdupq_n_s32(0);
+            int32x4_t acc1 = vdupq_n_s32(0);
+            for (int g = 0; g < groups; g += 2) {
+                auto pair = vld1_u8(factors + g * 4);
+                __builtin_prefetch(packed + pf_dist);
+                __builtin_prefetch(packed + pf_dist + 64);
+                __builtin_prefetch(packed + pf_dist + 128);
+                __builtin_prefetch(packed + pf_dist + 192);
+                __builtin_prefetch(factors + g * 4 + 64);
+                auto t_lo = vmovl_u8(vadd_u8(vand_u8(pair, mask15), ones8));
+                auto t_hi = vmovl_u8(vadd_u8(vshr_n_u8(pair, 4), ones8));
+                for (int half = 0; half < 2; ++half) {
+                    const int8_t* row = x0 + (g + half) * 32;
+                    int8x16_t a = vld1q_s8(row);
+                    int8x16_t b = vld1q_s8(row + 16);
+                    int32x4_t lo0 = vdupq_n_s32(0), hi0 = vdupq_n_s32(0);
+                    int32x4_t lo1 = vdupq_n_s32(0), hi1 = vdupq_n_s32(0);
+                    auto step = [&](int off, auto lane_tag) {
+                        constexpr int L = decltype(lane_tag)::value;
+                        int8x16_t b0 = vreinterpretq_s8_u8(vld1q_u8(packed + off));
+                        int8x16_t b1 = vreinterpretq_s8_u8(vld1q_u8(packed + off + 16));
+                        lo0 = vdotq_laneq_s32(lo0, vshlq_n_s8(b0, 4), a, L);
+                        hi0 = vdotq_laneq_s32(hi0, vandq_s8(b0, mask_hi), b, L);
+                        lo1 = vdotq_laneq_s32(lo1, vshlq_n_s8(b1, 4), a, L);
+                        hi1 = vdotq_laneq_s32(hi1, vandq_s8(b1, mask_hi), b, L);
+                    };
+                    step(0, std::integral_constant<int, 0>{});
+                    step(32, std::integral_constant<int, 1>{});
+                    step(64, std::integral_constant<int, 2>{});
+                    step(96, std::integral_constant<int, 3>{});
+                    auto t16 = half ? t_hi : t_lo;
+                    acc0 = vmlal_s16(acc0, vshrn_n_s32(vaddq_s32(lo0, hi0), 4),
+                                     vreinterpret_s16_u16(vget_low_u16(t16)));
+                    acc1 = vmlal_s16(acc1, vshrn_n_s32(vaddq_s32(lo1, hi1), 4),
+                                     vreinterpret_s16_u16(vget_high_u16(t16)));
+                    packed += 128;
+                }
+            }
+            auto u0 = vld1q_f32(w.units.data() + col);
+            auto u1 = vld1q_f32(w.units.data() + col + 4);
+            vst1q_f32(out + col - column, vmulq_n_f32(vmulq_f32(vcvtq_f32_s32(acc0), u0), sc0));
+            vst1q_f32(out + col - column + 4, vmulq_n_f32(vmulq_f32(vcvtq_f32_s32(acc1), u1), sc0));
+        }
+        return;
+    }
     for (int col = column; col < column + columns; col += 8) {
-        const uint8_t* packed = w.codes.data() + size_t(col) * (w.depth / 2);
-        const uint8_t* factors = w.factors.data() + size_t(col) * (w.depth / 64);
+        const uint8_t* packed = w.codes.data() + size_t(col) * (depth / 2);
+        const uint8_t* factors = w.factors.data() + size_t(col) * (depth / 64);
         int32x4_t accum[2][Rows]{};
         for (int g = 0; g < groups; g += 2) {
             auto pair = vld1_u8(factors + g * 4);
-            __builtin_prefetch(packed + 2048);
-            __builtin_prefetch(packed + 2112);
-            __builtin_prefetch(packed + 2176);
-            __builtin_prefetch(packed + 2240);
+            __builtin_prefetch(packed + pf_dist);
+            __builtin_prefetch(packed + pf_dist + 64);
+            __builtin_prefetch(packed + pf_dist + 128);
+            __builtin_prefetch(packed + pf_dist + 192);
+            __builtin_prefetch(factors + g * 4 + 64);
             for (int half = 0; half < 2; ++half) {
                 int8x16_t a[Rows], b[Rows];
                 for (int r = 0; r < Rows; ++r) {

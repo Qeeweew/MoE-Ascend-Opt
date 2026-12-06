@@ -215,34 +215,58 @@ class Executor {
     std::mutex mutex;
     std::condition_variable ready;
     std::deque<MXFP4MoEContext*> jobs;
-    std::atomic<uint64_t> pending_count{0};
+    std::atomic<MXFP4MoEContext*> fast_slot{nullptr};
+    std::atomic<uint64_t> queue_count{0};
     std::atomic<int> sleeping{0};
     bool stop = false;
     std::thread worker;
+    bool has_work() const noexcept {
+        return fast_slot.load(std::memory_order_acquire) != nullptr ||
+               queue_count.load(std::memory_order_acquire) != 0;
+    }
     void run() {
+        // Keep the MoE dispatch thread NUMA-local to Node 0 on a dedicated core (-2,
+        // disjoint from workers 0..19 and Node-0 launcher -1) so workspace allocations
+        // and input/hidden quantization stay NUMA-local with zero core contention.
+        if (numa_available() != -1) {
+            nanovllm::detail::bind_this_thread_to_node_cpu(0, -2);
+        }
         for (;;) {
-            MXFP4MoEContext* ctx = nullptr;
-            const uint64_t budget = nanovllm::detail::spin_budget_ticks();
-            if (budget > 0 && pending_count.load(std::memory_order_acquire) == 0) {
-                const uint64_t t0 = nanovllm::detail::read_timer_ticks();
-                while (pending_count.load(std::memory_order_acquire) == 0) {
-                    for (int k = 0; k < 64; ++k) {
-                        nanovllm::detail::cpu_pause();
-                        if (pending_count.load(std::memory_order_acquire) != 0) break;
+            MXFP4MoEContext* ctx = fast_slot.exchange(nullptr, std::memory_order_acq_rel);
+            if (!ctx) {
+                const uint64_t budget = nanovllm::detail::spin_budget_ticks();
+                if (budget > 0 && !has_work()) {
+                    const uint64_t t0 = nanovllm::detail::read_timer_ticks();
+                    while (!has_work()) {
+                        for (int k = 0; k < 64; ++k) {
+                            nanovllm::detail::cpu_pause();
+                            if (has_work()) break;
+                        }
+                        if (nanovllm::detail::read_timer_ticks() - t0 >= budget) break;
                     }
-                    if (nanovllm::detail::read_timer_ticks() - t0 >= budget) break;
                 }
-            }
-            {
-                std::unique_lock<std::mutex> lock(mutex);
-                if (!stop && jobs.empty()) {
-                    sleeping.fetch_add(1, std::memory_order_seq_cst);
-                    ready.wait(lock, [&] { return stop || !jobs.empty(); });
-                    sleeping.fetch_sub(1, std::memory_order_relaxed);
+                ctx = fast_slot.exchange(nullptr, std::memory_order_acq_rel);
+                if (!ctx) {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    if (!stop && jobs.empty() && fast_slot.load(std::memory_order_acquire) == nullptr) {
+                        sleeping.fetch_add(1, std::memory_order_seq_cst);
+                        ready.wait(lock, [&] {
+                            return stop || !jobs.empty() || fast_slot.load(std::memory_order_acquire) != nullptr;
+                        });
+                        sleeping.fetch_sub(1, std::memory_order_relaxed);
+                    }
+                    ctx = fast_slot.exchange(nullptr, std::memory_order_acq_rel);
+                    if (!ctx) {
+                        if (!jobs.empty()) {
+                            ctx = jobs.front(); jobs.pop_front();
+                            queue_count.fetch_sub(1, std::memory_order_relaxed);
+                        } else if (stop) {
+                            return;
+                        } else {
+                            continue;
+                        }
+                    }
                 }
-                if (stop && jobs.empty()) return;
-                ctx = jobs.front(); jobs.pop_front();
-                pending_count.fetch_sub(1, std::memory_order_relaxed);
             }
             ctx->compute_start_ns = now_ns();
             compute_callback(ctx);
@@ -259,15 +283,23 @@ public:
     static Executor& instance() { static Executor value; return value; }
     ~Executor() {
         { std::lock_guard<std::mutex> lock(mutex); stop = true; }
-        pending_count.fetch_add(1, std::memory_order_seq_cst);
+        queue_count.fetch_add(1, std::memory_order_seq_cst);
         ready.notify_one();
         worker.join();
     }
     void submit(MXFP4MoEContext* ctx) {
+        MXFP4MoEContext* expected = nullptr;
+        if (fast_slot.compare_exchange_strong(expected, ctx, std::memory_order_acq_rel)) {
+            if (sleeping.load(std::memory_order_seq_cst) > 0) {
+                std::lock_guard<std::mutex> lock(mutex);
+                ready.notify_one();
+            }
+            return;
+        }
         {
             std::lock_guard<std::mutex> lock(mutex);
             jobs.push_back(ctx);
-            pending_count.fetch_add(1, std::memory_order_seq_cst);
+            queue_count.fetch_add(1, std::memory_order_seq_cst);
         }
         if (sleeping.load(std::memory_order_seq_cst) > 0) {
             ready.notify_one();
