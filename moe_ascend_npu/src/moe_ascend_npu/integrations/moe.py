@@ -132,12 +132,10 @@ def forward(
         quantized = None
         shared_fn = None
         if run_shared:
-            from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.h32_quant import (
-                h32_quant,
-            )
             from sglang.srt.hardware_backend.npu.dsv41.linear import SharedW8A8Method
 
-            quantized = h32_quant(hidden_states, False)
+            # Let hybrid_executor run h32_quant AFTER route_split & bridge.start so
+            # CPU miss execution launches immediately while reusing (qx, scales) for shared_fn.
             expert = self.shared_experts
 
             def _run_shared(_x, q):

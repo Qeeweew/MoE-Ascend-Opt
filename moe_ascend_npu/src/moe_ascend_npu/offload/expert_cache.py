@@ -13,7 +13,7 @@ import os
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from threading import Lock, local
 from typing import Callable, Iterable, Sequence
 
@@ -127,6 +127,9 @@ class UnifiedCacheConfig:
     prefill_warmstart_fraction: float = 0.50
     prefill_warmstart_max_per_layer: int | None = None
     adaptive_interval: bool = True
+    auto_slots: bool = False
+    auto_reserve_gb: float = 14.0
+    auto_scale_spare: bool = False
 
     def validate(self) -> None:
         if self.policy not in VALID_CACHE_POLICIES:
@@ -155,14 +158,33 @@ class UnifiedCacheConfig:
             raise ValueError("critical_path_min_weight must be in (0, 1]")
         if not 0.0 <= self.verify_active_weight <= 1.0:
             raise ValueError("verify_active_weight must be in [0, 1]")
+        if not math.isfinite(self.auto_reserve_gb) or self.auto_reserve_gb <= 0.0:
+            raise ValueError("auto_reserve_gb must be positive and finite")
 
     @property
     def enabled(self) -> bool:
         return self.policy != "off" and (
-            self.active_slots > 0 or (self.cache_gb is not None and self.cache_gb > 0)
+            self.active_slots > 0
+            or self.auto_slots
+            or (self.cache_gb is not None and self.cache_gb > 0)
         )
 
-    def resolve_active_slots(self, hidden: int, intermediate: int) -> int:
+    def resolve_spare_slots(self, hidden: int, intermediate: int, active_slots: int) -> int:
+        if not self.auto_scale_spare:
+            return int(self.spare_slots)
+        per_slot = g32_slot_bytes(hidden, intermediate)
+        # Keep spare HBM bounded to ~128 MiB: 8 slots for DSV4.1 (17.44 MiB), 48 for Qwen3.8 (2.43 MiB), 64 for Qwen4-35B.
+        target = int((128 * (1 << 20)) // per_slot)
+        cap_by_active = max(8, int(active_slots) // 8) if active_slots > 0 else 8
+        return max(8, min(64, target, cap_by_active))
+
+    def resolve_active_slots(
+        self,
+        hidden: int,
+        intermediate: int,
+        *,
+        device: str | torch.device | None = None,
+    ) -> int:
         if self.policy == "off":
             return 0
         if self.active_slots > 0:
@@ -170,11 +192,34 @@ class UnifiedCacheConfig:
         if self.cache_gb is not None:
             per_slot = g32_slot_bytes(hidden, intermediate)
             total = int(self.cache_gb * (1 << 30)) // per_slot
-            active = total - self.spare_slots
+            spare = self.resolve_spare_slots(hidden, intermediate, max(1, total))
+            active = total - spare
             if active < 1:
                 raise ValueError(
-                    f"cache_gb={self.cache_gb} too small for even 1 active + {self.spare_slots} spare slots "
+                    f"cache_gb={self.cache_gb} too small for even 1 active + {spare} spare slots "
                     f"({per_slot} B/slot)"
+                )
+            return active
+        if self.auto_slots:
+            dev = (
+                torch.device("npu", torch.npu.current_device())
+                if device is None
+                else npu_device(device)
+            )
+            free_bytes, _total_bytes = torch.npu.mem_get_info(dev)
+            reserve_bytes = int(self.auto_reserve_gb * (1 << 30))
+            avail_bytes = max(0, int(free_bytes) - reserve_bytes)
+            per_slot = g32_slot_bytes(hidden, intermediate)
+            total = avail_bytes // per_slot
+            spare = self.resolve_spare_slots(hidden, intermediate, max(1, total))
+            active = total - spare
+            if active >= 64:
+                active = (active // 64) * 64
+            if active < 1:
+                raise ValueError(
+                    f"auto cache sizing found insufficient free HBM on {dev} "
+                    f"(free={free_bytes / (1 << 30):.2f} GiB, reserve={self.auto_reserve_gb:.2f} GiB, "
+                    f"slot={per_slot / (1 << 20):.2f} MiB)"
                 )
             return active
         return 0
@@ -183,13 +228,14 @@ class UnifiedCacheConfig:
     def from_env(
         cls,
         *,
-        slots: int | None = None,
+        slots: int | str | None = None,
         cache_gb: float | None = None,
         policy: str | None = None,
         prefill_warmstart: bool | None = None,
         spare_slots: int | None = None,
         update_interval: int | None = None,
         warmup_steps: int | None = None,
+        auto_reserve_gb: float | None = None,
     ) -> "UnifiedCacheConfig":
         env_slots = os.environ.get("MOE_CACHE_SLOTS")
         env_gb = os.environ.get("MOE_CACHE_GB")
@@ -198,8 +244,19 @@ class UnifiedCacheConfig:
         env_spare = os.environ.get("MOE_CACHE_SPARE_SLOTS")
         env_interval = os.environ.get("MOE_CACHE_UPDATE_INTERVAL")
         env_warmup = os.environ.get("MOE_CACHE_WARMUP_STEPS")
+        env_max_swaps = os.environ.get("MOE_CACHE_MAX_SWAPS")
+        env_reserve = os.environ.get("MOE_CACHE_AUTO_HBM_RESERVE_GB")
 
-        resolved_slots = slots if slots is not None else (int(env_slots) if env_slots else 0)
+        raw_slots = slots if slots is not None else env_slots
+        resolved_auto = False
+        if isinstance(raw_slots, str) and raw_slots.strip().lower() == "auto":
+            resolved_auto = True
+            resolved_slots = 0
+        elif raw_slots is not None and str(raw_slots).strip() != "":
+            resolved_slots = int(raw_slots)
+        else:
+            resolved_slots = 0
+
         resolved_gb = (
             cache_gb
             if cache_gb is not None
@@ -210,7 +267,11 @@ class UnifiedCacheConfig:
         elif env_policy:
             resolved_policy = env_policy.strip().lower()
         else:
-            resolved_policy = "cost_aware" if (resolved_slots > 0 or resolved_gb) else "off"
+            resolved_policy = (
+                "cost_aware"
+                if (resolved_slots > 0 or resolved_auto or resolved_gb)
+                else "off"
+            )
 
         if prefill_warmstart is not None:
             resolved_warmstart = bool(prefill_warmstart)
@@ -219,6 +280,7 @@ class UnifiedCacheConfig:
         else:
             resolved_warmstart = True
 
+        explicit_spare = (spare_slots is not None) or bool(env_spare)
         resolved_spare = (
             int(spare_slots)
             if spare_slots is not None
@@ -227,12 +289,18 @@ class UnifiedCacheConfig:
         resolved_interval = (
             int(update_interval)
             if update_interval is not None
-            else (int(env_interval) if env_interval else 16)
+            else (int(env_interval) if env_interval else 8)
         )
         resolved_warmup = (
             int(warmup_steps)
             if warmup_steps is not None
-            else (int(env_warmup) if env_warmup else 16)
+            else (int(env_warmup) if env_warmup else 4)
+        )
+        resolved_max_swaps = int(env_max_swaps) if env_max_swaps else resolved_spare
+        resolved_reserve = (
+            float(auto_reserve_gb)
+            if auto_reserve_gb is not None
+            else (float(env_reserve) if env_reserve else 14.0)
         )
         cfg = cls(
             active_slots=resolved_slots,
@@ -242,7 +310,10 @@ class UnifiedCacheConfig:
             prefill_warmstart=resolved_warmstart,
             update_interval=resolved_interval,
             warmup_steps=resolved_warmup,
-            max_swaps_per_window=min(8, resolved_spare),
+            max_swaps_per_window=max(1, min(resolved_max_swaps, resolved_spare)),
+            auto_slots=resolved_auto,
+            auto_reserve_gb=resolved_reserve,
+            auto_scale_spare=(not explicit_spare) and (not env_max_swaps),
         )
         cfg.validate()
         return cfg
@@ -331,6 +402,7 @@ class CostAwareEMALFUController:
         self.owner_slot: dict[tuple[int, int], int] = {}
         self.slot_owner: list[tuple[int, int] | None] = [None] * self.capacity
         self.free_slots: deque[int] = deque()
+        self._resident_mask_arr = np.zeros((self.num_layers, self.num_experts), dtype=bool)
 
         if seed_owners is None:
             seed_owners = []
@@ -342,6 +414,7 @@ class CostAwareEMALFUController:
                 raise ValueError(f"invalid seed owner {owner}")
             self.owner_slot[(layer, expert)] = slot
             self.slot_owner[slot] = (layer, expert)
+            self._resident_mask_arr[self.layer_to_row[layer], expert] = True
         for slot in range(len(seed_owners), self.capacity):
             self.free_slots.append(slot)
 
@@ -454,53 +527,32 @@ class CostAwareEMALFUController:
         window_hits = int(hits_per_layer.sum())
 
         tau = self.config.ema_tau_tokens
-        active_sum = 0.0
-        miss_active_sum = 0.0
-        observed_layers = 0
-        tokens_list = []
-
-        resident_mask = np.zeros((self.num_layers, self.num_experts), dtype=bool)
-        for layer, expert in self.owner_slot:
-            resident_mask[self.layer_to_row[layer], expert] = True
-
-        for row in range(self.num_layers):
-            r = float(routes_per_layer[row])
-            if r <= 0.0:
-                continue
-            h = float(hits_per_layer[row])
-            v_tokens = r / float(k)
-            tokens_list.append(v_tokens)
+        obs_mask = routes_per_layer > 0.0
+        if np.any(obs_mask):
+            r_obs = routes_per_layer[obs_mask]
+            h_obs = hits_per_layer[obs_mask]
+            v_tokens = r_obs / float(k)
             # Continuous-time token-normalized EMA: alpha = exp(-v / tau)
-            alpha = math.exp(-v_tokens / tau)
-            obs_prob = counts[row] / r
-            self.ema_prob[row] = alpha * self.ema_prob[row] + (1.0 - alpha) * obs_prob
-            self.ema_weight[row] = alpha * self.ema_weight[row] + (1.0 - alpha)
+            alpha = np.exp(-v_tokens / tau)
+            obs_prob = counts[obs_mask] / r_obs[:, None]
+            self.ema_prob[obs_mask] = alpha[:, None] * self.ema_prob[obs_mask] + (1.0 - alpha[:, None]) * obs_prob
+            self.ema_weight[obs_mask] = alpha * self.ema_weight[obs_mask] + (1.0 - alpha)
 
-            layer_hit = min(1.0, max(0.0, h / r))
+            layer_hit = np.clip(h_obs / r_obs, 0.0, 1.0)
             layer_miss = 1.0 - layer_hit
-            # Smooth miss ratio with a fast response for domain shifts
-            miss_alpha = math.exp(-v_tokens / max(32.0, tau * 0.25))
-            self.layer_miss_ratio[row] = (
-                miss_alpha * self.layer_miss_ratio[row] + (1.0 - miss_alpha) * layer_miss
+            miss_alpha = np.exp(-v_tokens / max(32.0, tau * 0.25))
+            self.layer_miss_ratio[obs_mask] = (
+                miss_alpha * self.layer_miss_ratio[obs_mask] + (1.0 - miss_alpha) * layer_miss
             )
-            self.layer_last_hit_rate[row] = layer_hit
+            self.layer_last_hit_rate[obs_mask] = layer_hit
 
-            nz = counts[row] > 0
-            active_sum += float(np.count_nonzero(nz))
-            miss_active_sum += float(np.count_nonzero(nz & (~resident_mask[row])))
-            observed_layers += 1
-
-        if tokens_list:
-            avg_tokens_window = float(np.mean(tokens_list))
-            tokens_per_step = avg_tokens_window / max(1, int(steps_in_window))
+            nz = counts[obs_mask] > 0.0
+            res_obs = self._resident_mask_arr[obs_mask]
+            observed_layers = int(np.count_nonzero(obs_mask))
+            self.avg_active_experts = float(np.count_nonzero(nz)) / observed_layers
+            self.avg_miss_experts = float(np.count_nonzero(nz & (~res_obs))) / observed_layers
+            tokens_per_step = float(np.mean(v_tokens)) / max(1, int(steps_in_window))
             self.ema_tokens_per_step = 0.7 * self.ema_tokens_per_step + 0.3 * max(1.0, tokens_per_step)
-        if observed_layers > 0:
-            # Estimate active experts per step (upper-bounded by total active in window)
-            # Note: over a multi-step window, counts>0 is union of active experts; normalize softly
-            scale = max(1.0, float(steps_in_window))
-            self.avg_active_experts = active_sum / observed_layers
-            self.avg_miss_experts = miss_active_sum / observed_layers
-            _ = scale
 
         self.total_routes += window_routes
         self.total_hits += window_hits
@@ -532,10 +584,7 @@ class CostAwareEMALFUController:
         return q
 
     def _resident_mask(self) -> np.ndarray:
-        mask = np.zeros((self.num_layers, self.num_experts), dtype=bool)
-        for layer, expert in self.owner_slot:
-            mask[self.layer_to_row[layer], expert] = True
-        return mask
+        return self._resident_mask_arr
 
     def _layer_latency(self, a_miss: np.ndarray, a_hit: np.ndarray) -> np.ndarray:
         """Effective heterogeneous critical-path cost: max(T_NPU, T_CPU) + w_min * T_CPU.
@@ -617,9 +666,7 @@ class CostAwareEMALFUController:
         scores = self.unbiased_prob_matrix()
         flat_scores = scores.reshape(-1).copy()
 
-        for layer, expert in self.owner_slot:
-            row = self.layer_to_row[layer]
-            flat_scores[row * self.num_experts + expert] = -np.inf
+        flat_scores[self._resident_mask_arr.reshape(-1)] = -np.inf
         for (layer, expert), until in self.evict_cooldown.items():
             if until > self.window:
                 row = self.layer_to_row[layer]
@@ -754,12 +801,11 @@ class CostAwareEMALFUController:
             am = float(a_miss[r])
             ah = float(a_hit[r])
             t_cur = _lat_scalar(am, ah)
-            # Best candidate in row r
-            cm = cand_mask[r]
-            if np.any(cm):
-                cp = np.where(cm, p_act[r], -1.0)
-                ce = int(np.argmax(cp))
-                cpa = float(cp[ce])
+            # Best candidate in row r (cand_p updated in-place, zero np.where alloc!)
+            cp = cand_p[r]
+            ce = int(np.argmax(cp))
+            cpa = float(cp[ce])
+            if cpa > 0.0:
                 best_c_exp[r] = ce
                 best_c_p[r] = cpa
                 t_prom = _lat_scalar(max(0.0, am - cpa), ah + cpa)
@@ -767,12 +813,11 @@ class CostAwareEMALFUController:
             else:
                 best_c_p[r] = -1.0
                 c_gain[r] = -1.0
-            # Cheapest eligible victim in row r
-            vm = vic_mask[r]
-            if np.any(vm):
-                vp = np.where(vm, p_act[r], np.inf)
-                ve = int(np.argmin(vp))
-                vpa = float(vp[ve])
+            # Cheapest eligible victim in row r (vic_p updated in-place!)
+            vp = vic_p[r]
+            ve = int(np.argmin(vp))
+            vpa = float(vp[ve])
+            if math.isfinite(vpa):
                 best_v_exp[r] = ve
                 best_v_p[r] = vpa
                 t_evic = _lat_scalar(am + vpa, max(0.0, ah - vpa))
@@ -827,7 +872,7 @@ class CostAwareEMALFUController:
                         score_victim=0.0,
                     )
                 )
-                cand_mask[c_row, c_exp] = False
+                cand_p[c_row, c_exp] = -1.0
                 a_miss[c_row] = max(0.0, a_miss[c_row] - c_pa)
                 a_hit[c_row] += c_pa
                 _refresh_row(c_row)
@@ -857,8 +902,8 @@ class CostAwareEMALFUController:
                     score_victim=vic_cost,
                 )
             )
-            cand_mask[c_row, c_exp] = False
-            vic_mask[v_row, v_exp] = False
+            cand_p[c_row, c_exp] = -1.0
+            vic_p[v_row, v_exp] = np.inf
             a_miss[c_row] = max(0.0, a_miss[c_row] - c_pa)
             a_hit[c_row] += c_pa
             a_miss[v_row] += v_pa
@@ -1031,10 +1076,12 @@ class CostAwareEMALFUController:
             if swap.victim is not None:
                 del self.owner_slot[swap.victim]
                 self.slot_owner[swap.old_slot] = None
+                self._resident_mask_arr[self.layer_to_row[swap.victim[0]], swap.victim[1]] = False
                 self.evict_cooldown[swap.victim] = self.window + self.config.evict_cooldown_windows
                 retired.append(int(swap.old_slot))
             self.owner_slot[swap.incoming] = swap.dst_slot
             self.slot_owner[swap.dst_slot] = swap.incoming
+            self._resident_mask_arr[self.layer_to_row[swap.incoming[0]], swap.incoming[1]] = True
             self.promote_cooldown[swap.incoming] = self.window + self.config.promote_cooldown_windows
 
         self.generation += 1
@@ -1192,9 +1239,35 @@ class UnifiedG32ExpertPool:
         self.config = config
         self.device = npu_device(device)
         self.topk = max(1, int(topk))
-        self.active_slots = config.resolve_active_slots(self.h, self.i)
-        self.spare_slots = int(config.spare_slots)
+        self.active_slots = config.resolve_active_slots(self.h, self.i, device=self.device)
+        self.spare_slots = config.resolve_spare_slots(self.h, self.i, self.active_slots)
         self.capacity = self.active_slots + self.spare_slots
+        eff_cfg = config
+        if config.auto_scale_spare and self.spare_slots != config.spare_slots:
+            eff_cfg = replace(
+                eff_cfg,
+                spare_slots=self.spare_slots,
+                max_swaps_per_window=self.spare_slots,
+            )
+        # Calibrate default cost-aware latency model to actual expert slot size when auto-configured
+        # (ensuring w_min * cpu_per_expert_ms > npu_per_expert_ms for strict intra-layer monotonicity).
+        if (
+            config.auto_scale_spare
+            and eff_cfg.npu_base_ms == 0.28
+            and eff_cfg.cpu_per_expert_ms == 0.14
+            and self.slot_bytes < 10 * (1 << 20)
+        ):
+            ratio = self.slot_bytes / float(g32_slot_bytes(5120, 2304))
+            cpu_per_e = round(max(0.030, 0.14 * math.sqrt(ratio)), 4)
+            npu_per_e = round(min(0.002, eff_cfg.critical_path_min_weight * cpu_per_e * 0.5), 5)
+            eff_cfg = replace(
+                eff_cfg,
+                npu_base_ms=0.11,
+                npu_per_expert_ms=npu_per_e,
+                cpu_base_ms=0.08,
+                cpu_per_expert_ms=cpu_per_e,
+            )
+        self.config = eff_cfg
 
         if self.active_slots < 1:
             raise ValueError("UnifiedG32ExpertPool requires active_slots >= 1")
@@ -1609,14 +1682,15 @@ class UnifiedG32ExpertPool:
             if not pending.future.done():
                 return False
             try:
-                pending.export_ms = float(pending.future.result())
+                export_ms, upload_begin, copy_done = pending.future.result()
+                pending.export_ms = float(export_ms)
+                pending.upload_begin = upload_begin
+                pending.copy_done = copy_done
             except Exception:
                 self.controller.abort(pending.plan)
                 self._pending = None
                 logger.exception("[UnifiedG32Cache] async export failed; keeping old slot_table")
                 return False
-            pending.copy_done = self._submit_upload([s.dst_slot for s in pending.plan], pending.bank)
-            pending.upload_begin = self._last_upload_begin
             if not pending.copy_done.query():
                 return False
 
@@ -1633,13 +1707,14 @@ class UnifiedG32ExpertPool:
             return False
         if pending.copy_done is None:
             try:
-                pending.export_ms = float(pending.future.result())
+                export_ms, upload_begin, copy_done = pending.future.result()
+                pending.export_ms = float(export_ms)
+                pending.upload_begin = upload_begin
+                pending.copy_done = copy_done
             except Exception:
                 self.controller.abort(pending.plan)
                 self._pending = None
                 raise
-            pending.copy_done = self._submit_upload([s.dst_slot for s in pending.plan], pending.bank)
-            pending.upload_begin = self._last_upload_begin
         pending.copy_done.synchronize()
         self._publish_pending_locked(pending, stream)
         return True
@@ -1649,8 +1724,9 @@ class UnifiedG32ExpertPool:
             return
         bank = self.controller.generation % self.staging.num_banks
         prev_done = self.bank_done[bank]
+        dst_slots = [s.dst_slot for s in plan]
 
-        def _export() -> float:
+        def _export() -> tuple[float, torch.npu.Event, torch.npu.Event]:
             t0 = time.perf_counter_ns()
             with torch.npu.device(self.device):
                 if prev_done is not None:
@@ -1659,7 +1735,11 @@ class UnifiedG32ExpertPool:
                     layer_id, expert_id = swap.incoming
                     handle = self._layers[layer_id].handle
                     handle.copy_expert_packed_npu(expert_id, self.staging.flat_views[bank][row])
-            return (time.perf_counter_ns() - t0) / 1e6
+                export_ms = (time.perf_counter_ns() - t0) / 1e6
+                # Submit H2D on copy_stream from background thread to keep main decode thread stall-free!
+                copy_done = self._submit_upload(dst_slots, bank)
+                upload_begin = self._last_upload_begin
+            return export_ms, upload_begin, copy_done
 
         future = self._exporter.submit(_export)
         self._pending = _PendingBatch(plan=plan, bank=bank, future=future)
@@ -1758,7 +1838,8 @@ class UnifiedG32ExpertPool:
             self._steps_since_snapshot += 1
             if (
                 self._snapshot is None
-                and self._step > self.config.warmup_steps
+                and self._step > 0
+                and self._step >= self.config.warmup_steps
                 and (self._step - self.config.warmup_steps) % self._interval == 0
             ):
                 buf_idx = self._snapshot_cursor
@@ -1790,9 +1871,12 @@ class UnifiedG32ExpertPool:
         if not self._initialized or torch.npu.is_current_stream_capturing():
             return
         target_stream = torch.npu.current_stream(self.device) if stream is None else stream
-        ev = torch.npu.Event()
+        skey = int(target_stream.npu_stream)
+        ev = self._read_events.get(skey)
+        if ev is None:
+            ev = torch.npu.Event()
+            self._read_events[skey] = ev
         ev.record(target_stream)
-        self._read_events[int(target_stream.npu_stream)] = ev
 
     def telemetry(self) -> CacheTelemetry:
         if self.controller is None:
@@ -1842,6 +1926,7 @@ class UnifiedG32ExpertPool:
             torch.npu.synchronize(self.device)
         except Exception:
             pass
+        self._hybrid_workspace = None
         self.staging.close()
 
 

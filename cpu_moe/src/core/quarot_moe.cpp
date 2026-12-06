@@ -65,8 +65,8 @@ struct MoE::Impl {
     }
 
     template<class F>
-    void on_rows(size_t count, F&& work) const {
-        if (count <= 8) {
+    void on_rows(size_t count, size_t row_width, F&& work) const {
+        if (count <= 8 || count * row_width <= 65536) {
             for (size_t r = 0; r < count; ++r) work(r);
             return;
         }
@@ -205,7 +205,7 @@ cpu_moe::MoeStats MoE::forward(int m, int topk, const float* x, const int32_t* i
     ws.hidden.resize(ws.plan.tokens.size() * i);
     ws.hidden_scale.resize(ws.plan.tokens.size());
     ws.rotated.resize(std::max(ws.active_tokens.size() * h, ws.plan.tokens.size() * i));
-    impl_->on_rows(ws.active_tokens.size(), [&](size_t idx) {
+    impl_->on_rows(ws.active_tokens.size(), size_t(h), [&](size_t idx) {
         const size_t r = ws.active_tokens[idx];
         float* rotated = ws.rotated.data() + idx * h;
         for (int j = 0; j < h; j += 32) hadamard32(x + r * h + j, rotated + j);
@@ -214,7 +214,7 @@ cpu_moe::MoeStats MoE::forward(int m, int topk, const float* x, const int32_t* i
 
     if (has_packed_rows) {
         ws.packed.resize(ws.plan.tokens.size() * std::max(i, h));
-        impl_->on_rows(blocks.size(), [&](size_t j) {
+        impl_->on_rows(blocks.size(), size_t(h) * 8, [&](size_t j) {
             const auto& block = blocks[j];
             if (block.count < 8) return;
             const int8_t* rows[16];
@@ -228,84 +228,129 @@ cpu_moe::MoeStats MoE::forward(int m, int topk, const float* x, const int32_t* i
                             ? config().swiglu_limit
                             : 0.f;
 
-    cpu_moe::on_nodes(impl_->nodes, [&](size_t, const Impl::Node& node) {
-        const int tiles = node.width / tile;
-        node.executor->pool->execute_per_thread(node.threads, [&](int tid) {
-            alignas(64) float gate[16 * tile], up[16 * tile];
-            for (size_t job = tid; job < gate_ranges.size() * tiles; job += node.threads) {
-                const auto range = gate_ranges[job / tiles];
-                const auto& expert = *node.experts[blocks[range.first].expert];
-                const int col = (job % tiles) * tile;
-                for (size_t b = range.first; b < range.end; ++b) {
-                    const auto& block = blocks[b];
-                    const int8_t* inputs[16];
-                    float scales[16];
+    // For small-M decode/verify with few miss experts (e.g. Qwen3.8 I=640 -> node.width=160 -> 5 tiles/expert),
+    // split gate/up into independent 8-row panels with contiguous per-thread assignment for 100% core balance,
+    // deferring the fast in-place H32 butterfly to quantize_hidden (bit-exact!).
+    const size_t total_32_jobs = blocks.size() * size_t(i / tile);
+    const bool fine_gate_panels = !has_packed_rows && (total_32_jobs < size_t(stats.active_threads) * 4);
+
+    if (fine_gate_panels) {
+        cpu_moe::on_nodes(impl_->nodes, [&](size_t, const Impl::Node& node) {
+            const int panels8 = node.width / 8;
+            const size_t total_jobs = blocks.size() * size_t(panels8);
+            node.executor->pool->execute_per_thread(node.threads, [&](int tid) {
+                const size_t job_begin = total_jobs * size_t(tid) / size_t(node.threads);
+                const size_t job_end = total_jobs * size_t(tid + 1) / size_t(node.threads);
+                alignas(64) float gate[4 * 8], up[4 * 8];
+                for (size_t job = job_begin; job < job_end; ++job) {
+                    const auto& block = blocks[job / size_t(panels8)];
+                    const auto& expert = *node.experts[block.expert];
+                    const int col = int(job % size_t(panels8)) * 8;
+                    const int8_t* inputs[4];
+                    float scales[4];
                     for (int r = 0; r < block.count; ++r) {
                         int token = ws.plan.tokens[block.first + r];
                         inputs[r] = ws.input.data() + size_t(token) * h;
                         scales[r] = ws.input_scale[token];
                     }
-                    if (block.count >= 8) {
-                        const auto* packed = ws.packed.data() + block.first * h;
-                        project_packed(expert.gate, col, tile, block.count, packed, scales, gate, tile);
-                        project_packed(expert.up, col, tile, block.count, packed, scales, up, tile);
-                    } else {
-                        project(expert.gate, col, tile, block.count, inputs, scales, gate, tile);
-                        project(expert.up, col, tile, block.count, inputs, scales, up, tile);
-                    }
+                    project(expert.gate, col, 8, block.count, inputs, scales, gate, 8);
+                    project(expert.up, col, 8, block.count, inputs, scales, up, 8);
                     for (int r = 0; r < block.count; ++r) {
-                        auto* row = gate + r * tile;
-                        for (int j = 0; j < tile; j += 4) {
-                            auto a = cpu_moe::bf16_round(vld1q_f32(row + j));
-                            auto b = cpu_moe::bf16_round(vld1q_f32(up + r * tile + j));
-                            vst1q_f32(row + j, cpu_moe::bf16_round(cpu_moe::clipped_swiglu(a, b, limit)));
+                        auto* dst = ws.rotated.data() + (block.first + r) * i + node.offset + col;
+                        for (int j = 0; j < 8; j += 4) {
+                            auto a = cpu_moe::bf16_round(vld1q_f32(gate + r * 8 + j));
+                            auto b = cpu_moe::bf16_round(vld1q_f32(up + r * 8 + j));
+                            vst1q_f32(dst + j, cpu_moe::bf16_round(cpu_moe::clipped_swiglu(a, b, limit)));
                         }
-                        hadamard32(row, ws.rotated.data() + (block.first + r) * i + node.offset + col);
                     }
                 }
-            }
+            });
         });
-    });
+    } else {
+        cpu_moe::on_nodes(impl_->nodes, [&](size_t, const Impl::Node& node) {
+            const int tiles = node.width / tile;
+            node.executor->pool->execute_per_thread(node.threads, [&](int tid) {
+                alignas(64) float gate[16 * tile], up[16 * tile];
+                for (size_t job = tid; job < gate_ranges.size() * tiles; job += node.threads) {
+                    const auto range = gate_ranges[job / tiles];
+                    const auto& expert = *node.experts[blocks[range.first].expert];
+                    const int col = (job % tiles) * tile;
+                    for (size_t b = range.first; b < range.end; ++b) {
+                        const auto& block = blocks[b];
+                        const int8_t* inputs[16];
+                        float scales[16];
+                        for (int r = 0; r < block.count; ++r) {
+                            int token = ws.plan.tokens[block.first + r];
+                            inputs[r] = ws.input.data() + size_t(token) * h;
+                            scales[r] = ws.input_scale[token];
+                        }
+                        if (block.count >= 8) {
+                            const auto* packed = ws.packed.data() + block.first * h;
+                            project_packed(expert.gate, col, tile, block.count, packed, scales, gate, tile);
+                            project_packed(expert.up, col, tile, block.count, packed, scales, up, tile);
+                        } else {
+                            project(expert.gate, col, tile, block.count, inputs, scales, gate, tile);
+                            project(expert.up, col, tile, block.count, inputs, scales, up, tile);
+                        }
+                        for (int r = 0; r < block.count; ++r) {
+                            auto* row = gate + r * tile;
+                            for (int j = 0; j < tile; j += 4) {
+                                auto a = cpu_moe::bf16_round(vld1q_f32(row + j));
+                                auto b = cpu_moe::bf16_round(vld1q_f32(up + r * tile + j));
+                                vst1q_f32(row + j, cpu_moe::bf16_round(cpu_moe::clipped_swiglu(a, b, limit)));
+                            }
+                            hadamard32(row, ws.rotated.data() + (block.first + r) * i + node.offset + col);
+                        }
+                    }
+                }
+            });
+        });
+    }
     // All intermediate channels must contribute to the same route absmax.
     auto quantize_hidden = [&](size_t route) {
+        float* rot = ws.rotated.data() + route * i;
+        if (fine_gate_panels) {
+            for (int j = 0; j < i; j += 32) hadamard32(rot + j, rot + j);
+        }
         auto* row = ws.hidden.data() + route * i;
-        ws.hidden_scale[route] = quantize_row(ws.rotated.data() + route * i, i, row);
+        ws.hidden_scale[route] = quantize_row(rot, i, row);
         return row;
     };
     if (has_packed_rows) {
-        impl_->on_rows(blocks.size(), [&](size_t j) {
+        impl_->on_rows(blocks.size(), size_t(i) * 8, [&](size_t j) {
             const auto& block = blocks[j];
             const int8_t* rows[16];
             for (int r = 0; r < block.count; ++r) rows[r] = quantize_hidden(block.first + r);
             if (block.count >= 8) pack_rows(i, block.count, rows, ws.packed.data() + block.first * i);
         });
     } else {
-        impl_->on_rows(ws.plan.tokens.size(), quantize_hidden);
+        impl_->on_rows(ws.plan.tokens.size(), size_t(i), quantize_hidden);
     }
     cpu_moe::on_nodes(impl_->nodes, [&](size_t, const Impl::Node& node) {
+        const int d_tile = (node.down_width / tile < node.threads && node.down_width % 16 == 0) ? 16 : tile;
         node.executor->pool->execute_per_thread(node.threads, [&](int tid) {
             alignas(64) float down[16 * tile];
-            for (int col = tid * tile; col < node.down_width; col += node.threads * tile) {
+            for (int col = tid * d_tile; col < node.down_width; col += node.threads * d_tile) {
                 int dest = node.down_begin + col;
-                for (int r = 0; r < m; ++r) std::fill_n(output + size_t(r) * h + dest, tile, 0.f);
+                for (int r = 0; r < m; ++r) std::fill_n(output + size_t(r) * h + dest, d_tile, 0.f);
                 for (const auto& block : blocks) {
                     const auto& matrix = node.experts[block.expert]->down;
                     const float* scales = ws.hidden_scale.data() + block.first;
                     if (block.count >= 8) {
-                        project_packed(matrix, col, tile, block.count, ws.packed.data() + block.first * i, scales, down, tile);
+                        project_packed(matrix, col, d_tile, block.count, ws.packed.data() + block.first * i, scales, down, d_tile);
                     } else {
                         const int8_t* inputs[4];
                         for (int r = 0; r < block.count; ++r)
                             inputs[r] = ws.hidden.data() + (block.first + r) * i;
-                        project(matrix, col, tile, block.count, inputs, scales, down, tile);
+                        project(matrix, col, d_tile, block.count, inputs, scales, down, d_tile);
                     }
                     for (int r = 0; r < block.count; ++r) {
                         const size_t pos = block.first + r;
                         const int token = ws.plan.tokens[pos];
                         float w = weights[size_t(token) * topk + ws.plan.slots[pos]];
                         auto* out = output + size_t(token) * h + dest;
-                        for (int j = 0; j < tile; j += 4) {
-                            auto value = cpu_moe::bf16_round(vld1q_f32(down + r * tile + j));
+                        for (int j = 0; j < d_tile; j += 4) {
+                            auto value = cpu_moe::bf16_round(vld1q_f32(down + r * d_tile + j));
                             vst1q_f32(out + j, vfmaq_n_f32(vld1q_f32(out + j), value, w));
                         }
                     }

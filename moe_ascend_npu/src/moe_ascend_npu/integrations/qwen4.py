@@ -160,11 +160,14 @@ def qwen4_moe_forward(
         routed = method.finish(ticket)
         output = routed if shared_output is None else routed + shared_output
     elif getattr(method, "hybrid_executor", None) is not None:
-        shared_fn = (
-            (lambda inp, _q: self._forward_shared_experts(inp, apply_gate=True))
-            if getattr(self, "shared_expert", None) is not None
-            else None
-        )
+        if getattr(self, "shared_expert", None) is not None:
+            shared_fn = getattr(self, "_moe_offload_shared_cb", None)
+            if shared_fn is None:
+                def shared_fn(inp, _q, _blk=self):
+                    return _blk._forward_shared_experts(inp, apply_gate=True)
+                self._moe_offload_shared_cb = shared_fn
+        else:
+            shared_fn = None
         output = method.hybrid_executor(
             x,
             topk_output.topk_ids,
