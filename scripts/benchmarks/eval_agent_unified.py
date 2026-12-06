@@ -1111,6 +1111,41 @@ def _mean_or_none(values: Sequence[Optional[float]]) -> Optional[float]:
     return round(statistics.mean(clean), 3) if clean else None
 
 
+def _stratified_take(rows: List[Dict[str, Any]], limit: int) -> List[Dict[str, Any]]:
+    """Round-robin across context length / category / kind buckets so small limits cover all regimes (e.g., 32K+64K+128K)."""
+    if limit <= 0 or limit >= len(rows):
+        return rows
+    buckets: Dict[Any, List[Dict[str, Any]]] = {}
+    order: List[Any] = []
+    for r in rows:
+        key = (
+            r.get("target_context_tokens")
+            or r.get("category")
+            or r.get("subtype")
+            or r.get("task_type")
+            or r.get("kind")
+            or (r.get("id", "").split("_")[0] if isinstance(r.get("id"), str) else "all")
+        )
+        if key not in buckets:
+            buckets[key] = []
+            order.append(key)
+        buckets[key].append(r)
+    picked: List[Dict[str, Any]] = []
+    idx = 0
+    while len(picked) < limit:
+        progressed = False
+        for key in order:
+            if idx < len(buckets[key]):
+                picked.append(buckets[key][idx])
+                progressed = True
+                if len(picked) >= limit:
+                    break
+        if not progressed:
+            break
+        idx += 1
+    return picked
+
+
 def evaluate_tracks_against_url(
     *,
     base_url: str,
@@ -1129,7 +1164,7 @@ def evaluate_tracks_against_url(
     for track in tracks:
         raw_records = load_dataset_track(dataset_dir, TRACK_FILES[track])
         if max_samples_per_track is not None and max_samples_per_track > 0:
-            raw_records = raw_records[:max_samples_per_track]
+            raw_records = _stratified_take(raw_records, max_samples_per_track)
 
         sample_outputs: List[Dict[str, Any]] = []
         track_trace_start = count_trace_lines(trace_path)
