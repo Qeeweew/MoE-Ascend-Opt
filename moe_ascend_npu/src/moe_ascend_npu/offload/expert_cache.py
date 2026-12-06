@@ -446,7 +446,8 @@ class CostAwareEMALFUController:
             raise RuntimeError("cache route histogram delta moved backwards")
 
         counts = arr[:, :-2].astype(np.float64)
-        routes_per_layer = arr[:, -2].astype(np.float64)
+        count_sums = counts.sum(axis=1)
+        routes_per_layer = np.where(count_sums > 0.0, count_sums, arr[:, -2].astype(np.float64))
         hits_per_layer = arr[:, -1].astype(np.float64)
 
         window_routes = int(routes_per_layer.sum())

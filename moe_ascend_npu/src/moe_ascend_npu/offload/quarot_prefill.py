@@ -64,10 +64,16 @@ def swiglu_h32_activation(
     if rows == 0:
         return out_codes, out_scales
 
-    if interleaved and 256 <= width <= 5120 and gate_up.dtype in (torch.bfloat16, torch.float16):
+    if 64 <= width <= 5120 and width % 64 == 0 and gate_up.dtype in (torch.bfloat16, torch.float16):
         eff_limit = float(limit) if limit > 0.0 else _UNCLIPPED_SWIGLU_LIMIT
-        lib.swiglu_h32_quant(gate_up, out_codes, out_scales, eff_limit, count)
-        return out_codes, out_scales
+        if interleaved:
+            lib.swiglu_h32_quant(gate_up, out_codes, out_scales, eff_limit, count)
+            return out_codes, out_scales
+        try:
+            lib.swiglu_h32_quant(gate_up, out_codes, out_scales, eff_limit, count, False)
+            return out_codes, out_scales
+        except (TypeError, RuntimeError):
+            pass
 
     gate, up = gate_up.chunk(2, dim=-1)
     if limit > 0.0:

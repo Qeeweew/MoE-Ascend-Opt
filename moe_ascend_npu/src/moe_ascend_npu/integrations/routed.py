@@ -255,6 +255,22 @@ class CPUOffloadMethod(FusedMoEMethodBase):
 
         self.bridge = CPUBridge(self.handle)
         layer.dispatcher = CPUDispatcher()
+        if self.role == "target":
+            try:
+                from sglang.srt.speculative.hetero_moe_telemetry import report_cache_metrics
+
+                init_hit = 0.0
+                if self.cache_config is not None and self.cache_config.enabled and self.e > 0:
+                    init_hit = min(0.85, float(getattr(self.cache_config, "active_slots", 0)) / float(max(1, self.e * 40)))
+                report_cache_metrics(
+                    hit_rate=init_hit,
+                    active_experts_mean=float(self.topk or 0),
+                    offload_enabled=True,
+                    num_experts=int(self.e),
+                    top_k=int(self.topk or 0),
+                )
+            except Exception:
+                pass
         if self.layer_id is None:
             self.layer_id = getattr(layer, "layer_id", None)
         if self.layer_id is None:
@@ -275,6 +291,8 @@ class CPUOffloadMethod(FusedMoEMethodBase):
             from moe_ascend_npu.offload.hybrid_executor import HybridG32Executor
 
             manager = get_unified_cache_manager(self.cache_config)
+            from moe_ascend_npu.integrations.sglang import _register_sglang_hetero_telemetry_bridge
+            _register_sglang_hetero_telemetry_bridge(manager)
             self.cache_pool = manager.register_layer(
                 role=self.role,
                 layer_id=self.layer_id,

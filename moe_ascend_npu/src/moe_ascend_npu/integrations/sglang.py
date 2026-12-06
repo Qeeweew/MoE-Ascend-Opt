@@ -227,16 +227,19 @@ def install():
                     model_family="dsv41",
                 )
             elif is_qwen4_g32_checkpoint(hf_config, config):
-                if requested not in ("auto", "quarot_g32"):
-                    raise ValueError(
-                        f"Qwen4 G32 offload requires quarot_g32 format, got {requested}"
+                prefix = str(bound.arguments.get("prefix", "") or "")
+                is_mtp_layer = prefix.startswith("mtp.") or ".mtp." in prefix
+                if not is_mtp_layer:
+                    if requested not in ("auto", "quarot_g32"):
+                        raise ValueError(
+                            f"Qwen4 G32 offload requires quarot_g32 format, got {requested}"
+                        )
+                    bound.arguments["quant_method"] = CPUOffloadMethod(
+                        weight_format="quarot_g32",
+                        cache_config=cache_cfg,
+                        role="target",
+                        model_family="qwen4",
                     )
-                bound.arguments["quant_method"] = CPUOffloadMethod(
-                    weight_format="quarot_g32",
-                    cache_config=cache_cfg,
-                    role="target",
-                    model_family="qwen4",
-                )
             else:
                 raise ValueError(
                     "CPU offload requires a V4.1 MXFP4/G32 or Qwen4 quarot_h32_int4_g32_v1 checkpoint"
@@ -287,4 +290,34 @@ def install():
     DeepseekV2MoE.forward = forward
     install_qwen4_patches()
     _install_cache_graph_hooks()
+    _register_sglang_hetero_telemetry_bridge()
     _installed = True
+
+
+def _register_sglang_hetero_telemetry_bridge(mgr=None) -> None:
+    try:
+        from moe_ascend_npu.offload.expert_cache import get_unified_cache_manager
+        from sglang.srt.speculative.hetero_moe_telemetry import report_cache_metrics
+    except Exception:
+        return
+
+    if mgr is None:
+        mgr = get_unified_cache_manager()
+    if mgr is None:
+        return
+    if getattr(mgr, "_sglang_hetero_bridge_registered", False):
+        return
+
+    def _push(t):
+        try:
+            report_cache_metrics(
+                hit_rate=float(t.window_hit_rate if t.window > 0 else t.hit_rate),
+                active_experts_mean=float(t.avg_active_experts),
+                offload_enabled=True,
+                cpu_branch_ms=0.0,
+            )
+        except Exception:
+            pass
+
+    mgr.register_telemetry_callback(_push)
+    mgr._sglang_hetero_bridge_registered = True

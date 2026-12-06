@@ -19,7 +19,7 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-_QWEN4_MODEL_TYPES = frozenset({"qwen4", "qwen4_moe", "qwen4_text", "qwen4_moe_text"})
+_QWEN4_MODEL_TYPES = frozenset({"qwen4", "qwen4_moe", "qwen4_text", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"})
 _QWEN4_ARCHITECTURES = frozenset(
     {
         "Qwen4MoeForConditionalGeneration",
@@ -34,6 +34,10 @@ _G32_FORMAT = "quarot_h32_int4_g32_v1"
 _QWEN4_G32_EXPERT_RE = re.compile(
     r"^(.*\.mlp\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj|w1|w3|w2)\.(weight|scale|weight_scale|weight_scale_inv)$"
 )
+_QWEN4_G32_FUSED_RE = re.compile(
+    r"^.*layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)\.(weight|scale|weight_scale|weight_scale_inv)$"
+)
+_LAYER_ID_RE = re.compile(r"layers\.(\d+)\.mlp\.experts$")
 _PROJ_TO_SHARD = {
     "gate_proj": "w1",
     "up_proj": "w3",
@@ -61,6 +65,7 @@ def _extract_moe_format(obj) -> str | None:
         return None
     if isinstance(obj, dict):
         for key in (
+            "quarot_g32_format",
             "moe_format",
             "qwen4_target_moe_format",
             "dsv41_target_moe_format",
@@ -73,7 +78,8 @@ def _extract_moe_format(obj) -> str | None:
                 return val
         return None
     for attr in (
-        "moe_format",
+        "quarot_g32_format",
+            "moe_format",
         "qwen4_target_moe_format",
         "dsv41_target_moe_format",
         "target_moe_format",
@@ -88,7 +94,7 @@ def _extract_moe_format(obj) -> str | None:
 def is_qwen4_g32_checkpoint(hf_config=None, quant_config=None) -> bool:
     """Return True when the model is Qwen4 with a ``quarot_h32_int4_g32_v1`` expert checkpoint."""
     if quant_config is not None:
-        if getattr(quant_config, "_qwen4_g32", False) or getattr(quant_config, "_quarot_g32", False):
+        if (getattr(quant_config, "_qwen4_g32", False) or getattr(quant_config, "_quarot_g32", False) or (callable(getattr(quant_config, "get_name", None)) and quant_config.get_name() == "quarot_g32")):
             return True
         if _extract_moe_format(quant_config) == _G32_FORMAT:
             return True
@@ -185,30 +191,94 @@ def _stream_qwen4_g32_weights(model, weights, original_load_weights):
     from moe_ascend_npu.integrations.routed import CPUOffloadMethod
 
     offload_params: dict[str, torch.nn.Parameter] = {}
+    layer_offload_params: dict[int, dict[str, torch.nn.Parameter]] = {}
     for mod_name, mod in model.named_modules():
         qm = getattr(mod, "quant_method", None)
         if isinstance(qm, CPUOffloadMethod) and qm.g32:
+            m_layer = _LAYER_ID_RE.search(mod_name)
+            layer_bucket = (
+                layer_offload_params.setdefault(int(m_layer.group(1)), {})
+                if m_layer
+                else None
+            )
             for pname, param in mod.named_parameters(recurse=False):
                 full = f"{mod_name}.{pname}" if mod_name else pname
                 offload_params[full] = param
+                if layer_bucket is not None:
+                    layer_bucket[pname] = param
 
     if not offload_params:
         return original_load_weights(model, weights)
 
     def _filtered_weights():
         for name, loaded_weight in weights:
+            # 1. Fused 3D tensors exported by export_qwen4_g32.py:
+            #    gate_up_proj.{weight,scale} [E, 2*I, ...] & down_proj.{weight,scale} [E, H, ...]
+            fmatch = _QWEN4_G32_FUSED_RE.fullmatch(name)
+            if fmatch is not None and "mtp." not in name:
+                layer_idx_str, proj, kind = fmatch.groups()
+                bucket = layer_offload_params.get(int(layer_idx_str))
+                if bucket is not None:
+                    is_scale = kind != "weight"
+                    suffix = "weight_scale_inv" if is_scale else "weight"
+                    if proj == "gate_up_proj":
+                        param = bucket.get(f"w13_{suffix}")
+                        if param is not None:
+                            num_e = int(loaded_weight.shape[0])
+                            inter = int(loaded_weight.shape[1]) // 2
+                            for e in range(num_e):
+                                param.weight_loader(
+                                    param,
+                                    loaded_weight[e, :inter],
+                                    name,
+                                    shard_id="w1",
+                                    expert_id=e,
+                                )
+                                param.weight_loader(
+                                    param,
+                                    loaded_weight[e, inter:],
+                                    name,
+                                    shard_id="w3",
+                                    expert_id=e,
+                                )
+                            continue
+                    else:
+                        param = bucket.get(f"w2_{suffix}")
+                        if param is not None:
+                            num_e = int(loaded_weight.shape[0])
+                            for e in range(num_e):
+                                param.weight_loader(
+                                    param,
+                                    loaded_weight[e],
+                                    name,
+                                    shard_id="w2",
+                                    expert_id=e,
+                                )
+                            continue
+
+            # 2. Per-expert 2D tensors (legacy/unit test format)
             match = _QWEN4_G32_EXPERT_RE.fullmatch(name)
-            if match is not None:
+            if match is not None and "mtp." not in name:
                 prefix, expert_str, proj, kind = match.groups()
                 shard_id = _PROJ_TO_SHARD[proj]
                 is_scale = kind != "weight"
                 target_base = "w13" if shard_id in ("w1", "w3") else "w2"
-                param_key = f"{prefix}.{target_base}_{'weight_scale_inv' if is_scale else 'weight'}"
+                param_key = (
+                    f"{prefix}.{target_base}_{'weight_scale_inv' if is_scale else 'weight'}"
+                )
                 param = offload_params.get(param_key)
                 if param is None and not prefix.startswith("model."):
                     param = offload_params.get(f"model.{param_key}")
                 if param is None and prefix.startswith("language_model."):
                     param = offload_params.get(param_key.replace("language_model.", "", 1))
+                if param is None:
+                    m_lid = re.search(r"layers\.(\d+)\.mlp\.experts", prefix)
+                    if m_lid is not None:
+                        bucket = layer_offload_params.get(int(m_lid.group(1)))
+                        if bucket is not None:
+                            param = bucket.get(
+                                f"{target_base}_{'weight_scale_inv' if is_scale else 'weight'}"
+                            )
                 if param is not None:
                     param.weight_loader(
                         param,
@@ -221,7 +291,6 @@ def _stream_qwen4_g32_weights(model, weights, original_load_weights):
             yield name, loaded_weight
 
     return original_load_weights(model, _filtered_weights())
-
 
 def install_qwen4_patches() -> None:
     """Install Qwen4 MoE forward & G32 weight-loading hooks idempotently."""
