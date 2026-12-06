@@ -221,11 +221,25 @@ def install():
     original_loading = loader.device_loading_context
     original_forward = DeepseekV2MoE.forward
 
-    def _current_hf_config():
+
+    def _is_qwen4_draft_context(hf_cfg):
+        from moe_ascend_npu.integrations.qwen4 import is_qwen4_model_config
+
         try:
             from sglang.srt.runtime_context import get_model_config
 
             mc = get_model_config()
+            if mc is not None and getattr(mc, "is_draft_model", False):
+                return True
+        except Exception:
+            pass
+        return is_qwen4_model_config(hf_cfg)
+
+    def _current_hf_config():
+        try:
+            from sglang.srt.runtime_context import get_model
+
+            mc = get_model()
             return getattr(mc, "hf_config", None) if mc is not None else None
         except Exception:
             return None
@@ -269,6 +283,13 @@ def install():
                         role="target",
                         model_family="qwen4",
                     )
+            elif config is None and (
+                str(bound.arguments.get("prefix", "") or "").startswith("mtp.")
+                or ".mtp." in str(bound.arguments.get("prefix", "") or "")
+                or _is_qwen4_draft_context(hf_config)
+            ):
+                # Keep Qwen4 1-layer BF16 MTP draft experts resident on NPU
+                pass
             else:
                 raise ValueError(
                     "CPU offload requires a V4.1 MXFP4/G32 or Qwen4 quarot_h32_int4_g32_v1 checkpoint"
