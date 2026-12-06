@@ -5,8 +5,12 @@ activations, routing permutation, intermediate values and FP32 sums stay NPU.
 
 Streaming Co-Residency (with ``UnifiedG32ExpertPool``):
   1. Already-resident experts skip CPU staging and PCIe H2D completely and
-     execute directly from their fixed NPU decode cache panels.
-  2. Top-ranked newly streamed experts are promoted directly from the NPU
+     execute directly from their fixed NPU decode cache panels in batched
+     grouped ``dsv41::int4_g32_a8`` tiles.
+  2. Non-resident small/medium G32 experts are grouped into contiguous
+     super-slots (~16-30 MiB per DMA transfer) to eliminate per-expert Python,
+     Future, event, and kernel-launch overhead and saturate PCIe Gen4 x16.
+  3. Top-ranked newly streamed experts are promoted directly from the NPU
      transfer ring into decode cache slots via on-device HBM->HBM copy
      (1.6 TB/s, zero extra PCIe traffic) and published cleanly in stream order.
 """
@@ -32,6 +36,53 @@ from moe_ascend_npu.offload.numa import (
 
 
 logger = logging.getLogger(__name__)
+
+# Super-slot auto-sizing targets ~24-30 MiB per contiguous PCIe DMA while keeping
+# large experts (e.g. DeepSeek-V4.1 at 17.44 MiB) at G=1 for zero regression.
+_SUPER_SLOT_TARGET_BYTES = 30 * 1024 * 1024
+_LARGE_EXPERT_BYTES = 12 * 1024 * 1024
+_MAX_AUTO_GROUP_SIZE = 16
+_MAX_GROUPED_RING_SLOTS = 4
+
+# Auto-scaled batched tile activation scratch budget (~112 MiB -> tile=8192 for
+# Qwen4/Qwen3.8 and tile=4096 for DeepSeek-V4.1) when caller passes tile_rows>=1024.
+_BATCH_TILE_SCRATCH_BUDGET = 112 * 1024 * 1024
+_MAX_AUTO_BATCH_TILE_ROWS = 8192
+
+
+def _resolve_expert_group_size(weight_format: str, expert_bytes: int, num_experts: int) -> int:
+    if weight_format != "quarot_g32":
+        return 1
+    env = os.environ.get("MOE_PREFILL_EXPERT_GROUP_SIZE", "").strip()
+    if env:
+        val = int(env)
+        if val < 1:
+            raise ValueError(f"MOE_PREFILL_EXPERT_GROUP_SIZE must be >= 1, got {val}")
+        return min(val, max(1, int(num_experts)))
+    if expert_bytes >= _LARGE_EXPERT_BYTES:
+        return 1
+    auto = max(1, min(_MAX_AUTO_GROUP_SIZE, _SUPER_SLOT_TARGET_BYTES // max(1, int(expert_bytes))))
+    return min(auto, max(1, int(num_experts)))
+
+
+def _resolve_batch_tile_rows(
+    weight_format: str, tile_rows: int, hidden: int, intermediate: int
+) -> int:
+    if weight_format != "quarot_g32":
+        return int(tile_rows)
+    env = os.environ.get("MOE_PREFILL_BATCH_TILE_ROWS", "").strip()
+    if env:
+        val = int(env)
+        if val < 8 or val % 8 != 0:
+            raise ValueError(f"MOE_PREFILL_BATCH_TILE_ROWS must be >= 8 and divisible by 8, got {val}")
+        return val
+    # Respect small explicit tile sizes (used by multi-tile unit tests).
+    if tile_rows < 1024:
+        return int(tile_rows)
+    # Activation buffers per tile row: qx (H) + gu (4*I) + qmid (I) + smid (4) + y (2*H)
+    bytes_per_row = 3 * int(hidden) + 5 * int(intermediate) + 4
+    budget_rows = (_BATCH_TILE_SCRATCH_BUDGET // max(1, bytes_per_row) // 1024) * 1024
+    return max(int(tile_rows), min(_MAX_AUTO_BATCH_TILE_ROWS, budget_rows))
 
 
 @dataclass
@@ -80,19 +131,21 @@ class _TransferRing:
 
 
 class _Workspace:
-    def __init__(self, ops, tile_rows, ring):
+    def __init__(self, ops, tile_rows, ring, *, group_size: int = 1):
         from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.router import Router
 
         self.ops, self.tile_rows, self.ring = ops, tile_rows, ring
+        self.group_size = max(1, int(group_size))
         self.slots = len(ring.packed)
         self.router = Router(device=ops.device)
         self.prepared_topk = set()
         self.compute = torch.npu.Stream(device=ops.device)
-        # Only the format's live prefix is exported and transferred.
+        # Only the format's live prefix (1 expert or group_size experts) is exported/transferred.
         self.numa_node = ring.numa_node
         self.host_owners = ring.host_owners
-        self.host = [owner.tensor[:ops.bytes] for owner in ring.host_owners]
-        self.packed = [slot[:ops.bytes] for slot in ring.packed]
+        slot_bytes = ops.bytes * self.group_size
+        self.host = [owner.tensor[:slot_bytes] for owner in ring.host_owners]
+        self.packed = [slot[:slot_bytes] for slot in ring.packed]
 
     def _stage(self, engine, expert, slot, retired):
         with torch.npu.device(self.ops.device):
@@ -224,8 +277,8 @@ class _Workspace:
 
 
 class _MXFP4Workspace(_Workspace):
-    def __init__(self, ops, tile_rows, ring):
-        super().__init__(ops, tile_rows, ring)
+    def __init__(self, ops, tile_rows, ring, *, group_size: int = 1):
+        super().__init__(ops, tile_rows, ring, group_size=1)
         self.decode = torch.npu.Stream(device=ops.device)
         self.submit_expert = torch.ops.moe_offload.mxfp4_prefill_expert
         self.used_weight = [False] * 2
@@ -321,44 +374,246 @@ class _MXFP4Workspace(_Workspace):
 
 
 class _G32Workspace(_Workspace):
-    def __init__(self, ops, tile_rows, ring):
-        super().__init__(ops, tile_rows, ring)
+    def __init__(self, ops, tile_rows, ring, *, group_size: int = 1):
+        super().__init__(ops, tile_rows, ring, group_size=group_size)
         with torch.npu.stream(self.compute):
-            self.execution = ops.allocate(self.packed, tile_rows)
+            self.execution = ops.allocate(self.packed, tile_rows, group_size=self.group_size)
 
-    def prepare_inputs(self, inputs, order, weights, live):
-        qx, scales = inputs
-        tokens = order[:live] // weights.shape[1]
-        return qx, scales.index_select(0, tokens)
+    def _stage_group(self, engine, experts, slot, copied):
+        with torch.npu.device(self.ops.device):
+            if copied is not None:
+                copied.synchronize()
+            eb = self.ops.bytes
+            host_slot = self.host[slot]
+            for idx, expert in enumerate(experts):
+                engine.copy_expert_packed_npu(expert, host_slot[idx * eb : (idx + 1) * eb])
 
-    def submit_resident(self, panels, inputs, order, weights, output, first, count, limit):
-        self.execution.run_panels(panels, inputs, order, weights, output, first, count)
+    @staticmethod
+    def _build_packed_spans(resident_active, streamed_active):
+        """Return (spans, res_packed_offsets, str_packed_offsets, is_identity)."""
+        spans: list[tuple[int, int]] = []
+        cursor = 0
 
-    def submit(
+        def _collect(entries):
+            nonlocal cursor
+            offsets: list[int] = []
+            for _expert, first, count in entries:
+                offsets.append(cursor)
+                cursor += count
+                if spans and spans[-1][1] == first:
+                    spans[-1] = (spans[-1][0], first + count)
+                else:
+                    spans.append((first, first + count))
+            return offsets
+
+        res_offsets = _collect(resident_active)
+        str_offsets = _collect(streamed_active)
+        is_identity = len(spans) <= 1 and (not spans or spans[0] == (0, cursor))
+        return spans, res_offsets, str_offsets, is_identity
+
+    @torch.inference_mode()
+    def execute(
         self,
-        number,
-        transfer,
+        engine,
         inputs,
         order,
         weights,
+        active,
         output,
-        first,
-        count,
+        input_ready,
         limit,
         *,
         cache_pool=None,
-        promote_slot=None,
+        layer_id=None,
+        resident_map=None,
+        promotions=None,
     ):
-        with torch.npu.stream(self.compute):
-            self.compute.wait_event(self.ring.copied[transfer])
-            self.execution.run(transfer, inputs, order, weights, output, first, count)
-            # On-device HBM->HBM warm-start promotion (1.6 TB/s, zero extra PCIe traffic)
-            if promote_slot is not None and cache_pool is not None:
-                cache_pool.copy_slot_from_device_packed(
-                    promote_slot, self.packed[transfer], stream=self.compute
+        from .quarot_prefill import build_grouped_tile_plan
+
+        with torch.npu.device(self.ops.device):
+            resident_map = resident_map or {}
+            promotions = promotions or []
+            promo_by_expert = {swap.incoming[1]: swap for swap in promotions}
+
+            resident_active = [entry for entry in active if entry[0] in resident_map]
+            streamed_active = [entry for entry in active if entry[0] not in resident_map]
+
+            gsize = self.group_size
+            streamed_groups = [
+                streamed_active[i : i + gsize]
+                for i in range(0, len(streamed_active), gsize)
+            ]
+            pending = {}
+
+            def stage_group(group_idx, copied):
+                slot = group_idx % self.slots
+                experts = tuple(entry[0] for entry in streamed_groups[group_idx])
+                pending[group_idx] = self.ring.producer.submit(
+                    self._stage_group, engine, experts, slot, copied
                 )
-            # G32 GEMM (and optional HBM->HBM promotion) read the compressed slot directly.
-            self.ring.retired[transfer].record(self.compute)
+
+            dma_streams = len(self.ring.h2d) if len(streamed_groups) >= 2 * self.slots else 1
+            try:
+                # Start CPU staging of the first ring_slots super-slots BEFORE preparing/
+                # executing resident NPU experts so CPU staging overlaps NPU compute.
+                for group_idx in range(min(self.slots, len(streamed_groups))):
+                    stage_group(
+                        group_idx,
+                        self.ring.copied[group_idx] if self.ring.used[group_idx] else None,
+                    )
+
+                self.compute.wait_event(input_ready)
+                if cache_pool is not None and getattr(cache_pool, "_publication_event", None) is not None:
+                    self.compute.wait_event(cache_pool._publication_event)
+
+                qx = None
+                packed_order = order
+                packed_tokens = None
+                packed_scales = None
+                packed_weights = None
+                group_tile_plans = []
+                group_meta_views = []
+
+                with torch.npu.stream(self.compute):
+                    for t in (*inputs, order, weights, output):
+                        t.record_stream(self.compute)
+                    output.zero_()
+                    if active:
+                        qx, scales = inputs
+                        live = sum(count for _, _, count in active)
+                        spans, res_offsets, str_packed_offsets, is_identity = (
+                            self._build_packed_spans(resident_active, streamed_active)
+                        )
+                        if not is_identity:
+                            packed_order = torch.empty_like(order)
+                            packed_order[:live].copy_(
+                                torch.cat([order[s:e] for s, e in spans])
+                            )
+                        live_order = packed_order[:live]
+                        topk = weights.shape[1]
+                        packed_tokens = live_order // topk
+                        packed_scales = scales.index_select(0, packed_tokens)
+                        need_batched_scatter = (len(resident_active) > 1) or (
+                            gsize > 1 and len(streamed_active) > 1
+                        )
+                        if need_batched_scatter:
+                            packed_weights = weights.reshape(-1).index_select(0, live_order)
+
+                        # Build all tile plans on CPU and upload ALL layer metadata in ONE H2D copy.
+                        tile_cap = self.execution.tile
+                        res_tile_plan = []
+                        if resident_active and cache_pool is not None:
+                            res_entries = [
+                                (resident_map[expert], pf, count)
+                                for (expert, _, count), pf in zip(resident_active, res_offsets)
+                            ]
+                            res_tile_plan = build_grouped_tile_plan(res_entries, tile_cap)
+
+                        str_cursor = 0
+                        for group in streamed_groups:
+                            g_count = len(group)
+                            group_offsets = str_packed_offsets[str_cursor : str_cursor + g_count]
+                            str_cursor += g_count
+                            group_entries = [
+                                (local_idx, pf, count)
+                                for local_idx, ((_expert, _, count), pf) in enumerate(
+                                    zip(group, group_offsets)
+                                )
+                            ]
+                            group_tile_plans.append(
+                                (g_count, build_grouped_tile_plan(group_entries, tile_cap))
+                            )
+
+                        dev_meta_buf, res_meta_slices, group_meta_views = (
+                            self.execution.prepare_layer_metadata(
+                                res_tile_plan, group_tile_plans, self.compute
+                            )
+                        )
+
+                        # 1. Zero-PCIe resident skip: execute directly from UnifiedG32ExpertPool
+                        # in batched grouped GEMM tiles (no weight copy, no PCIe).
+                        if res_tile_plan and cache_pool is not None:
+                            self.execution.run_resident_plan(
+                                cache_pool.weights,
+                                res_tile_plan,
+                                dev_meta_buf,
+                                res_meta_slices,
+                                qx,
+                                packed_order,
+                                packed_tokens,
+                                packed_scales,
+                                packed_weights,
+                                weights,
+                                output,
+                            )
+
+                # 2. Stream non-resident super-slots + zero-PCIe HBM->HBM warm-start promotion
+                eb = self.ops.bytes
+                for group_idx, group in enumerate(streamed_groups):
+                    transfer = group_idx % self.slots
+                    g_count, tile_plan = group_tile_plans[group_idx]
+                    nbytes = g_count * eb
+
+                    pending.pop(group_idx).result()
+                    h2d = self.ring.h2d[transfer % dma_streams]
+                    with torch.npu.stream(h2d):
+                        if self.ring.used[transfer]:
+                            h2d.wait_event(self.ring.retired[transfer])
+                        self.packed[transfer][:nbytes].copy_(
+                            self.host[transfer][:nbytes], non_blocking=True
+                        )
+                        self.ring.copied[transfer].record(h2d)
+
+                    following = group_idx + self.slots
+                    if following < len(streamed_groups):
+                        stage_group(following, self.ring.copied[transfer])
+
+                    with torch.npu.stream(self.compute):
+                        self.compute.wait_event(self.ring.copied[transfer])
+                        self.execution.run_super_slot_plan(
+                            transfer,
+                            g_count,
+                            tile_plan,
+                            group_meta_views[group_idx],
+                            qx,
+                            packed_order,
+                            packed_tokens,
+                            packed_scales,
+                            packed_weights,
+                            weights,
+                            output,
+                        )
+                        # On-device HBM->HBM warm-start promotion (1.6 TB/s, zero extra PCIe)
+                        if cache_pool is not None and promo_by_expert:
+                            for local_idx, (expert, _, _) in enumerate(group):
+                                promote_swap = promo_by_expert.get(expert)
+                                if promote_swap is not None:
+                                    cache_pool.copy_slot_from_device_packed(
+                                        promote_swap.dst_slot,
+                                        self.packed[transfer][
+                                            local_idx * eb : (local_idx + 1) * eb
+                                        ],
+                                        stream=self.compute,
+                                    )
+                        self.ring.retired[transfer].record(self.compute)
+                    self.ring.used[transfer] = True
+            except BaseException:
+                wait(tuple(pending.values()))
+                if cache_pool is not None and promotions:
+                    cache_pool.abort_prefill_promotions(promotions)
+                self.synchronize()
+                raise
+            done = torch.npu.Event()
+            done.record(self.compute)
+            if cache_pool is not None and promotions:
+                cache_pool.commit_prefill_promotions(layer_id, promotions, done, stream=self.compute)
+                pub = getattr(cache_pool, "_publication_event", None)
+                if pub is not None:
+                    done = pub
+        return done
+
+    def submit_resident(self, panels, inputs, order, weights, output, first, count, limit):
+        self.execution.run_panels(panels, inputs, order, weights, output, first, count)
 
     @property
     def workspace_bytes(self):
@@ -406,20 +661,27 @@ class StreamedMoE:
         device = npu_device(device)
         layout = tuple(engine.packed_layout())
         numa_node = prefill_numa_node(device, numa_node)
+        if tile_rows < 1 or tile_rows % 8:
+            raise ValueError("tile rows must align to 8")
+
+        expert_bytes = sum(layout) if weight_format == "quarot_g32" else 0
+        group_size = _resolve_expert_group_size(weight_format, expert_bytes, experts)
+        eff_tile_rows = _resolve_batch_tile_rows(weight_format, tile_rows, hidden, intermediate)
+        ring_slots = slots if group_size == 1 else max(2, min(int(slots), _MAX_GROUPED_RING_SLOTS))
+
         key = (
             str(torch.device(device)),
             weight_format,
             hidden,
             intermediate,
             layout,
-            tile_rows,
-            slots,
+            eff_tile_rows,
+            ring_slots,
+            group_size,
             str(library_dir),
             numa_node,
             self.limit if weight_format == "quarot_g32" else None,
         )
-        if tile_rows < 1 or tile_rows % 8:
-            raise ValueError("tile rows must align to 8")
         with _workspace_lock:
             if key not in _workspaces:
                 if weight_format == "mxfp4":
@@ -437,13 +699,24 @@ class StreamedMoE:
                         library_dir=library_dir,
                     )
                     workspace_type = _G32Workspace
-                # MXFP4 is the largest supported wire format at this geometry.
-                # Sharing the same pages also gives both formats the same DMA placement.
-                capacity = max(3 * hidden * intermediate * 17 // 32, ops.bytes)
-                ring_key = (str(device), capacity, slots, numa_node)
-                if ring_key not in _rings:
-                    _rings[ring_key] = _TransferRing(device, capacity, slots, numa_node)
-                workspace = workspace_type(ops, tile_rows, _rings[ring_key])
+                # Share one ring across matching target/draft formats at the same geometry
+                # whenever the existing ring's slot capacity covers this workspace's slot.
+                needed_capacity = max(
+                    3 * hidden * intermediate * 17 // 32,
+                    ops.bytes * group_size,
+                )
+                ring_group_key = (str(device), hidden, intermediate, ring_slots, numa_node)
+                ring = _rings.get(ring_group_key)
+                if ring is None:
+                    ring = _TransferRing(device, needed_capacity, ring_slots, numa_node)
+                    _rings[ring_group_key] = ring
+                elif ring.capacity < needed_capacity:
+                    sized_key = (str(device), needed_capacity, ring_slots, numa_node)
+                    ring = _rings.get(sized_key)
+                    if ring is None:
+                        ring = _TransferRing(device, needed_capacity, ring_slots, numa_node)
+                        _rings[sized_key] = ring
+                workspace = workspace_type(ops, eff_tile_rows, ring, group_size=group_size)
                 _workspaces[key] = workspace
             self.workspace = _workspaces[key]
             if topk is not None and topk not in self.workspace.prepared_topk:
