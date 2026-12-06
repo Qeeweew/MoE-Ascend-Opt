@@ -16,7 +16,7 @@ def reference_route_split(topk_ids, slot_table, valid_tokens, capacity):
     vt = m if valid_tokens is None else max(0, min(m, int(valid_tokens)))
     miss_ids = torch.full((m, k), -1, dtype=torch.int32)
     hist_delta = torch.zeros(e_cnt + 2, dtype=torch.int64)
-    slot_lists = [[] for _ in range(capacity)]
+    exp_lists = [[] for _ in range(e_cnt)]
     for tok in range(vt):
         for j in range(k):
             e = int(topk_ids[tok, j].item())
@@ -24,7 +24,7 @@ def reference_route_split(topk_ids, slot_table, valid_tokens, capacity):
                 hist_delta[e] += 1
                 s = int(slot_table[e].item()) if capacity > 0 else -1
                 if 0 <= s < capacity:
-                    slot_lists[s].append((tok, tok * k + j))
+                    exp_lists[e].append((tok, tok * k + j))
                 else:
                     miss_ids[tok, j] = e
     meta = torch.zeros(4 * (capacity + 1), dtype=torch.int32)
@@ -33,9 +33,10 @@ def reference_route_split(topk_ids, slot_table, valid_tokens, capacity):
     hit_route_idx = []
     active = 0
     offset = 0
-    for s in range(capacity):
-        rows = slot_lists[s]
+    for e in range(e_cnt):
+        rows = exp_lists[e]
         if rows:
+            s = int(slot_table[e].item())
             base = 4 * (1 + active)
             meta[base + 0] = s
             meta[base + 1] = offset

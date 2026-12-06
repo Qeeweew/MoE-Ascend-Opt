@@ -116,21 +116,21 @@ MODEL_SUITES: Dict[str, ModelSuiteSpec] = {
         spec_algorithm="NEXTN",
         spec_max_steps=3,
         spec_draft_tokens=4,
-        mem_fraction_static=0.72,
-        default_cache_slots=6144,
+        mem_fraction_static=0.84,
+        default_cache_slots=12288,
     ),
     "dsv41": ModelSuiteSpec(
         suite_id="dsv41",
         model_path="/mnt/models/DeepSeek-V4.1-Flash-1017-quarot-int4-g32",
         reasoning_parser="deepseek-v41",
         tool_call_parser="deepseekv41",
-        context_length=262144,
+        context_length=1048576,
         max_total_tokens=163840,
         chunked_prefill_size=32768,
         spec_algorithm="DSPARK",
         spec_max_steps=5,
         spec_draft_tokens=6,
-        mem_fraction_static=0.72,
+        mem_fraction_static=0.84,
         default_cache_slots=1536,
     ),
 }
@@ -186,13 +186,25 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
             "hetero_moe",
         ]
     else:
+        common_args.extend(
+            [
+                "--device", "npu",
+                "--dtype", "bfloat16",
+                "--kv-cache-dtype", "bfloat16",
+                "--page-size", "128",
+                "--attention-backend", "dsv4",
+                "--mm-attention-backend", "ascend_attn",
+                "--image-processor-backend", "pil",
+                "--enable-decoder-swa-bounded-replay",
+                "--enable-encoder-swa-bounded-replay",
+                "--watchdog-timeout", "1800",
+            ]
+        )
         spec_fixed_args = [
             "--speculative-algorithm",
             "DSPARK",
-            "--speculative-num-steps",
+            "--speculative-dspark-block-size",
             str(spec.spec_max_steps),
-            "--speculative-num-draft-tokens",
-            str(spec.spec_draft_tokens),
         ]
         spec_adaptive_args = list(spec_fixed_args)
 
@@ -203,7 +215,22 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
         "NANOVLLM_TP_SIZE": "4",
         "NANOVLLM_TP_THREADS_PER_NODE": "20",
         "SGLANG_QUAROT_G32_DENSE_W8A16": "1",
+        "SGLANG_QUAROT_G32_MTP_W8A16": "1",
     }
+    if suite_id == "dsv41":
+        offload_env.update(
+            {
+                "ASCEND_DEVICE_ID": "0",
+                "SGLANG_DSV41_910B": "1",
+                "TASK_QUEUE_ENABLE": "0",
+                "SGLANG_ENABLE_WAR_BARRIER": "1",
+                "OMP_NUM_THREADS": "8",
+                "OPENBLAS_NUM_THREADS": "1",
+                "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True,per_process_memory_fraction:0.94",
+                "SGLANG_RAGGED_VERIFY_MODE": "static",
+                "SGLANG_DSPARK_USE_GREEDY_DRAFT": "1",
+            }
+        )
 
     offload_base_args = [
         "--enable-moe-offload",
@@ -246,6 +273,7 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
                     "cost_aware",
                     "--moe-prefill-warmstart",
                 ]
+                + (["--moe-keep-dspark-on-npu"] if suite_id == "dsv41" else [])
                 + spec_fixed_args,
                 "env": dict(offload_env),
             },
@@ -261,6 +289,7 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
                     "cost_aware",
                     "--moe-prefill-warmstart",
                 ]
+                + (["--moe-keep-dspark-on-npu"] if suite_id == "dsv41" else [])
                 + spec_adaptive_args,
                 "env": {
                     **offload_env,
