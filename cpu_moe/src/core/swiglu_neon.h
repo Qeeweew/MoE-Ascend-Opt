@@ -1,4 +1,5 @@
 #pragma once
+#include "moe_types.h"
 #include <arm_neon.h>
 
 namespace cpu_moe {
@@ -29,7 +30,7 @@ inline float32x4_t exp_negative(float32x4_t x) {
 
 inline float32x4_t clipped_swiglu(float32x4_t a, float32x4_t b, float limit) {
     const auto one = vdupq_n_f32(1);
-    if (limit > 0) {
+    if (limit > 0.f && finite_float(limit)) {
         a = vminq_f32(a, vdupq_n_f32(limit));
         b = vmaxq_f32(vminq_f32(b, vdupq_n_f32(limit)), vdupq_n_f32(-limit));
     }

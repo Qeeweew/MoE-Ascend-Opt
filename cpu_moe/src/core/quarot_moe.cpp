@@ -26,6 +26,8 @@ struct Workspace {
     std::vector<Block> blocks;
     std::vector<GateRange> gate_ranges;
     cpu_moe::RoutePlan plan;
+    std::vector<uint8_t> token_seen;
+    std::vector<int> active_tokens;
     std::vector<int8_t> input, hidden, packed;
     std::vector<float> input_scale, hidden_scale, rotated;
 };
@@ -47,9 +49,10 @@ struct MoE::Impl {
         const int max_depth = INT32_MAX / (127 * 128);
         if (config.experts <= 0 || config.tp_size <= 0 || config.threads_per_node < 0 ||
             config.hidden <= 0 || config.hidden % 64 || config.hidden > max_depth ||
-            config.intermediate <= 0 || config.intermediate % 256 || config.intermediate > max_depth ||
-            !cpu_moe::finite_float(config.swiglu_limit) || config.swiglu_limit <= 0)
-            throw std::invalid_argument("invalid H32 G32 MoE dimensions, workers or clip");
+            config.intermediate <= 0 || config.intermediate % 64 || config.intermediate > max_depth ||
+            cpu_moe::nan_float(config.swiglu_limit) ||
+            (config.gate_up_interleaved && config.intermediate % 256 != 0))
+            throw std::invalid_argument("invalid H32 G32 MoE dimensions, workers, layout or clip");
         auto shards = cpu_moe::make_shards(config);
         for (int j = 0; j < config.tp_size; ++j) {
             // Both GEMMs own output rows. Each channel unit has a single owner.
@@ -90,6 +93,7 @@ void MoE::load_expert(int id, const uint8_t* w1, const uint8_t* s1,
     std::vector<std::optional<Expert>> staged(impl_->nodes.size());
     cpu_moe::on_nodes(impl_->nodes, [&](size_t n, const Impl::Node& node) {
         const int h = config().hidden, i = config().intermediate;
+        const bool interleaved = config().gate_up_interleaved;
         auto& expert = staged[n].emplace(Expert{Matrix(node.width, h), Matrix(node.width, h),
                                                 Matrix(node.down_width, i)});
         std::vector<std::exception_ptr> errors(node.threads);
@@ -101,8 +105,8 @@ void MoE::load_expert(int id, const uint8_t* w1, const uint8_t* s1,
                     for (int p = panels * tid / node.threads; p < panels * (tid + 1) / node.threads; ++p)
                         pack_panel(matrix, p, offset + p * 8, permute, codes, scales);
                 };
-                pack(expert.gate, node.offset, true, w1, s1);
-                pack(expert.up, node.offset, true, w3, s3);
+                pack(expert.gate, node.offset, interleaved, w1, s1);
+                pack(expert.up, node.offset, interleaved, w3, s3);
                 pack(expert.down, node.down_begin, false, w2, s2);
             } catch (...) { errors[tid] = std::current_exception(); }
         });
@@ -129,10 +133,11 @@ void MoE::copy_expert_packed_npu(int e, uint8_t* out, size_t bytes) const {
     const int h = config().hidden, i = config().intermediate;
     const auto sizes = packed_layout();
     if (e < 0 || e >= config().experts || !impl_->nodes.front().experts[e] || !out ||
-        bytes != size_t(std::accumulate(sizes.begin(), sizes.end(), int64_t(0))) || h % 256)
+        bytes != size_t(std::accumulate(sizes.begin(), sizes.end(), int64_t(0))) ||
+        h % 64 || i % 64)
         throw std::invalid_argument("invalid G32 NPU export expert, geometry or destination");
 
-    CubeExport staging(h, i, out);
+    CubeExport staging(h, i, out, config().gate_up_interleaved);
     for (const auto& node : impl_->nodes) {
         const auto& expert = *node.experts[e];
         staging.add_shard(expert.gate, expert.up, expert.down);
@@ -156,6 +161,14 @@ cpu_moe::MoeStats MoE::forward(int m, int topk, const float* x, const int32_t* i
                   [&](int e) { return impl_->nodes.front().experts[e].has_value(); });
     cpu_moe::MoeStats stats;
     stats.active_experts = ws.plan.active.size();
+    stats.nodes = impl_->nodes.size();
+    for (const auto& n : impl_->nodes) stats.active_threads += n.threads;
+    if (ws.plan.active.empty()) {
+        if (m) std::fill_n(output, size_t(m) * h, 0.f);
+        stats.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        return stats;
+    }
+
     auto& blocks = ws.blocks;
     auto& gate_ranges = ws.gate_ranges;
     blocks.clear();
@@ -170,20 +183,31 @@ cpu_moe::MoeStats MoE::forward(int m, int topk, const float* x, const int32_t* i
             has_packed_rows |= count >= 8;
             r += count;
         }
-        // Keep each pair of 32-channel gate/up panels in the worker's L2
+        // Keep each pair of 32-channel gate/up panels in the worker L2
         // while advancing over row blocks of the same expert.
         constexpr size_t blocks_per_job = 8;
         for (size_t b = first_block; b < blocks.size(); b += blocks_per_job)
             gate_ranges.push_back({b, std::min(b + blocks_per_job, blocks.size())});
         for (const auto& n : impl_->nodes) stats.streamed_weight_bytes += n.experts[group.expert]->bytes();
     }
+
+    ws.token_seen.assign(m, 0);
+    ws.active_tokens.clear();
+    for (int token : ws.plan.tokens) {
+        if (!ws.token_seen[token]) {
+            ws.token_seen[token] = 1;
+            ws.active_tokens.push_back(token);
+        }
+    }
+
     ws.input.resize(size_t(m) * h);
     ws.input_scale.resize(m);
     ws.hidden.resize(ws.plan.tokens.size() * i);
     ws.hidden_scale.resize(ws.plan.tokens.size());
-    ws.rotated.resize(std::max(size_t(m) * h, ws.plan.tokens.size() * i));
-    impl_->on_rows(m, [&](size_t r) {
-        float* rotated = ws.rotated.data() + r * h;
+    ws.rotated.resize(std::max(ws.active_tokens.size() * h, ws.plan.tokens.size() * i));
+    impl_->on_rows(ws.active_tokens.size(), [&](size_t idx) {
+        const size_t r = ws.active_tokens[idx];
+        float* rotated = ws.rotated.data() + idx * h;
         for (int j = 0; j < h; j += 32) hadamard32(x + r * h + j, rotated + j);
         ws.input_scale[r] = quantize_row(rotated, h, ws.input.data() + r * h);
     });
@@ -199,6 +223,10 @@ cpu_moe::MoeStats MoE::forward(int m, int topk, const float* x, const int32_t* i
             pack_rows(h, block.count, rows, ws.packed.data() + block.first * h);
         });
     }
+
+    const float limit = (cpu_moe::finite_float(config().swiglu_limit) && config().swiglu_limit > 0.f)
+                            ? config().swiglu_limit
+                            : 0.f;
 
     cpu_moe::on_nodes(impl_->nodes, [&](size_t, const Impl::Node& node) {
         const int tiles = node.width / tile;
@@ -230,7 +258,7 @@ cpu_moe::MoeStats MoE::forward(int m, int topk, const float* x, const int32_t* i
                         for (int j = 0; j < tile; j += 4) {
                             auto a = cpu_moe::bf16_round(vld1q_f32(row + j));
                             auto b = cpu_moe::bf16_round(vld1q_f32(up + r * tile + j));
-                            vst1q_f32(row + j, cpu_moe::bf16_round(cpu_moe::clipped_swiglu(a, b, config().swiglu_limit)));
+                            vst1q_f32(row + j, cpu_moe::bf16_round(cpu_moe::clipped_swiglu(a, b, limit)));
                         }
                         hadamard32(row, ws.rotated.data() + (block.first + r) * i + node.offset + col);
                     }
@@ -286,8 +314,6 @@ cpu_moe::MoeStats MoE::forward(int m, int topk, const float* x, const int32_t* i
         });
     });
     stats.routes = ws.plan.tokens.size();
-    stats.nodes = impl_->nodes.size();
-    for (const auto& n : impl_->nodes) stats.active_threads += n.threads;
     stats.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     return stats;
 }
