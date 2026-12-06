@@ -9,7 +9,7 @@
 namespace g32_cache {
 
 inline constexpr int32_t kMaxExperts = 512;
-inline constexpr int32_t kMaxCapacity = 512;
+inline constexpr int32_t kMaxCapacity = 65536;
 inline constexpr int32_t kMaxTopK = 16;
 inline constexpr int32_t kMaxSlots = 8192; // M * K <= 8192
 
@@ -27,9 +27,9 @@ inline constexpr uint32_t kSplitRouteIdxOff = kSplitOrderOff + kMaxSlots * 4;   
 inline constexpr uint32_t kSplitHitSlotOff = kSplitRouteIdxOff + kMaxSlots * 4;      // 16384 B
 inline constexpr uint32_t kSplitSlotTableOff = kSplitHitSlotOff + kMaxSlots * 2;     //  2048 B
 inline constexpr uint32_t kSplitSlotCntOff = kSplitSlotTableOff + kMaxExperts * 4;   //  2048 B
-inline constexpr uint32_t kSplitSlotCurOff = kSplitSlotCntOff + kMaxCapacity * 4;    //  2048 B
-inline constexpr uint32_t kSplitMetaOff = kSplitSlotCurOff + kMaxCapacity * 4;       // 153600
-inline constexpr uint32_t kSplitMetaCapInts = ((kMetaWords * (kMaxCapacity + 1) + 63) / 64) * 64;
+inline constexpr uint32_t kSplitSlotCurOff = kSplitSlotCntOff + kMaxExperts * 4;    //  2048 B
+inline constexpr uint32_t kSplitMetaOff = kSplitSlotCurOff + kMaxExperts * 4;       // 153600
+inline constexpr uint32_t kSplitMetaCapInts = ((kMetaWords * (kMaxExperts + 1) + 63) / 64) * 64;
 inline constexpr uint32_t kSplitHistOff = kSplitMetaOff + kSplitMetaCapInts * 4;     // 162048
 inline constexpr uint32_t kSplitHistCapBytes = (((kMaxExperts + 2) * 8 + 255) / 256) * 256;
 inline constexpr uint32_t kSplitValidTokOff = kSplitHistOff + kSplitHistCapBytes;    // 166400

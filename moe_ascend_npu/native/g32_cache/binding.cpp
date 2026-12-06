@@ -28,7 +28,10 @@ void g32_cache_route_split(const at::Tensor &topk_ids, const at::Tensor &slot_ta
                       " E=", e, " capacity=", capacity);
     if (valid_tokens_buf)
         check(*valid_tokens_buf, at::kInt, device, {1});
-    check(hit_meta, at::kInt, device, {g32_cache::kMetaWords * (capacity + 1)});
+    check(hit_meta, at::kInt, device);
+    TORCH_CHECK_VALUE(
+        hit_meta.dim() == 1 && hit_meta.numel() >= g32_cache::kMetaWords * (std::min(e, capacity) + 1),
+        "hit_meta must be 1D int32 with at least 4*(min(E, capacity)+1) elements");
     check(hit_order, at::kInt, device, {total_slots});
     check(hit_route_idx, at::kInt, device, {total_slots});
     check(miss_ids, at::kInt, device, {m, k});
