@@ -256,21 +256,7 @@ class CPUOffloadMethod(FusedMoEMethodBase):
         self.bridge = CPUBridge(self.handle)
         layer.dispatcher = CPUDispatcher()
         if self.role == "target":
-            try:
-                from sglang.srt.speculative.hetero_moe_telemetry import report_cache_metrics
-
-                init_hit = 0.0
-                if self.cache_config is not None and self.cache_config.enabled and self.e > 0:
-                    init_hit = min(0.85, float(getattr(self.cache_config, "active_slots", 0)) / float(max(1, self.e * 40)))
-                report_cache_metrics(
-                    hit_rate=init_hit,
-                    active_experts_mean=float(self.topk or 0),
-                    offload_enabled=True,
-                    num_experts=int(self.e),
-                    top_k=int(self.topk or 0),
-                )
-            except Exception:
-                pass
+            self._needs_initial_telemetry = True
         if self.layer_id is None:
             self.layer_id = getattr(layer, "layer_id", None)
         if self.layer_id is None:
@@ -310,6 +296,26 @@ class CPUOffloadMethod(FusedMoEMethodBase):
                     self.bridge,
                     limit=self.limit,
                 )
+
+        if getattr(self, "_needs_initial_telemetry", False):
+            self._needs_initial_telemetry = False
+            try:
+                from sglang.srt.speculative.hetero_moe_telemetry import report_cache_metrics
+
+                init_hit = 0.0
+                if self.cache_pool is not None and self.e > 0:
+                    init_hit = min(0.85, float(self.cache_pool.active_slots) / float(max(1, self.e * 40)))
+                elif self.cache_config is not None and self.cache_config.enabled and self.e > 0:
+                    init_hit = min(0.85, float(getattr(self.cache_config, "active_slots", 0)) / float(max(1, self.e * 40)))
+                report_cache_metrics(
+                    hit_rate=init_hit,
+                    active_experts_mean=float(self.topk or 0),
+                    offload_enabled=True,
+                    num_experts=int(self.e),
+                    top_k=int(self.topk or 0),
+                )
+            except Exception:
+                pass
 
         if os.environ.get("MOE_CPU_OFFLOAD_NPU_PREFILL", "0") == "1":
             from moe_ascend_npu.offload.prefill import StreamedMoE

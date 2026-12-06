@@ -144,11 +144,17 @@ def _install_cli_args():
             choices=["auto", "mxfp4", "quarot_g32"],
             default="auto",
         )
+        def _parse_cache_slots(val: str) -> int | str:
+            text = str(val).strip().lower()
+            if text == "auto":
+                return "auto"
+            return int(text)
+
         parser.add_argument(
             "--moe-cache-slots",
-            type=int,
+            type=_parse_cache_slots,
             default=None,
-            help="Active NPU expert cache slots K (overrides MOE_CACHE_SLOTS)",
+            help="Active NPU expert cache slots K or 'auto' (overrides MOE_CACHE_SLOTS)",
         )
         parser.add_argument(
             "--moe-cache-gb",

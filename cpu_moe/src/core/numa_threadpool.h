@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -33,10 +34,71 @@ namespace nanovllm {
 
 namespace detail {
 
+inline int64_t read_env_int64(const char* name, int64_t def) {
+    const char* s = std::getenv(name);
+    if (!s || !*s) return def;
+    errno = 0;
+    char* end = nullptr;
+    long long v = std::strtoll(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') return def;
+    return (int64_t)v;
+}
+
+inline void cpu_pause() noexcept {
+#if defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+    asm volatile("pause" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
+
+inline uint64_t read_timer_ticks() noexcept {
+#if defined(__aarch64__)
+    uint64_t v;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#else
+    return static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+#endif
+}
+
+inline uint64_t spin_budget_ticks() noexcept {
+    static const uint64_t ticks = []() -> uint64_t {
+        int64_t us = read_env_int64("NANOVLLM_SPIN_US", 100);
+        if (us <= 0) return 0;
+#if defined(__aarch64__)
+        uint64_t freq = 0;
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        if (freq == 0) return 0;
+        return (static_cast<uint64_t>(us) * freq) / 1000000ULL;
+#else
+        return static_cast<uint64_t>(us) * 1000ULL;
+#endif
+    }();
+    return ticks;
+}
+
 // -------------------------
-// Futex Helper for Linux
+// Futex Helper for Linux (with adaptive short spin before kernel sleep)
 // -------------------------
 namespace FutexImpl {
+    template <class T>
+    inline bool spin_until_changed(std::atomic<T>& atom, T expected, uint64_t budget) noexcept {
+        if (atom.load(std::memory_order_acquire) != expected) return true;
+        if (budget == 0) return false;
+        const uint64_t start = read_timer_ticks();
+        for (;;) {
+            for (int k = 0; k < 64; ++k) {
+                cpu_pause();
+                if (atom.load(std::memory_order_acquire) != expected) return true;
+            }
+            if (read_timer_ticks() - start >= budget) return false;
+        }
+    }
+
     inline void wait(std::atomic<uint32_t>& atom, uint32_t expected) {
         while (atom.load(std::memory_order_acquire) == expected) {
             syscall(SYS_futex, &atom, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
@@ -49,10 +111,23 @@ namespace FutexImpl {
         }
     }
 
+    // Dekker-synchronized spin-then-futex wait: producer only calls notify when sleeping > 0.
+    template <class T>
+    inline void wait_adaptive(std::atomic<T>& atom, T expected, std::atomic<int>& sleeping) noexcept {
+        if (spin_until_changed(atom, expected, spin_budget_ticks())) return;
+        while (atom.load(std::memory_order_acquire) == expected) {
+            sleeping.fetch_add(1, std::memory_order_seq_cst);
+            if (atom.load(std::memory_order_seq_cst) == expected) {
+                syscall(SYS_futex, &atom, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
+            }
+            sleeping.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+
     inline void notify_one(std::atomic<uint32_t>& atom) {
         syscall(SYS_futex, &atom, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
     }
-    
+
     inline void notify_one(std::atomic<int>& atom) {
         syscall(SYS_futex, &atom, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
     }
@@ -75,16 +150,6 @@ inline void bind_this_thread_to_node(int node) {
     (void)pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
 }
 
-inline int64_t read_env_int64(const char* name, int64_t def) {
-    const char* s = std::getenv(name);
-    if (!s || !*s) return def;
-    errno = 0;
-    char* end = nullptr;
-    long long v = std::strtoll(s, &end, 10);
-    if (errno != 0 || end == s || *end != '\0') return def;
-    return (int64_t)v;
-}
-
 } // namespace detail
 
 // -------------------------
@@ -92,64 +157,54 @@ inline int64_t read_env_int64(const char* name, int64_t def) {
 // -------------------------
 class NumaThreadPool {
 public:
-    // Unified execution mode: all modes are mutually exclusive
     enum class ExecutionMode {
         StaticBlock,  // Static block scheduling (parallel_for)
         Dynamic,      // Dynamic scheduling (parallel_for with grain)
         PerThread     // Direct thread-id based execution (execute_per_thread)
     };
 
-    // 定义缓存行大小，通常为64字节
     static constexpr size_t CACHE_LINE_SIZE = 64;
 
-    // 核心控制块：分配在目标 NUMA 节点上
     struct alignas(CACHE_LINE_SIZE) ControlBlock {
-        // 使用 alignas 强制每个热点变量独占 Cache Line，避免 False Sharing
-
-        // 1. Worker 等待的信号
+        // 1. Worker wakeup generation + Dekker sleeping count
         alignas(CACHE_LINE_SIZE) std::atomic<uint32_t> gen_{0};
+        alignas(CACHE_LINE_SIZE) std::atomic<int> sleeping_{0};
 
-        // 2. 主线程等待的计数器
+        // 2. Caller completion counter + Dekker waiter sleeping flag
         alignas(CACHE_LINE_SIZE) std::atomic<int> remaining_{0};
+        alignas(CACHE_LINE_SIZE) std::atomic<int> waiter_sleeping_{0};
 
-        // Worker startup barrier.  The first dispatch must not advance gen_
-        // until every worker has captured its initial generation; otherwise a
-        // late-starting worker can mistake the first job generation for its
-        // baseline and sleep forever while remaining_ never reaches zero.
+        // Startup barrier
         alignas(CACHE_LINE_SIZE) std::atomic<int> ready_{0};
 
-        // 3. 动态调度时的任务游标 (Worker 间高频竞争)
+        // 3. Dynamic work cursor
         alignas(CACHE_LINE_SIZE) std::atomic<int64_t> next_{0};
 
-        // 4. 停止信号
+        // 4. Stop signal
         alignas(CACHE_LINE_SIZE) std::atomic<bool> stop_{false};
 
-        // 5. 任务参数 (主要是读，竞争少，但也隔离一下)
-        alignas(CACHE_LINE_SIZE) std::function<void(int64_t)> job_fn_;
+        // 5. Raw zero-allocation function pointers (caller stack lifetime)
+        alignas(CACHE_LINE_SIZE) void (*raw_range_fn_)(void*, int64_t) = nullptr;
+        void (*raw_per_thread_fn_)(void*, int) = nullptr;
+        void* raw_ctx_ = nullptr;
         int64_t begin_ = 0;
         int64_t end_ = 0;
         int64_t grain_ = 0;
         ExecutionMode mode_ = ExecutionMode::StaticBlock;
+        int active_threads_ = 0;
 
-        // 6. Per-thread execution function
-        alignas(CACHE_LINE_SIZE) std::function<void(int)> job_fn_per_thread_;
-        int active_threads_ = 0;  // Number of threads participating in execute_per_thread
-
-        // 7. Barrier support
+        // 6. Barrier support
         alignas(CACHE_LINE_SIZE) std::atomic<uint32_t> barrier_phase_{0};
         alignas(CACHE_LINE_SIZE) std::atomic<int> barrier_count_{0};
+        alignas(CACHE_LINE_SIZE) std::atomic<int> barrier_sleeping_{0};
     };
 
     NumaThreadPool(int node, int num_threads)
         : node_(node), num_threads_(std::max(1, num_threads)) {
-        
-        // 关键修改：在目标 NUMA 节点上分配控制块内存
-        // 这样 Worker 线程访问这些原子变量时，是访问的本地内存 (Local Access)
         void* raw_mem = numa_alloc_onnode(sizeof(ControlBlock), node_);
         if (!raw_mem) {
             throw std::runtime_error("Failed to allocate memory on NUMA node " + std::to_string(node_));
         }
-        // 使用 Placement New 初始化对象
         cb_ = new (raw_mem) ControlBlock();
 
         workers_.reserve((size_t)num_threads_);
@@ -164,15 +219,14 @@ public:
     }
 
     ~NumaThreadPool() {
-        cb_->stop_.store(true, std::memory_order_release);
-        cb_->gen_.fetch_add(1, std::memory_order_release);
+        cb_->stop_.store(true, std::memory_order_seq_cst);
+        cb_->gen_.fetch_add(1, std::memory_order_seq_cst);
         detail::FutexImpl::notify_all(cb_->gen_);
-        
+
         for (auto& t : workers_) {
             if (t.joinable()) t.join();
         }
 
-        // 手动析构并释放 NUMA 内存
         cb_->~ControlBlock();
         numa_free(cb_, sizeof(ControlBlock));
     }
@@ -201,55 +255,52 @@ public:
         if (num_threads <= 0 || num_threads > num_threads_) {
             throw std::runtime_error("Invalid num_threads: " + std::to_string(num_threads));
         }
+        using Fn = std::remove_reference_t<F>;
+        Fn* fn_ptr = &fn;
+        auto trampoline = [](void* ctx, int tid) {
+            (*static_cast<Fn*>(ctx))(tid);
+        };
 
-        std::function<void(int)> fwrap = std::forward<F>(fn);
+        std::lock_guard<std::mutex> lk(mu_dispatch_);
 
-        {
-            std::lock_guard<std::mutex> lk(mu_dispatch_);
+        cb_->raw_per_thread_fn_ = trampoline;
+        cb_->raw_ctx_ = static_cast<void*>(fn_ptr);
+        cb_->active_threads_ = num_threads;
+        cb_->mode_ = ExecutionMode::PerThread;
+        cb_->barrier_phase_.store(0, std::memory_order_relaxed);
+        cb_->barrier_count_.store(0, std::memory_order_relaxed);
+        cb_->barrier_sleeping_.store(0, std::memory_order_relaxed);
+        cb_->remaining_.store(num_threads_, std::memory_order_release);
 
-            cb_->job_fn_per_thread_ = std::move(fwrap);
-            cb_->active_threads_ = num_threads;
-            cb_->mode_ = ExecutionMode::PerThread;
-            cb_->barrier_phase_.store(0, std::memory_order_release);
-            cb_->barrier_count_.store(0, std::memory_order_release);
-
-            // All threads participate in the completion notification
-            cb_->remaining_.store(num_threads_, std::memory_order_release);
-
-            cb_->gen_.fetch_add(1, std::memory_order_release);
+        cb_->gen_.fetch_add(1, std::memory_order_seq_cst);
+        if (cb_->sleeping_.load(std::memory_order_seq_cst) > 0) {
             detail::FutexImpl::notify_all(cb_->gen_);
-
-            int rem;
-            while ((rem = cb_->remaining_.load(std::memory_order_acquire)) > 0) {
-                detail::FutexImpl::wait(cb_->remaining_, rem);
-            }
-
-            // Reset mode back to StaticBlock for subsequent calls
-            cb_->mode_ = ExecutionMode::StaticBlock;
         }
+
+        int rem;
+        while ((rem = cb_->remaining_.load(std::memory_order_acquire)) > 0) {
+            detail::FutexImpl::wait_adaptive(cb_->remaining_, rem, cb_->waiter_sleeping_);
+        }
+
+        cb_->mode_ = ExecutionMode::StaticBlock;
     }
 
-    // Simple barrier for synchronization within execute_per_thread
     void barrier() {
         int tid = tls_tid_;
-        if (tid < 0) return;  // Not a worker thread
-
-        // Check if this thread should participate in barrier
+        if (tid < 0) return;
         if (tid >= cb_->active_threads_) return;
 
         uint32_t expected_phase = cb_->barrier_phase_.load(std::memory_order_acquire);
         int count = cb_->barrier_count_.fetch_add(1, std::memory_order_acq_rel) + 1;
 
         if (count == cb_->active_threads_) {
-            // Last thread resets the counter and advances phase
             cb_->barrier_count_.store(0, std::memory_order_release);
-            cb_->barrier_phase_.fetch_add(1, std::memory_order_release);
-            detail::FutexImpl::notify_all(cb_->barrier_phase_);
-        } else {
-            // Wait for phase to change
-            while (cb_->barrier_phase_.load(std::memory_order_acquire) == expected_phase) {
-                detail::FutexImpl::wait(cb_->barrier_phase_, expected_phase);
+            cb_->barrier_phase_.fetch_add(1, std::memory_order_seq_cst);
+            if (cb_->barrier_sleeping_.load(std::memory_order_seq_cst) > 0) {
+                detail::FutexImpl::notify_all(cb_->barrier_phase_);
             }
+        } else {
+            detail::FutexImpl::wait_adaptive(cb_->barrier_phase_, expected_phase, cb_->barrier_sleeping_);
         }
     }
 
@@ -283,29 +334,31 @@ private:
             return;
         }
 
-        std::function<void(int64_t)> fwrap = std::forward<F>(fn);
+        using Fn = std::remove_reference_t<F>;
+        Fn* fn_ptr = &fn;
+        auto trampoline = [](void* ctx, int64_t idx) {
+            (*static_cast<Fn*>(ctx))(idx);
+        };
 
-        {
-            // 此锁保护的是任务分发逻辑，只需简单的互斥
-            std::lock_guard<std::mutex> lk(mu_dispatch_);
+        std::lock_guard<std::mutex> lk(mu_dispatch_);
 
-            // 写入位于目标 NUMA 节点的控制块
-            cb_->job_fn_ = std::move(fwrap);
-            cb_->begin_ = begin;
-            cb_->end_ = end;
-            cb_->grain_ = (mode == ExecutionMode::Dynamic ? std::max<int64_t>(1, grain) : 0);
-            cb_->next_.store(begin, std::memory_order_relaxed);
-            cb_->mode_ = mode;
+        cb_->raw_range_fn_ = trampoline;
+        cb_->raw_ctx_ = static_cast<void*>(fn_ptr);
+        cb_->begin_ = begin;
+        cb_->end_ = end;
+        cb_->grain_ = (mode == ExecutionMode::Dynamic ? std::max<int64_t>(1, grain) : 0);
+        cb_->next_.store(begin, std::memory_order_relaxed);
+        cb_->mode_ = mode;
+        cb_->remaining_.store(num_threads_, std::memory_order_release);
 
-            cb_->remaining_.store(num_threads_, std::memory_order_release);
-
-            cb_->gen_.fetch_add(1, std::memory_order_release);
+        cb_->gen_.fetch_add(1, std::memory_order_seq_cst);
+        if (cb_->sleeping_.load(std::memory_order_seq_cst) > 0) {
             detail::FutexImpl::notify_all(cb_->gen_);
+        }
 
-            int rem;
-            while ((rem = cb_->remaining_.load(std::memory_order_acquire)) > 0) {
-                detail::FutexImpl::wait(cb_->remaining_, rem);
-            }
+        int rem;
+        while ((rem = cb_->remaining_.load(std::memory_order_acquire)) > 0) {
+            detail::FutexImpl::wait_adaptive(cb_->remaining_, rem, cb_->waiter_sleeping_);
         }
     }
 
@@ -321,38 +374,33 @@ private:
         }
 
         while (true) {
-            detail::FutexImpl::wait(cb_->gen_, my_gen);
-            
+            detail::FutexImpl::wait_adaptive(cb_->gen_, my_gen, cb_->sleeping_);
+
             if (cb_->stop_.load(std::memory_order_acquire)) return;
 
             uint32_t current_gen = cb_->gen_.load(std::memory_order_acquire);
             if (current_gen == my_gen) continue;
             my_gen = current_gen;
 
-            // 拷贝参数到本地栈
-            auto fn_local = cb_->job_fn_;
-            int64_t begin = cb_->begin_;
-            int64_t end = cb_->end_;
-            int64_t grain = cb_->grain_;
-            ExecutionMode mode = cb_->mode_;
+            const ExecutionMode mode = cb_->mode_;
 
-            // Special handling for PerThread mode: only active threads participate
             if (mode == ExecutionMode::PerThread) {
                 if (tid < cb_->active_threads_) {
-                    // This thread is active, execute the function
-                    auto fn_per_thread_local = cb_->job_fn_per_thread_;
-                    fn_per_thread_local(tid);
-                    if (cb_->remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                        detail::FutexImpl::notify_one(cb_->remaining_);
-                    }
-                } else {
-                    // This thread is not active, skip execution but decrement remaining
-                    if (cb_->remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    cb_->raw_per_thread_fn_(cb_->raw_ctx_, tid);
+                }
+                if (cb_->remaining_.fetch_sub(1, std::memory_order_seq_cst) == 1) {
+                    if (cb_->waiter_sleeping_.load(std::memory_order_seq_cst) > 0) {
                         detail::FutexImpl::notify_one(cb_->remaining_);
                     }
                 }
                 continue;
             }
+
+            auto fn_local = cb_->raw_range_fn_;
+            void* ctx_local = cb_->raw_ctx_;
+            int64_t begin = cb_->begin_;
+            int64_t end = cb_->end_;
+            int64_t grain = cb_->grain_;
 
             if (mode == ExecutionMode::StaticBlock) {
                 const int T = num_threads_;
@@ -360,19 +408,20 @@ private:
                 const int64_t chunk = (n + T - 1) / T;
                 const int64_t s = begin + (int64_t)tid * chunk;
                 const int64_t e = std::min(end, s + chunk);
-                for (int64_t i = s; i < e; ++i) fn_local(i);
-            } else {  // ExecutionMode::Dynamic
+                for (int64_t i = s; i < e; ++i) fn_local(ctx_local, i);
+            } else {
                 while (true) {
-                    // 访问位于本地 NUMA 内存的原子变量，即使高频争抢也比跨节点快得多
                     int64_t s = cb_->next_.fetch_add(grain, std::memory_order_relaxed);
                     if (s >= end) break;
                     int64_t e = std::min(end, s + grain);
-                    for (int64_t i = s; i < e; ++i) fn_local(i);
+                    for (int64_t i = s; i < e; ++i) fn_local(ctx_local, i);
                 }
             }
 
-            if (cb_->remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                detail::FutexImpl::notify_one(cb_->remaining_);
+            if (cb_->remaining_.fetch_sub(1, std::memory_order_seq_cst) == 1) {
+                if (cb_->waiter_sleeping_.load(std::memory_order_seq_cst) > 0) {
+                    detail::FutexImpl::notify_one(cb_->remaining_);
+                }
             }
         }
     }
@@ -381,9 +430,8 @@ private:
     int node_;
     int num_threads_;
     std::vector<std::thread> workers_;
-    std::mutex mu_dispatch_; // 本地锁，无需放到远端
+    std::mutex mu_dispatch_;
 
-    // 指向远端（或本地）NUMA 内存的指针
     ControlBlock* cb_ = nullptr;
 
     static inline thread_local NumaThreadPool* tls_pool_ = nullptr;
@@ -395,17 +443,19 @@ private:
 // -------------------------
 class NumaLauncher {
 public:
-    using Job = std::function<void()>;
+    struct RawJob {
+        void (*fn)(void*) = nullptr;
+        void* ctx = nullptr;
+    };
     static constexpr size_t CACHE_LINE_SIZE = 64;
 
-    // 同样将 Launcher 的热点同步变量放在目标节点
     struct alignas(CACHE_LINE_SIZE) LaunchState {
         alignas(CACHE_LINE_SIZE) std::atomic<uint32_t> signal_{0};
+        alignas(CACHE_LINE_SIZE) std::atomic<int> sleeping_{0};
         alignas(CACHE_LINE_SIZE) std::atomic<bool> stop_{false};
     };
 
     explicit NumaLauncher(int node) : node_(node) {
-        // 在目标节点分配同步状态
         void* raw = numa_alloc_onnode(sizeof(LaunchState), node_);
         if (!raw) throw std::runtime_error("NumaLauncher alloc failed");
         state_ = new (raw) LaunchState();
@@ -414,10 +464,10 @@ public:
     }
 
     ~NumaLauncher() {
-        state_->stop_.store(true, std::memory_order_release);
-        state_->signal_.fetch_add(1, std::memory_order_release);
+        state_->stop_.store(true, std::memory_order_seq_cst);
+        state_->signal_.fetch_add(1, std::memory_order_seq_cst);
         detail::FutexImpl::notify_one(state_->signal_);
-        
+
         if (th_.joinable()) th_.join();
 
         state_->~LaunchState();
@@ -426,20 +476,29 @@ public:
 
     int node() const { return node_; }
 
+    void submit_raw(void (*fn)(void*), void* ctx) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            q_.push_back({fn, ctx});
+        }
+        state_->signal_.fetch_add(1, std::memory_order_seq_cst);
+        if (state_->sleeping_.load(std::memory_order_seq_cst) > 0) {
+            detail::FutexImpl::notify_one(state_->signal_);
+        }
+    }
+
     template <class F>
     auto submit(F&& f) -> std::future<std::invoke_result_t<F>> {
         using R = std::invoke_result_t<F>;
-        auto task_ptr = std::make_shared<std::packaged_task<R()>>(std::forward<F>(f));
+        auto* task_ptr = new std::packaged_task<R()>(std::forward<F>(f));
         auto fut = task_ptr->get_future();
-        {
-            // 锁保护队列，队列在内存中可能不在本地，但这不可避免
-            // 因为这是 Producer-Consumer 模型
-            std::lock_guard<std::mutex> lk(mu_);
-            q_.emplace_back([task_ptr]() { (*task_ptr)(); });
-        }
-        // 通知信号位于消费者所在的 NUMA 节点
-        state_->signal_.fetch_add(1, std::memory_order_release);
-        detail::FutexImpl::notify_one(state_->signal_);
+        submit_raw(
+            [](void* p) {
+                auto* t = static_cast<std::packaged_task<R()>*>(p);
+                (*t)();
+                delete t;
+            },
+            task_ptr);
         return fut;
     }
 
@@ -450,13 +509,13 @@ private:
         uint32_t last_signal = state_->signal_.load(std::memory_order_acquire);
 
         while (true) {
-            Job job;
+            RawJob job{};
             bool has_job = false;
 
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (!q_.empty()) {
-                    job = std::move(q_.front());
+                    job = q_.front();
                     q_.pop_front();
                     has_job = true;
                 } else if (state_->stop_.load(std::memory_order_acquire)) {
@@ -465,9 +524,9 @@ private:
             }
 
             if (has_job) {
-                job();
+                job.fn(job.ctx);
             } else {
-                detail::FutexImpl::wait(state_->signal_, last_signal);
+                detail::FutexImpl::wait_adaptive(state_->signal_, last_signal, state_->sleeping_);
                 last_signal = state_->signal_.load(std::memory_order_acquire);
             }
         }
@@ -476,7 +535,7 @@ private:
 private:
     int node_;
     std::mutex mu_;
-    std::deque<Job> q_;
+    std::deque<RawJob> q_;
     std::thread th_;
 
     LaunchState* state_ = nullptr;
@@ -514,7 +573,7 @@ private:
     static int threads_per_node_from_env(int node) {
         const int cpus = NumaThreadPool::cpu_count_in_node(node);
         int64_t v = detail::read_env_int64("NANOVLLM_TP_THREADS_PER_NODE", 0);
-        if (v <= 0) return cpus;
+        if (v <= 0) return cpus > 4 ? cpus - 4 : cpus;
         if (v > cpus) v = cpus;
         return (int)v;
     }

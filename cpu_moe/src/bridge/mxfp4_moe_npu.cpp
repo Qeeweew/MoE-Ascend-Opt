@@ -1,5 +1,6 @@
 #include "mxfp4_moe_torch.h"
 #include "quarot_moe_torch.h"
+#include "numa_threadpool.h"
 #include <torch/library.h>
 
 #ifdef WITH_NPU
@@ -7,8 +8,10 @@
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <arm_neon.h>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -27,15 +30,58 @@ struct Pinned {
     }
 };
 
+inline void fp32_to_bf16_rne(const float* src, uint16_t* dst, size_t n) noexcept {
+    const uint32x4_t ones = vdupq_n_u32(1);
+    const uint32x4_t bias_base = vdupq_n_u32(0x7FFFu);
+    const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
+    const uint32x4_t mant_mask = vdupq_n_u32(0x007FFFFFu);
+    const uint32x4_t nan_qbit = vdupq_n_u32(0x00400000u);
+    size_t j = 0;
+    for (; j + 4 <= n; j += 4) {
+        uint32x4_t u = vreinterpretq_u32_f32(vld1q_f32(src + j));
+        uint32x4_t lsb = vandq_u32(vshrq_n_u32(u, 16), ones);
+        uint32x4_t rounded = vaddq_u32(u, vaddq_u32(bias_base, lsb));
+        uint32x4_t is_nan = vandq_u32(
+            vceqq_u32(vandq_u32(u, exp_mask), exp_mask),
+            vtstq_u32(u, mant_mask));
+        uint32x4_t fixed = vbslq_u32(is_nan, vorrq_u32(u, nan_qbit), rounded);
+        vst1_u16(dst + j, vshrn_n_u32(fixed, 16));
+    }
+    for (; j < n; ++j) {
+        uint32_t u;
+        std::memcpy(&u, src + j, 4);
+        if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0)
+            dst[j] = uint16_t((u | 0x00400000u) >> 16);
+        else
+            dst[j] = uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    }
+}
+
+inline void fp32_to_fp16(const float* src, uint16_t* dst, size_t n) noexcept {
+    size_t j = 0;
+    for (; j + 4 <= n; j += 4) {
+        float16x4_t v = vcvt_f16_f32(vld1q_f32(src + j));
+        vst1_u16(dst + j, vreinterpret_u16_f16(v));
+    }
+    for (; j < n; ++j) {
+        float tmp[4] = {src[j], 0.f, 0.f, 0.f};
+        uint16_t out[4];
+        vst1_u16(out, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(tmp))));
+        dst[j] = out[0];
+    }
+}
+
 struct MXFP4MoEContext : torch::CustomClassHolder {
     c10::intrusive_ptr<RoutedMoEHandle> handle;
-    Pinned input, ids, weights, output;
+    Pinned input, ids, weights, output, output_narrow;
     std::vector<float> input_float;
     int m, h, topk;
     at::ScalarType dtype;
     std::mutex mutex;
     std::condition_variable ready;
-    bool in_flight = false, done = false;
+    bool in_flight = false;
+    std::atomic<int> state{0};           // 0=idle, 1=running, 2=done
+    std::atomic<int> waiter_sleeping{0}; // Dekker flag guarded by mutex on join slow path
     // Monotonic host timestamps, for checking overlap without device/host
     // clock calibration. Read only after synchronizing the owning stream.
     int64_t submit_ns = 0, compute_start_ns = 0, compute_end_ns = 0, join_ns = 0;
@@ -56,6 +102,9 @@ struct MXFP4MoEContext : torch::CustomClassHolder {
         input.allocate(size_t(m) * h * (dtype_code == 2 ? 4 : 2));
         ids.allocate(size_t(m) * topk * 4); weights.allocate(size_t(m) * topk * 4);
         output.allocate(size_t(m) * h * 4);
+        if (dtype != at::kFloat) {
+            output_narrow.allocate(size_t(m) * h * 2);
+        }
         input_float.resize(size_t(m) * h);
     }
 };
@@ -65,9 +114,24 @@ int64_t now_ns() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// Opt-in measurements of the real callback path, including Graph replay.
-// One CSV per process; no device synchronization or input copies are added.
-// elapsed_ms is measured by the engine before logging and excludes transport.
+bool all_routes_masked(const MXFP4MoEContext& ctx) noexcept {
+    const auto* ids = static_cast<const int32_t*>(ctx.ids.data);
+    const size_t n = size_t(ctx.m) * size_t(ctx.topk);
+    for (size_t j = 0; j < n; ++j) {
+        if (ids[j] != -1) return false;
+    }
+    return true;
+}
+
+void zero_outputs(MXFP4MoEContext& ctx) noexcept {
+    const size_t elems = size_t(ctx.m) * size_t(ctx.h);
+    if (!elems) return;
+    std::memset(ctx.output.data, 0, elems * 4);
+    if (ctx.output_narrow.data) {
+        std::memset(ctx.output_narrow.data, 0, elems * 2);
+    }
+}
+
 class CallbackProfile {
     std::mutex mutex;
     std::FILE* file = nullptr;
@@ -90,8 +154,6 @@ public:
                      static_cast<void*>(ctx.handle.get()), ctx.m, ctx.topk,
                      stats.active_experts, stats.routes, stats.streamed_weight_bytes,
                      stats.elapsed_ms, stats.nodes, stats.active_threads);
-        // Opt-in diagnostics only, outside engine timing. Count actual route
-        // multiplicity rather than inferring it from the number of unique IDs.
         std::vector<int> counts(ctx.handle->config().experts);
         const auto* ids = static_cast<const int32_t*>(ctx.ids.data);
         for (size_t j = 0; j < size_t(ctx.m) * ctx.topk; ++j)
@@ -107,6 +169,16 @@ public:
 void compute_callback(void* pointer) noexcept {
     auto& ctx = *static_cast<MXFP4MoEContext*>(pointer);
     try {
+        static CallbackProfile profile;
+        if (all_routes_masked(ctx)) {
+            const int64_t begin = profile.enabled() ? now_ns() : 0;
+            zero_outputs(ctx);
+            if (profile.enabled()) {
+                mxfp4::MoeStats empty_stats{};
+                profile.record(ctx, begin, now_ns(), empty_stats);
+            }
+            return;
+        }
         const float* input;
         if (ctx.dtype == at::kFloat) input = static_cast<const float*>(ctx.input.data);
         else {
@@ -119,10 +191,19 @@ void compute_callback(void* pointer) noexcept {
             }
             input = ctx.input_float.data();
         }
-        static CallbackProfile profile;
         const int64_t begin = profile.enabled() ? now_ns() : 0;
         const auto stats = ctx.handle->run(ctx.m, ctx.topk, input, static_cast<const int32_t*>(ctx.ids.data),
-                                                      static_cast<const float*>(ctx.weights.data), static_cast<float*>(ctx.output.data));
+                                           static_cast<const float*>(ctx.weights.data), static_cast<float*>(ctx.output.data));
+        if (ctx.output_narrow.data) {
+            const size_t elems = size_t(ctx.m) * size_t(ctx.h);
+            if (ctx.dtype == at::kBFloat16) {
+                fp32_to_bf16_rne(static_cast<const float*>(ctx.output.data),
+                                 static_cast<uint16_t*>(ctx.output_narrow.data), elems);
+            } else if (ctx.dtype == at::kHalf) {
+                fp32_to_fp16(static_cast<const float*>(ctx.output.data),
+                             static_cast<uint16_t*>(ctx.output_narrow.data), elems);
+            }
+        }
         if (profile.enabled()) profile.record(ctx, begin, now_ns(), stats);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "MXFP4 MoE callback failed: %s\n", e.what());
@@ -130,35 +211,47 @@ void compute_callback(void* pointer) noexcept {
     }
 }
 
-// A coordinator must not occupy a NUMA compute worker: engine->forward waits
-// for those workers. One process-wide coordinator also preserves ordering
-// between layers sharing the CPU pools and avoids one thread per Graph shape.
 class Executor {
     std::mutex mutex;
     std::condition_variable ready;
     std::deque<MXFP4MoEContext*> jobs;
+    std::atomic<uint64_t> pending_count{0};
+    std::atomic<int> sleeping{0};
     bool stop = false;
     std::thread worker;
     void run() {
         for (;;) {
-            MXFP4MoEContext* ctx;
+            MXFP4MoEContext* ctx = nullptr;
+            const uint64_t budget = nanovllm::detail::spin_budget_ticks();
+            if (budget > 0 && pending_count.load(std::memory_order_acquire) == 0) {
+                const uint64_t t0 = nanovllm::detail::read_timer_ticks();
+                while (pending_count.load(std::memory_order_acquire) == 0) {
+                    for (int k = 0; k < 64; ++k) {
+                        nanovllm::detail::cpu_pause();
+                        if (pending_count.load(std::memory_order_acquire) != 0) break;
+                    }
+                    if (nanovllm::detail::read_timer_ticks() - t0 >= budget) break;
+                }
+            }
             {
                 std::unique_lock<std::mutex> lock(mutex);
-                ready.wait(lock, [&] { return stop || !jobs.empty(); });
+                if (!stop && jobs.empty()) {
+                    sleeping.fetch_add(1, std::memory_order_seq_cst);
+                    ready.wait(lock, [&] { return stop || !jobs.empty(); });
+                    sleeping.fetch_sub(1, std::memory_order_relaxed);
+                }
                 if (stop && jobs.empty()) return;
                 ctx = jobs.front(); jobs.pop_front();
+                pending_count.fetch_sub(1, std::memory_order_relaxed);
             }
-            {
-                std::lock_guard<std::mutex> lock(ctx->mutex);
-                ctx->compute_start_ns = now_ns();
-            }
+            ctx->compute_start_ns = now_ns();
             compute_callback(ctx);
-            {
+            ctx->compute_end_ns = now_ns();
+            ctx->state.store(2, std::memory_order_seq_cst);
+            if (ctx->waiter_sleeping.load(std::memory_order_seq_cst) > 0) {
                 std::lock_guard<std::mutex> lock(ctx->mutex);
-                ctx->compute_end_ns = now_ns();
-                ctx->done = true;
+                ctx->ready.notify_one();
             }
-            ctx->ready.notify_one();
         }
     }
     Executor() : worker(&Executor::run, this) {}
@@ -166,34 +259,68 @@ public:
     static Executor& instance() { static Executor value; return value; }
     ~Executor() {
         { std::lock_guard<std::mutex> lock(mutex); stop = true; }
+        pending_count.fetch_add(1, std::memory_order_seq_cst);
         ready.notify_one();
         worker.join();
     }
     void submit(MXFP4MoEContext* ctx) {
-        { std::lock_guard<std::mutex> lock(mutex); jobs.push_back(ctx); }
-        ready.notify_one();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            jobs.push_back(ctx);
+            pending_count.fetch_add(1, std::memory_order_seq_cst);
+        }
+        if (sleeping.load(std::memory_order_seq_cst) > 0) {
+            ready.notify_one();
+        }
     }
 };
 
 void start_callback(void* pointer) noexcept {
     auto* ctx = static_cast<MXFP4MoEContext*>(pointer);
-    {
-        std::lock_guard<std::mutex> lock(ctx->mutex);
-        if (ctx->in_flight) std::terminate();
-        ctx->in_flight = true; ctx->done = false;
-        ctx->submit_ns = now_ns();
-        ctx->compute_start_ns = ctx->compute_end_ns = ctx->join_ns = 0;
+    const int64_t t_sub = now_ns();
+    if (ctx->in_flight) std::terminate();
+    ctx->in_flight = true;
+    ctx->submit_ns = t_sub;
+    ctx->compute_start_ns = ctx->compute_end_ns = ctx->join_ns = 0;
+
+    // Fast-path 100% cache hit: zero miss experts -> zero pinned outputs right on the
+    // callback thread without waking Executor or entering QuaRotG32MoE.
+    if (all_routes_masked(*ctx)) {
+        zero_outputs(*ctx);
+        ctx->compute_start_ns = t_sub;
+        ctx->compute_end_ns = now_ns();
+        ctx->state.store(2, std::memory_order_release);
+        return;
     }
+    ctx->state.store(1, std::memory_order_release);
     Executor::instance().submit(ctx);
 }
 
 void join_callback(void* pointer) noexcept {
     auto* ctx = static_cast<MXFP4MoEContext*>(pointer);
-    std::unique_lock<std::mutex> lock(ctx->mutex);
-    ctx->join_ns = now_ns();
+    const int64_t t_join = now_ns();
     if (!ctx->in_flight) std::terminate();
-    ctx->ready.wait(lock, [&] { return ctx->done; });
+
+    const uint64_t budget = nanovllm::detail::spin_budget_ticks();
+    if (ctx->state.load(std::memory_order_acquire) != 2 && budget > 0) {
+        const uint64_t t0 = nanovllm::detail::read_timer_ticks();
+        while (ctx->state.load(std::memory_order_acquire) != 2) {
+            for (int k = 0; k < 64; ++k) {
+                nanovllm::detail::cpu_pause();
+                if (ctx->state.load(std::memory_order_acquire) == 2) break;
+            }
+            if (nanovllm::detail::read_timer_ticks() - t0 >= budget) break;
+        }
+    }
+    if (ctx->state.load(std::memory_order_acquire) != 2) {
+        std::unique_lock<std::mutex> lock(ctx->mutex);
+        ctx->waiter_sleeping.fetch_add(1, std::memory_order_seq_cst);
+        ctx->ready.wait(lock, [&] { return ctx->state.load(std::memory_order_acquire) == 2; });
+        ctx->waiter_sleeping.fetch_sub(1, std::memory_order_relaxed);
+    }
+    ctx->join_ns = t_join;
     ctx->in_flight = false;
+    ctx->state.store(0, std::memory_order_relaxed);
 }
 
 void check_input(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& weights,
@@ -218,12 +345,15 @@ void copy_input(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& we
 }
 
 void copy_output(at::Tensor& out, const c10::intrusive_ptr<MXFP4MoEContext>& ctx) {
+    const bool narrow_ok = (ctx->output_narrow.data != nullptr) && (out.scalar_type() == ctx->dtype);
     TORCH_CHECK(out.device().type() == c10::DeviceType::PrivateUse1 && out.is_contiguous() &&
-                out.scalar_type() == at::kFloat && out.dim() == 2 && out.size(0) == ctx->m && out.size(1) == ctx->h,
-                "MXFP4 NPU output must be contiguous FP32 [M,H]");
+                (out.scalar_type() == at::kFloat || narrow_ok) &&
+                out.dim() == 2 && out.size(0) == ctx->m && out.size(1) == ctx->h,
+                "MXFP4 NPU output must be contiguous FP32 or context dtype [M,H]");
     if (!ctx->m) return;
     const auto stream = c10_npu::getCurrentNPUStream(out.get_device()).stream();
-    TORCH_CHECK(aclrtMemcpyAsync(out.mutable_data_ptr(), out.nbytes(), ctx->output.data, ctx->output.size,
+    const Pinned& src = (out.scalar_type() == at::kFloat) ? ctx->output : ctx->output_narrow;
+    TORCH_CHECK(aclrtMemcpyAsync(out.mutable_data_ptr(), out.nbytes(), src.data, src.size,
                                 ACL_MEMCPY_HOST_TO_DEVICE, stream) == ACL_SUCCESS, "MXFP4 H2D copy failed");
 }
 
@@ -247,7 +377,9 @@ void forward_start(const at::Tensor& x, const at::Tensor& ids, const at::Tensor&
     copy_input(x, ids, weights, ctx);
     if (!ctx->m) return;
     const auto stream = c10_npu::getCurrentNPUStream(x.get_device()).stream();
-    TORCH_CHECK(aclrtLaunchCallback(start_callback, ctx.get(), ACL_CALLBACK_BLOCK, stream) == ACL_SUCCESS, "MXFP4 async start launch failed");
+    // Ascend CANN NPUGraph capture requires ACL_CALLBACK_BLOCK on stream callbacks.
+    const auto block_type = ACL_CALLBACK_BLOCK;
+    TORCH_CHECK(aclrtLaunchCallback(start_callback, ctx.get(), block_type, stream) == ACL_SUCCESS, "MXFP4 async start launch failed");
 }
 
 void forward_wait(at::Tensor& out, const c10::intrusive_ptr<MXFP4MoEContext>& ctx) {
