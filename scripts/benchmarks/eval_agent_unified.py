@@ -249,6 +249,29 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
                 "env": {"SGLANG_ADAPTIVE_SPEC_POLICY": "hetero_moe"},
             }
         )
+        bf16_common = [
+            "/mnt/models/Qwen4-35B-A3B" if a == spec.model_path else a
+            for a in common_args
+        ]
+        cases.append(
+            {
+                "name": "qwen4_35b_bf16_tp4_full_npu",
+                "module": "sglang.launch_server",
+                "args": bf16_common + ["--tp", "4"],
+                "env": {},
+            }
+        )
+        cases.append(
+            {
+                "name": "qwen4_35b_pure_cpu_4numa_fixed_spec",
+                "module": "moe_ascend_npu.serve",
+                "args": common_args
+                + offload_base_args
+                + ["--moe-cache-slots", "0", "--moe-cache-policy", "off"]
+                + spec_fixed_args,
+                "env": {**offload_env, "NANOVLLM_TP_SIZE": "4"},
+            }
+        )
 
     host_mapped_env = {
         "SGLANG_QUAROT_G32_HOST_MAPPED_VRAM": "1",
@@ -297,7 +320,14 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
                 + offload_base_args
                 + ["--moe-cache-slots", "0", "--moe-cache-policy", "off"]
                 + spec_fixed_args,
-                "env": dict(offload_env),
+                "env": {
+                    **offload_env,
+                    **(
+                        {"SGLANG_DSPARK_HETERO_CANDIDATE_STEPS": str(spec.spec_max_steps)}
+                        if spec.spec_algorithm == "DSPARK"
+                        else {}
+                    ),
+                },
             },
             {
                 "name": f"{suite_id}_cache{spec.default_cache_slots}_warmstart_fixed_spec",
@@ -313,7 +343,14 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
                 ]
                 + (["--moe-keep-dspark-on-npu"] if suite_id == "dsv41" else [])
                 + spec_fixed_args,
-                "env": dict(offload_env),
+                "env": {
+                    **offload_env,
+                    **(
+                        {"SGLANG_DSPARK_HETERO_CANDIDATE_STEPS": str(spec.spec_max_steps)}
+                        if spec.spec_algorithm == "DSPARK"
+                        else {}
+                    ),
+                },
             },
             {
                 "name": f"{suite_id}_4pillar_cache{spec.default_cache_slots}_adaptive",
@@ -790,9 +827,10 @@ def grade_tool_calls(
             parsed_calls.append((name, None))
 
     total_emitted = len(parsed_calls)
-    json_valid_rate = (
-        (json_valid_count / float(total_emitted)) if total_emitted > 0 else 1.0
-    )
+    if total_emitted > 0:
+        json_valid_rate = json_valid_count / float(total_emitted)
+    else:
+        json_valid_rate = 1.0 if expected.get("expect_no_tool_call") else 0.0
 
     # Case 1: Abstention (irrelevance) — model must NOT call any tool.
     if expected.get("expect_no_tool_call"):
@@ -929,9 +967,16 @@ def _normalize_int_answer(raw: str) -> Optional[str]:
     return str(int(m.group(0)))
 
 
-def _extract_python_code(text: str) -> str:
+def _extract_python_code(text: str, function_name: Optional[str] = None) -> str:
     blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
     if blocks:
+        if function_name:
+            fn_pat = re.compile(rf"^\s*def\s+{re.escape(function_name)}\b", flags=re.MULTILINE)
+            matching = [b.strip() for b in blocks if fn_pat.search(b)]
+            if matching:
+                return matching[-1]
+            # Fallback: concatenate all fenced blocks in case helper & def were split
+            return "\n\n".join(b.strip() for b in blocks)
         return blocks[-1].strip()
     return text.strip()
 
@@ -950,7 +995,7 @@ def _run_python_unit_tests(
         "if not callable(_fn):\n"
         "    print(json.dumps({'passed': 0, 'total': 0, 'error': 'function_not_found'}))\n"
         "    sys.exit(0)\n"
-        f"_tests = {json.dumps(list(tests))}\n"
+        f"_tests = json.loads({json.dumps(list(tests))!r})\n"
         "_passed = 0\n"
         "_err = None\n"
         "for _t in _tests:\n"
@@ -1028,10 +1073,14 @@ def grade_reasoning(
             "exact_pass": extracted is not None and extracted == target,
         }
     if exp_type == "python_unit_tests":
-        code = _extract_python_code(content_text if content_text.strip() else combined)
+        fn_name = str(expected["function_name"])
+        code = _extract_python_code(
+            content_text if content_text.strip() else combined,
+            function_name=fn_name,
+        )
         return _run_python_unit_tests(
             code,
-            function_name=str(expected["function_name"]),
+            function_name=fn_name,
             tests=expected["tests"],
         )
     return {"exact_pass": False, "error": f"unknown_expected_type:{exp_type}"}
@@ -1195,9 +1244,37 @@ def evaluate_tracks_against_url(
     max_samples_per_track: Optional[int] = None,
     chat_template_kwargs: Optional[Dict[str, Any]] = None,
     on_progress: Optional[Any] = None,
+    warmup_prefill_tokens: int = 0,
+    longctx_max_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Run requested Agent evaluation tracks against a live OpenAI-compatible server."""
     results_by_track: Dict[str, Any] = {}
+
+    if warmup_prefill_tokens > 0 and any(t in ("long_context", "coding_agent") for t in tracks):
+        # One-shot untimed prefill warmup to eliminate first-request JIT/allocator/page-table noise.
+        flush_server_cache(base_url)
+        filler_unit = "Warmup token sequence for streaming prefill kernel compilation and memory pool initialization. "
+        approx_reps = max(16, warmup_prefill_tokens // 14)
+        warmup_text = filler_unit * approx_reps
+        if tokenizer is not None:
+            try:
+                toks = tokenizer.encode(warmup_text, add_special_tokens=False)
+                if len(toks) > warmup_prefill_tokens:
+                    warmup_text = tokenizer.decode(toks[:warmup_prefill_tokens], skip_special_tokens=True)
+            except Exception:
+                pass
+        try:
+            _ = stream_chat_completion(
+                base_url,
+                model=model_name,
+                messages=[{"role": "user", "content": warmup_text + "\nReply with OK."}],
+                max_tokens=16,
+                temperature=0.0,
+                chat_template_kwargs=chat_template_kwargs,
+            )
+        except Exception:
+            pass
+        flush_server_cache(base_url)
 
     for track in tracks:
         raw_records = load_dataset_track(dataset_dir, TRACK_FILES[track])
@@ -1217,7 +1294,7 @@ def evaluate_tracks_against_url(
                     base_url,
                     model=model_name,
                     messages=hydrated["messages"],
-                    max_tokens=int(hydrated.get("max_tokens", 512)),
+                    max_tokens=int(longctx_max_tokens or hydrated.get("max_tokens", 512)),
                     temperature=0.0,
                     chat_template_kwargs=chat_template_kwargs,
                 )
@@ -1385,14 +1462,34 @@ def summarize_track(track: str, samples: Sequence[Dict[str, Any]]) -> Dict[str, 
         all_turns = [t for s in samples for t in s.get("turns", [])]
         all_m = [t["metrics"] for t in all_turns]
         all_g = [t["grade"] for t in all_turns]
+        clean_tok = 0
+        clean_sec = 0.0
+        buffered_turns = 0
+        for t in all_turns:
+            m = t["metrics"]
+            g = t["grade"]
+            ct = int(m.get("completion_tokens") or 0)
+            ds = float(m.get("decode_s") or 0.0)
+            rt = int(m.get("reasoning_tokens") or 0)
+            sse = int(m.get("sse_events") or 0)
+            emitted = int(g.get("total_emitted_calls") or 0)
+            is_buffered = (rt <= 1 and sse <= 6 and emitted > 0) or (ds <= 0.05) or (ct < 8)
+            if is_buffered:
+                buffered_turns += 1
+            else:
+                clean_tok += max(1, ct - 1)
+                clean_sec += ds
+        clean_weighted_tps = round(clean_tok / clean_sec, 4) if clean_sec > 0 else None
         return {
             "num_trajectories": len(samples),
             "num_turns": len(all_turns),
+            "buffered_tool_turns": buffered_turns,
             "turn1_cold_ttft_s_mean": _mean_or_none([m["ttft_s"] for m in t1_metrics]),
             "turn1_cold_prefill_tok_s_mean": _mean_or_none([m["prefill_tok_s"] for m in t1_metrics]),
             "radix_incremental_ttft_s_mean": _mean_or_none([m["ttft_s"] for m in inc_metrics]),
             "radix_cached_tokens_mean": _mean_or_none([m["cached_tokens"] for m in inc_metrics]),
             "decode_tok_s_mean": _mean_or_none([m["decode_tok_s"] for m in all_m]),
+            "decode_tok_s_weighted_clean": clean_weighted_tps,
             "reasoning_tpot_ms_mean": _mean_or_none([m["reasoning_tpot_ms"] for m in all_m]),
             "answer_tpot_ms_mean": _mean_or_none([m["answer_tpot_ms"] for m in all_m]),
             "tool_json_parse_valid_rate": _mean_or_none([g["json_parse_valid_rate"] for g in all_g]),
@@ -1494,6 +1591,8 @@ def run_managed_case(
     max_samples_per_track: Optional[int],
     chat_template_kwargs: Optional[Dict[str, Any]],
     on_case_update: Any,
+    warmup_prefill_tokens: int = 0,
+    longctx_max_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"{case['name']}.server.log"
@@ -1558,6 +1657,8 @@ def run_managed_case(
                 max_samples_per_track=max_samples_per_track,
                 chat_template_kwargs=chat_template_kwargs,
                 on_progress=_progress,
+                warmup_prefill_tokens=warmup_prefill_tokens,
+                longctx_max_tokens=longctx_max_tokens,
             )
             case_record["tracks"] = tracks_res
             case_record["adaptive_trace_overall"] = parse_adaptive_spec_trace(trace_path)
@@ -1664,6 +1765,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=None,
         help="Optional JSON dict passed as chat_template_kwargs to /v1/chat/completions.",
     )
+    parser.add_argument(
+        "--warmup-prefill-tokens",
+        type=int,
+        default=0,
+        help="Untimed prefill warmup prompt length (e.g. 32768) followed by /flush_cache before long_context/coding_agent.",
+    )
+    parser.add_argument(
+        "--longctx-max-tokens",
+        type=int,
+        default=None,
+        help="Optional max_tokens override for long_context track (e.g. 1024 to avoid <think> truncation).",
+    )
     return parser.parse_args(argv)
 
 
@@ -1725,6 +1838,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_samples_per_track=args.max_samples_per_track,
             chat_template_kwargs=ct_kwargs,
             on_progress=_prog,
+            warmup_prefill_tokens=args.warmup_prefill_tokens,
+            longctx_max_tokens=args.longctx_max_tokens,
         )
         rec["tracks"] = tracks_res
         rec["adaptive_trace_overall"] = parse_adaptive_spec_trace(args.trace_path)
@@ -1753,6 +1868,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_samples_per_track=args.max_samples_per_track,
             chat_template_kwargs=ct_kwargs,
             on_case_update=_upsert_case,
+            warmup_prefill_tokens=args.warmup_prefill_tokens,
+            longctx_max_tokens=args.longctx_max_tokens,
         )
     return 0
 

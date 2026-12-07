@@ -23,7 +23,7 @@ public:
 private:
     struct SourceTile {
         const uint8_t* codes;
-        const uint8_t* factors;
+        const int8_t* factors;
         const float* units;
     };
     struct Projection {

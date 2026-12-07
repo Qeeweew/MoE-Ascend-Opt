@@ -91,6 +91,31 @@ def _extract_moe_format(obj) -> str | None:
     return None
 
 
+def extract_mid_hadamard(hf_config=None, quant_config=None) -> int:
+    """Read ``quarot_g32_mid_hadamard`` (32 or 128, default 32) from model or quant config."""
+    text = getattr(hf_config, "text_config", hf_config) if hf_config is not None else None
+    containers = (
+        quant_config,
+        text,
+        hf_config,
+        getattr(text, "quantization_config", None) if text is not None else None,
+        getattr(hf_config, "quantization_config", None) if hf_config is not None else None,
+    )
+    for key in ("quarot_g32_mid_hadamard", "mid_hadamard"):
+        for obj in containers:
+            if obj is None:
+                continue
+            val = obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+            if val is not None:
+                mh = int(val)
+                if mh not in (32, 128):
+                    raise ValueError(
+                        f"unsupported quarot_g32_mid_hadamard={mh}; expected 32 or 128"
+                    )
+                return mh
+    return 32
+
+
 def is_qwen4_g32_checkpoint(hf_config=None, quant_config=None) -> bool:
     """Return True when the model is Qwen4 with a ``quarot_h32_int4_g32_v1`` expert checkpoint."""
     if quant_config is not None:

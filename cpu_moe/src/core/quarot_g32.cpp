@@ -12,26 +12,31 @@
 namespace quarot_g32 {
 
 Matrix::Matrix(int n, int k) : rows(n), depth(k),
-    codes(size_t(n) * (k / 2)), factors(size_t(n) * (k / 64)), units(n) {}
+    codes(size_t(n) * (k / 2)), factors(size_t(n) * (k / 32)), units(n) {}
 
 void pack_panel(Matrix& dest, int panel, int source_row, bool interleaved,
                 const uint8_t* weights, const uint8_t* metadata) {
     const int k = dest.depth;
     const int groups = k / 32;
     auto* w = dest.codes.data() + size_t(panel) * 8 * (k / 2);
-    auto* t = dest.factors.data() + size_t(panel) * 8 * (k / 64);
+    auto* t = dest.factors.data() + size_t(panel) * 8 * groups;
     for (int col = 0; col < 8; ++col) {
         int row = source_row + col;
         if (interleaved) row = row / 256 * 256 + row % 32 * 8 + row % 256 / 32;
         const auto* data = weights + size_t(row) * (k / 2);
-        const auto* meta = metadata + size_t(row) * (k / 64 + 4);
+        const auto* meta = metadata + size_t(row) * (groups + 4);
         uint32_t unit_bits;
-        std::memcpy(&unit_bits, meta + k / 64, sizeof(unit_bits));
-        if (unit_bits == 0 || unit_bits >= 0x7f800000u)
-            throw std::invalid_argument("G32 row unit must be finite and positive");
+        std::memcpy(&unit_bits, meta + groups, sizeof(unit_bits));
+        const uint32_t abs_bits = unit_bits & 0x7fffffffu;
+        if (abs_bits == 0u || abs_bits >= 0x7f800000u)
+            throw std::invalid_argument("G32 row unit must be finite and nonzero");
         std::memcpy(&dest.units[panel * 8 + col], &unit_bits, sizeof(unit_bits));
-        for (int pair = 0; pair < groups / 2; ++pair)
-            t[pair * 8 + col] = meta[pair] ^ 0x88; // signed(t-9) -> unsigned(t-1)
+        for (int g = 0; g < groups; ++g) {
+            const int8_t factor = static_cast<int8_t>(meta[g]);
+            if (factor < -15 || factor > 16)
+                throw std::invalid_argument("G32 group factor must be in [-15, 16]");
+            t[g * 8 + col] = factor;
+        }
         for (int g = 0; g < groups; ++g) {
             const auto* group = data + g * 16;
             for (int j = 0; j < 8; ++j) {
@@ -69,6 +74,29 @@ void hadamard32(const float* input, float* output) {
         auto a = vuzp1_f32(sum, diff), b = vuzp2_f32(sum, diff);
         auto pair = vzip_f32(vadd_f32(a, b), vsub_f32(a, b));
         vst1q_f32(output + 4 * j, vcombine_f32(pair.val[0], pair.val[1]));
+    }
+}
+
+void hadamard128_outer(float* row, int width) {
+    for (int base = 0; base < width; base += 128) {
+        float* b0 = row + base;
+        float* b1 = row + base + 32;
+        float* b2 = row + base + 64;
+        float* b3 = row + base + 96;
+        for (int j = 0; j < 32; j += 4) {
+            auto v0 = vld1q_f32(b0 + j);
+            auto v1 = vld1q_f32(b1 + j);
+            auto v2 = vld1q_f32(b2 + j);
+            auto v3 = vld1q_f32(b3 + j);
+            auto u0 = vaddq_f32(v0, v1);
+            auto u1 = vsubq_f32(v0, v1);
+            auto u2 = vaddq_f32(v2, v3);
+            auto u3 = vsubq_f32(v2, v3);
+            vst1q_f32(b0 + j, vaddq_f32(u0, u2));
+            vst1q_f32(b1 + j, vaddq_f32(u1, u3));
+            vst1q_f32(b2 + j, vsubq_f32(u0, u2));
+            vst1q_f32(b3 + j, vsubq_f32(u1, u3));
+        }
     }
 }
 
@@ -111,22 +139,20 @@ void panels(const Matrix& w, int column, int columns, const int8_t* const* codes
         const int8_t* x0 = codes[0];
         const float sc0 = scales[0];
         const int8x16_t mask_hi = vdupq_n_s8(-16);
-        const uint8x8_t mask15 = vdup_n_u8(15);
-        const uint8x8_t ones8 = vdup_n_u8(1);
         for (int col = column; col < column + columns; col += 8) {
             const uint8_t* packed = w.codes.data() + size_t(col) * (depth / 2);
-            const uint8_t* factors = w.factors.data() + size_t(col) * (depth / 64);
+            const int8_t* factors = w.factors.data() + size_t(col) * groups;
             int32x4_t acc0 = vdupq_n_s32(0);
             int32x4_t acc1 = vdupq_n_s32(0);
             for (int g = 0; g < groups; g += 2) {
-                auto pair = vld1_u8(factors + g * 4);
+                auto f16 = vld1q_s8(factors + g * 8);
                 __builtin_prefetch(packed + pf_dist);
                 __builtin_prefetch(packed + pf_dist + 64);
                 __builtin_prefetch(packed + pf_dist + 128);
                 __builtin_prefetch(packed + pf_dist + 192);
-                __builtin_prefetch(factors + g * 4 + 64);
-                auto t_lo = vmovl_u8(vadd_u8(vand_u8(pair, mask15), ones8));
-                auto t_hi = vmovl_u8(vadd_u8(vshr_n_u8(pair, 4), ones8));
+                __builtin_prefetch(factors + g * 8 + 128);
+                auto t_lo = vmovl_s8(vget_low_s8(f16));
+                auto t_hi = vmovl_high_s8(f16);
                 for (int half = 0; half < 2; ++half) {
                     const int8_t* row = x0 + (g + half) * 32;
                     int8x16_t a = vld1q_s8(row);
@@ -148,9 +174,9 @@ void panels(const Matrix& w, int column, int columns, const int8_t* const* codes
                     step(96, std::integral_constant<int, 3>{});
                     auto t16 = half ? t_hi : t_lo;
                     acc0 = vmlal_s16(acc0, vshrn_n_s32(vaddq_s32(lo0, hi0), 4),
-                                     vreinterpret_s16_u16(vget_low_u16(t16)));
+                                     vget_low_s16(t16));
                     acc1 = vmlal_s16(acc1, vshrn_n_s32(vaddq_s32(lo1, hi1), 4),
-                                     vreinterpret_s16_u16(vget_high_u16(t16)));
+                                     vget_high_s16(t16));
                     packed += 128;
                 }
             }
@@ -163,15 +189,17 @@ void panels(const Matrix& w, int column, int columns, const int8_t* const* codes
     }
     for (int col = column; col < column + columns; col += 8) {
         const uint8_t* packed = w.codes.data() + size_t(col) * (depth / 2);
-        const uint8_t* factors = w.factors.data() + size_t(col) * (depth / 64);
+        const int8_t* factors = w.factors.data() + size_t(col) * groups;
         int32x4_t accum[2][Rows]{};
         for (int g = 0; g < groups; g += 2) {
-            auto pair = vld1_u8(factors + g * 4);
+            auto f16 = vld1q_s8(factors + g * 8);
             __builtin_prefetch(packed + pf_dist);
             __builtin_prefetch(packed + pf_dist + 64);
             __builtin_prefetch(packed + pf_dist + 128);
             __builtin_prefetch(packed + pf_dist + 192);
-            __builtin_prefetch(factors + g * 4 + 64);
+            __builtin_prefetch(factors + g * 8 + 128);
+            auto t_lo = vmovl_s8(vget_low_s8(f16));
+            auto t_hi = vmovl_high_s8(f16);
             for (int half = 0; half < 2; ++half) {
                 int8x16_t a[Rows], b[Rows];
                 for (int r = 0; r < Rows; ++r) {
@@ -179,8 +207,7 @@ void panels(const Matrix& w, int column, int columns, const int8_t* const* codes
                     a[r] = vld1q_s8(row);
                     b[r] = vld1q_s8(row + 16);
                 }
-                auto nibble = half ? vshr_n_u8(pair, 4) : vand_u8(pair, vdup_n_u8(15));
-                auto t16 = vmovl_u8(vadd_u8(nibble, vdup_n_u8(1)));
+                auto t16 = half ? t_hi : t_lo;
                 for (int n = 0; n < 2; ++n) {
                     int32x4_t lo[Rows]{}, hi[Rows]{};
                     const auto* src = packed + 16 * n;
@@ -188,7 +215,7 @@ void panels(const Matrix& w, int column, int columns, const int8_t* const* codes
                     dot_step<Rows, 1>(src + 32, a, b, lo, hi);
                     dot_step<Rows, 2>(src + 64, a, b, lo, hi);
                     dot_step<Rows, 3>(src + 96, a, b, lo, hi);
-                    auto factor = vreinterpret_s16_u16(n ? vget_high_u16(t16) : vget_low_u16(t16));
+                    auto factor = n ? vget_high_s16(t16) : vget_low_s16(t16);
                     for (int r = 0; r < Rows; ++r) {
                         // 32 * 8 * 127 = 32512 fits INT16 before the widening MLA.
                         auto dot = vshrn_n_s32(vaddq_s32(lo[r], hi[r]), 4);
@@ -236,7 +263,7 @@ template<int Rows>
 inline void dot_packed(int32x4_t (&sum)[Rows], const uint8_t* weights, int8x16_t factor,
                       const int8_t* activation) {
     const auto raw = vreinterpretq_s8_u8(vld1q_u8(weights));
-    // q4 * [1,16] is exactly representable in signed INT8 (-128..112).
+    // q4 in [-8,7] * t in [-15,+16] is exact in signed INT8 ([-128,+120], zero overflow).
     const auto low = vmulq_s8(vshrq_n_s8(vshlq_n_s8(raw, 4), 4), factor);
     const auto high = vmulq_s8(vshrq_n_s8(raw, 4), factor);
     for (int r = 0; r < Rows; r += 4) {
@@ -255,22 +282,23 @@ template<int Rows, int Banks>
 void packed_panels(const Matrix& w, int column, int columns, const int8_t* packed,
                    const float* scales, float* out, int stride) {
     const uint8x16_t lanes = {0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3};
+    const int groups = w.depth / 32;
     for (int col = column; col < column + columns; col += 8) {
-        const uint8_t* factors = w.factors.data() + size_t(col) * (w.depth / 64);
+        const int8_t* factors = w.factors.data() + size_t(col) * groups;
         for (int bank = 0; bank < 2; bank += Banks) {
             const uint8_t* codes = w.codes.data() + size_t(col) * (w.depth / 2) + bank * 16;
             int32x4_t sums[Banks][Rows]{};
-            uint8x16_t indices[Banks];
-            for (int n = 0; n < Banks; ++n)
-                indices[n] = vaddq_u8(lanes, vdupq_n_u8((bank + n) * 4));
+            uint8x16_t indices[2][Banks];
+            for (int n = 0; n < Banks; ++n) {
+                indices[0][n] = vaddq_u8(lanes, vdupq_n_u8((bank + n) * 4));
+                indices[1][n] = vaddq_u8(lanes, vdupq_n_u8(8 + (bank + n) * 4));
+            }
             for (int pair = 0; pair < w.depth / 64; ++pair) {
-                auto pair_factors = vld1_u8(factors + 8 * pair);
+                auto f16 = vld1q_s8(factors + 16 * pair);
                 for (int half = 0; half < 2; ++half) {
-                    auto nibble = half ? vshr_n_u8(pair_factors, 4) : vand_u8(pair_factors, vdup_n_u8(15));
-                    auto t = vadd_u8(nibble, vdup_n_u8(1));
                     int8x16_t factor[Banks];
                     for (int n = 0; n < Banks; ++n)
-                        factor[n] = vreinterpretq_s8_u8(vqtbl1q_u8(vcombine_u8(t, t), indices[n]));
+                        factor[n] = vqtbl1q_s8(f16, indices[half][n]);
                     const auto* x = packed + (pair * 2 + half) * Rows * 32;
                     // Fully unrolling K4 spills accumulators on Kunpeng.
                     #pragma GCC unroll 1

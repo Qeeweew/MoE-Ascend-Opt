@@ -36,6 +36,8 @@ struct MoeConfig {
     bool gate_up_interleaved = true;
     // Whether the mid-layer random sign flip is already folded into up weights.
     bool mid_sign_folded = true;
+    // Mid-layer (SwiGLU output) Hadamard block size: 32 (H32) or 128 (H128 = H4 x H32).
+    int mid_hadamard = 32;
 };
 
 struct MoeStats {

@@ -89,7 +89,13 @@ def check():
             pieces = layer(x, batch, return_moe_output=True)
             assert streamed.call_count == int(m >= 32)
             topk = routed.call_args.args[1]
-            expected = reference(x.cpu(), topk.topk_ids.cpu() % 2, topk.topk_weights.cpu(), decoded)
+            expected = reference(
+                x.cpu(),
+                topk.topk_ids.cpu() % 2,
+                topk.topk_weights.cpu(),
+                decoded,
+                fp32_mid=bool(streamed.call_count),
+            )
             for actual, ref in ((pieces.routed, expected), (pieces.shared, shared_reference(x.cpu(), *shared))):
                 assert actual.dtype == torch.bfloat16
                 oracle = ref.bfloat16().float()

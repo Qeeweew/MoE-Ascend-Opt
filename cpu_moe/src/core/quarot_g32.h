@@ -6,10 +6,11 @@ namespace quarot_g32 {
 
 // Eight output channels per panel. Each K32 stores four K4 steps, each
 // containing eight rows of four bytes. Nibbles pair inputs k and k+16.
-// Eight bytes per pair of groups hold the two t-1 nibbles for each row.
+// Eight signed int8 bytes per group hold t in [-15, +16] for each row (Option A).
 struct Matrix {
     int rows, depth;
-    cpu_moe::PackedWeightVector<uint8_t> codes, factors;
+    cpu_moe::PackedWeightVector<uint8_t> codes;
+    cpu_moe::PackedWeightVector<int8_t> factors;
     cpu_moe::PackedWeightVector<float> units;
     Matrix(int rows, int depth);
     size_t bytes() const { return codes.size() + factors.size() + units.size() * sizeof(float); }
@@ -33,6 +34,9 @@ void project_packed(const Matrix& weights, int column, int columns, int rows, co
 
 // Unnormalized H32 in natural K order, input and output may alias.
 void hadamard32(const float* input, float* output);
+// Outer H4 butterfly over consecutive 32-element H32 sub-blocks, producing exact
+// unnormalized Sylvester H128 = H4 (x) H32 on each 128-element chunk in-place.
+void hadamard128_outer(float* row, int width);
 float quantize_row(const float* rotated, int width, int8_t* codes);
 
 }  // namespace quarot_g32

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
@@ -83,6 +84,72 @@ def run_trace_benchmark(
         "active_slots": active_slots,
         "verify_tokens": verify_tokens,
         "policies": {},
+    }
+
+    # Baseline: Global LRU bounded by identical window & swap-budget constraints
+    lru_spare = min(32, max(16, active_slots // 32))
+    lru_map: "OrderedDict[tuple[int, int], int]" = OrderedDict(
+        ((int(l), int(e)), idx)
+        for idx, (l, e) in enumerate(uniform_seed_owners(range(num_layers), num_experts, active_slots))
+    )
+    lru_total_r = lru_total_h = lru_cold_r = lru_cold_h = lru_post_r = lru_post_h = 0
+    lru_hetero_ms = 0.0
+    lru_swaps = 0
+    lru_t_ctrl = 0.0
+    lru_window_misses: list[tuple[int, int]] = []
+    for t, layer_ids in enumerate(traces):
+        for l in range(num_layers):
+            ids = layer_ids[l].reshape(-1)
+            cnt = np.bincount(ids, minlength=num_experts)
+            nz = np.flatnonzero(cnt)
+            ah = 0
+            for e_np in nz:
+                key = (l, int(e_np))
+                if key in lru_map:
+                    lru_map.move_to_end(key)
+                    ah += 1
+                    c_e = int(cnt[e_np])
+                    lru_total_h += c_e
+                    if t < 20:
+                        lru_cold_h += c_e
+                    if t >= shift_step:
+                        lru_post_h += c_e
+                else:
+                    lru_window_misses.append(key)
+            r = int(ids.size)
+            lru_total_r += r
+            if t < 20:
+                lru_cold_r += r
+            if t >= shift_step:
+                lru_post_r += r
+            am = int(nz.size) - ah
+            lru_hetero_ms += layer_hetero_ms(am, ah)
+        if (t + 1) % 4 == 0:
+            t0 = time.perf_counter()
+            # Admit most recently missed unique experts up to spare swap budget
+            seen_m: set[tuple[int, int]] = set()
+            admits: list[tuple[int, int]] = []
+            for key in reversed(lru_window_misses):
+                if key not in lru_map and key not in seen_m:
+                    seen_m.add(key)
+                    admits.append(key)
+                    if len(admits) >= lru_spare:
+                        break
+            for key in admits:
+                _, slot = lru_map.popitem(last=False)
+                lru_map[key] = slot
+                lru_swaps += 1
+            lru_window_misses.clear()
+            lru_t_ctrl += (time.perf_counter() - t0) * 1e3
+
+    out["policies"]["lru"] = {
+        "overall_hit_rate": round(lru_total_h / lru_total_r, 5),
+        "cold20_hit_rate": round(lru_cold_h / lru_cold_r, 5),
+        "post_shift_hit_rate": round(lru_post_h / lru_post_r, 5),
+        "hetero_step_ms": round(lru_hetero_ms / steps, 4),
+        "total_swaps": lru_swaps,
+        "warmstart_promotions": 0,
+        "avg_control_ms": round(lru_t_ctrl / max(1, steps // 4), 4),
     }
 
     for label, policy, warmstart in (
@@ -269,18 +336,29 @@ def main():
 
     workloads = [
         run_trace_benchmark(
-            name="DeepSeek-V4.1 (40L x 384E, top6, DSpark v=5, 13.3% cache)",
+            name="DeepSeek-V4.1 (40L x 384E, top6, DSpark v=6, 8.33% cache = 1280 slots)",
             num_layers=40,
             num_experts=384,
             topk=6,
-            active_slots=2048,
-            verify_tokens=5,
+            active_slots=1280,
+            verify_tokens=6,
             steps=160,
             shift_step=80,
             seed=41,
         ),
         run_trace_benchmark(
-            name="Qwen4-35B-A3B (40L x 256E, top8, MTP v=4, 20.0% cache)",
+            name="Qwen3.8-Flash-Next (48L x 512E, top10, MTP v=4, 50.0% cache = 12288 slots)",
+            num_layers=48,
+            num_experts=512,
+            topk=10,
+            active_slots=12288,
+            verify_tokens=4,
+            steps=160,
+            shift_step=80,
+            seed=43,
+        ),
+        run_trace_benchmark(
+            name="Qwen4-35B-A3B (40L x 256E, top8, MTP v=4, 20.0% cache = 2048 slots)",
             num_layers=40,
             num_experts=256,
             topk=8,

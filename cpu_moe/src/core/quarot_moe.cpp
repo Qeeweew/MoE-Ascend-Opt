@@ -51,8 +51,10 @@ struct MoE::Impl {
             config.hidden <= 0 || config.hidden % 64 || config.hidden > max_depth ||
             config.intermediate <= 0 || config.intermediate % 64 || config.intermediate > max_depth ||
             cpu_moe::nan_float(config.swiglu_limit) ||
-            (config.gate_up_interleaved && config.intermediate % 256 != 0))
-            throw std::invalid_argument("invalid H32 G32 MoE dimensions, workers, layout or clip");
+            (config.gate_up_interleaved && config.intermediate % 256 != 0) ||
+            (config.mid_hadamard != 32 && config.mid_hadamard != 128) ||
+            (config.mid_hadamard == 128 && config.intermediate % 128 != 0))
+            throw std::invalid_argument("invalid H32 G32 MoE dimensions, workers, layout, clip or mid_hadamard");
         auto shards = cpu_moe::make_shards(config);
         for (int j = 0; j < config.tp_size; ++j) {
             // Both GEMMs own output rows. Each channel unit has a single owner.
@@ -142,7 +144,7 @@ size_t MoE::packed_bytes() const {
 
 std::vector<int64_t> MoE::packed_layout() const {
     const int64_t h = config().hidden, i = config().intermediate;
-    return {i * h, i * h / 32, 2 * i * 4, h * i / 2, h * i / 64, h * 4};
+    return {i * h, i * h / 16, 2 * i * 4, h * i / 2, h * i / 32, h * 4};
 }
 
 void MoE::copy_expert_packed_npu(int e, uint8_t* out, size_t bytes) const {
@@ -329,10 +331,14 @@ cpu_moe::MoeStats MoE::forward(int m, int topk, const float* x, const int32_t* i
         });
     }
     // All intermediate channels must contribute to the same route absmax.
+    const int mid_hadamard = config().mid_hadamard;
     auto quantize_hidden = [&](size_t route) {
         float* rot = ws.rotated.data() + route * i;
         if (fine_gate_panels) {
             for (int j = 0; j < i; j += 32) hadamard32(rot + j, rot + j);
+        }
+        if (mid_hadamard == 128) {
+            hadamard128_outer(rot, i);
         }
         auto* row = ws.hidden.data() + route * i;
         ws.hidden_scale[route] = quantize_row(rot, i, row);

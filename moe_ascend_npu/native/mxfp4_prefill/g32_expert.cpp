@@ -10,7 +10,7 @@ void g32_expert(const at::Tensor &x, const at::Tensor &route_scales, const at::T
                 const at::Tensor &meta, const at::Tensor &perm, const at::Tensor &gathered,
                 const at::Tensor &gu, const at::Tensor &mid, const at::Tensor &qmid,
                 const at::Tensor &smid, const at::Tensor &y, const at::Tensor &scratch,
-                int64_t first, int64_t count, double limit) {
+                int64_t first, int64_t count, double limit, int64_t mid_hadamard) {
     const auto device = x.device();
     TORCH_CHECK(x.dim() == 2 && routing.dim() == 2 && mid.dim() == 2 && panels.size() == 6,
                 "invalid G32 expert geometry");
@@ -18,10 +18,12 @@ void g32_expert(const at::Tensor &x, const at::Tensor &route_scales, const at::T
     const auto tile = mid.size(0);
     TORCH_CHECK(tile > 0 && h > 0 && h % 64 == 0 && i > 0 && i % 64 == 0 && topk > 0 &&
                     !std::isnan(limit) &&
+                    (mid_hadamard == 32 || mid_hadamard == 128) &&
+                    (mid_hadamard != 128 || i % 128 == 0) &&
                     first >= 0 && count >= 0 && route_scales.dim() == 1 &&
                     route_scales.numel() <= routing.numel() && first <= route_scales.numel() &&
                     count <= route_scales.numel() - first,
-                "invalid G32 route interval or tile");
+                "invalid G32 route interval, mid_hadamard or tile");
     const double swiglu_limit = (std::isfinite(limit) && limit > 0.0) ? limit : 3.4e38;
     const bool interleaved = (i % 256 == 0);
     check(x, at::kChar, device);
@@ -50,7 +52,9 @@ void g32_expert(const at::Tensor &x, const at::Tensor &route_scales, const at::T
     static const auto gemm = dispatcher.findSchemaOrThrow("dsv41::int4_g32_a8", "");
     static const auto swiglu = dispatcher.findSchemaOrThrow("dsv41::swiglu", "");
     static const auto h32 = dispatcher.findSchemaOrThrow("dsv41::h32_quant", "");
-    const bool h32_new_abi = h32.schema().arguments().size() == 5;
+    const size_t h32_argc = h32.schema().arguments().size();
+    TORCH_CHECK(h32_argc == 6 || mid_hadamard == 32,
+                "dsv41::h32_quant does not support hadamard_size=128; rebuild libdsv41_kernels.so");
     for (int64_t offset = first; offset < first + count; offset += tile) {
         const int64_t rows = std::min(tile, first + count - offset);
         const auto plan = meta.select(0, rows);
@@ -63,7 +67,9 @@ void g32_expert(const at::Tensor &x, const at::Tensor &route_scales, const at::T
         gemm.callBoxed(args);
         args = {gu, gu, plan.narrow(0, 1, 1), mid, swiglu_limit, true};
         swiglu.callBoxed(args);
-        if (h32_new_abi) {
+        if (h32_argc == 6) {
+            args = {prefix(mid), prefix(qmid), prefix(smid), interleaved, c10::IValue(), mid_hadamard};
+        } else if (h32_argc == 5) {
             args = {prefix(mid), prefix(qmid), prefix(smid), interleaved, c10::IValue()};
         } else {
             args = {prefix(mid), perm, prefix(qmid), prefix(smid), interleaved, c10::IValue(), int64_t(0)};
@@ -81,6 +87,7 @@ TORCH_LIBRARY_FRAGMENT(moe_offload, m) {
     m.def("g32_prefill_expert(Tensor x, Tensor route_scales, Tensor order, Tensor routing, "
           "Tensor(a!) output, Tensor[] panels, Tensor meta, Tensor perm, Tensor(b!) gathered, "
           "Tensor(c!) gu, Tensor(d!) mid, Tensor(e!) qmid, Tensor(f!) smid, Tensor(g!) y, "
-          "Tensor(h!) scratch, int first, int count, float limit) -> ()", &g32_expert);
+          "Tensor(h!) scratch, int first, int count, float limit, int mid_hadamard=32) -> ()",
+          &g32_expert);
 }
 } // namespace native_host

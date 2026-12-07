@@ -16,14 +16,17 @@ struct CpuMoEHandle : RoutedMoEHandle {
     CpuMoEHandle(int64_t experts, int64_t hidden, int64_t intermediate,
                    int64_t tp_size, std::vector<int64_t> nodes,
                    int64_t threads, double limit, bool bf16 = true,
-                   bool gate_up_interleaved = true, bool mid_sign_folded = true) {
+                   bool gate_up_interleaved = true, bool mid_sign_folded = true,
+                   int64_t mid_hadamard = 32) {
         for (auto v : {experts, hidden, intermediate, tp_size, threads})
             TORCH_CHECK(v >= 0 && v <= std::numeric_limits<int>::max(), "CPU MoE dimension/rank out of range");
+        TORCH_CHECK(mid_hadamard == 32 || mid_hadamard == 128, "CPU MoE mid_hadamard must be 32 or 128");
         cpu_moe::MoeConfig config{int(experts), int(hidden), int(intermediate)};
         config.tp_size = int(tp_size);
         config.threads_per_node = int(threads); config.swiglu_limit = float(limit); config.bf16_handoff = bf16;
         config.gate_up_interleaved = gate_up_interleaved;
         config.mid_sign_folded = mid_sign_folded;
+        config.mid_hadamard = int(mid_hadamard);
         for (auto n : nodes) {
             TORCH_CHECK(n >= 0 && n <= std::numeric_limits<int>::max(), "invalid CPU NUMA node");
             config.nodes.push_back(int(n));

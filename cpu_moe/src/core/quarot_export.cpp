@@ -9,7 +9,7 @@ namespace {
 // Addresses for one output channel in the resident eight-channel SDOT panel.
 struct ExportRow {
     const uint8_t* codes;
-    const uint8_t* factors;
+    const int8_t* factors;
 };
 
 // A vector holds four CPU channels x four packed K bytes. Pair the
@@ -60,17 +60,14 @@ void pack_cube_pairs(const ExportRow* rows, int stripe, int first, int count,
     for (int c = 0; c < stripe; c += 32) {
         for (int j = 0; j < count; ++j) {
             const int pair = first + j;
-            auto* scale = factors + j * stripe;
-            for (int col = c; col < c + 32; col += 2) {
-                const auto a = rows[col].factors[pair * 8] ^ 0x88;
-                const auto b = rows[col + 1].factors[pair * 8] ^ 0x88;
-                scale[col / 2] = (a & 15) | (b << 4);
-                scale[(stripe + col) / 2] = (a >> 4) | (b & 0xf0);
-            }
             for (int half = 0; half < 2; ++half) {
+                const int g = pair * 2 + half;
+                auto* scale = factors + (j * 2 + half) * stripe;
+                for (int col = c; col < c + 32; ++col)
+                    scale[col] = static_cast<uint8_t>(rows[col].factors[g * 8]);
                 auto* dst = codes + ((j * 2 + half) * stripe + c) * 16;
                 for (int step = 0; step < 4; ++step)
-                    pack_cube_step<Interleaved>(rows + c, (pair * 2 + half) * 128 + step * 32,
+                    pack_cube_step<Interleaved>(rows + c, g * 128 + step * 32,
                                                 dst + step * 64);
             }
         }
@@ -80,13 +77,13 @@ void pack_cube_pairs(const ExportRow* rows, int stripe, int first, int count,
 
 CubeExport::Projection::Projection(int n, int k, uint8_t* destination)
     : rows(n), depth(k), stripe(packed_columns(k, n)), codes(destination),
-      factors(codes + size_t(n) * (k / 2)), units(factors + size_t(n) * (k / 64)),
+      factors(codes + size_t(n) * (k / 2)), units(factors + size_t(n) * (k / 32)),
       source(n / 32) {}
 
 void CubeExport::Projection::put(const Matrix& matrix, int& cursor) {
     for (int r = 0; r < matrix.rows; r += 32) {
         source[cursor++] = {matrix.codes.data() + size_t(r) * (depth / 2),
-                            matrix.factors.data() + size_t(r) * (depth / 64),
+                            matrix.factors.data() + size_t(r) * (depth / 32),
                             matrix.units.data() + r};
     }
 }
@@ -94,7 +91,7 @@ void CubeExport::Projection::put(const Matrix& matrix, int& cursor) {
 CubeExport::CubeExport(int h, int i, uint8_t* destination, bool gate_up_interleaved)
     : projections_{Projection(2 * i, h, destination),
                    Projection(h, i, destination + size_t(i) * h +
-                                        size_t(i) * h / 32 + size_t(2 * i) * sizeof(float))},
+                                        size_t(i) * h / 16 + size_t(2 * i) * sizeof(float))},
       gate_cursor_(0), up_cursor_(i / 32), down_cursor_(0),
       gate_up_interleaved_(gate_up_interleaved) {}
 
@@ -106,10 +103,10 @@ void CubeExport::add_shard(const Matrix& gate, const Matrix& up, const Matrix& d
 
 template<bool Interleaved>
 void CubeExport::Projection::write(int node, int nodes, int worker, int workers) const {
-    alignas(64) uint8_t packed_codes[export_pairs * 256 * 32], packed_factors[export_pairs * 256];
+    alignas(64) uint8_t packed_codes[export_pairs * 256 * 32], packed_factors[export_pairs * 2 * 256];
     alignas(64) float packed_units[256];
     ExportRow addresses[256];
-    const int pairs = depth / 64, jobs = (rows / stripe) * pairs;
+    const int pairs = depth / 64, groups = depth / 32, jobs = (rows / stripe) * pairs;
     const int begin = jobs * node / nodes, end = jobs * (node + 1) / nodes;
     int cached_row = -1;
     const int last = begin + (end - begin) * (worker + 1) / workers;
@@ -124,7 +121,7 @@ void CubeExport::Projection::write(int node, int nodes, int worker, int workers)
                 const auto& src = source[natural / 32];
                 const int lane = natural % 32;
                 addresses[c] = {src.codes + lane / 8 * (4 * depth) + lane % 8 * 4,
-                                src.factors + lane / 8 * (8 * pairs) + lane % 8};
+                                src.factors + lane / 8 * (8 * groups) + lane % 8};
                 if (!pair) packed_units[c] = src.units[lane];
             }
             if (!pair)
@@ -135,7 +132,7 @@ void CubeExport::Projection::write(int node, int nodes, int worker, int workers)
         const int count = std::min({export_pairs, pairs - pair, last - job});
         pack_cube_pairs<Interleaved>(addresses, stripe, pair, count, packed_codes, packed_factors);
         std::memcpy(codes + block * 32, packed_codes, size_t(count) * stripe * 32);
-        std::memcpy(factors + block, packed_factors, size_t(count) * stripe);
+        std::memcpy(factors + block * 2, packed_factors, size_t(count) * stripe * 2);
         job += count;
     }
 }

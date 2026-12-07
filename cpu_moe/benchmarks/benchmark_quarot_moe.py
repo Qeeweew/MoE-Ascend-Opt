@@ -16,7 +16,9 @@ def load(model, experts, nodes, workers):
     args = (experts, h, i, len(nodes), nodes, workers, config["swiglu_limit"])
     fmt = config.get("dsv41_target_moe_format")
     if fmt == "quarot_h32_int4_g32_v1":
-        engine = torch.classes.nanovllm.QuaRotG32MoE(*args)
+        mid_h = int(config.get("quarot_g32_mid_hadamard", 32))
+        inter = bool(config.get("quarot_g32_interleaved", (i % 256) == 0))
+        engine = torch.classes.nanovllm.QuaRotG32MoE(*args, inter, True, mid_h)
     elif fmt is None:
         engine = torch.classes.nanovllm.MXFP4MoE(*args, True)
     else:

@@ -1,4 +1,4 @@
-"""Independent H32 matrix and signed-nibble reference for the CPU routed MoE."""
+"""Independent H32/H128 matrix and Option A signed-factor reference for the CPU routed MoE."""
 import argparse
 import json
 from pathlib import Path
@@ -16,21 +16,29 @@ def decode(tensors):
     result = []
     for w, s in zip(tensors[::2], tensors[1::2]):
         unit = s[:, -4:].contiguous().view(torch.float32).flatten()
-        factor = unpack(s[:, :-4]) + 9
+        factor = s[:, :-4].contiguous().view(torch.int8).int()
         values = (unpack(w).reshape(*factor.shape, 32) * factor[:, :, None]).flatten(1)
         result.append((values.to(torch.float64), unit))
     return result
 
 
-def quantize(x, interleaved):
+def sylvester(size):
+    signs = torch.tensor([[1., 1.], [1., -1.]], dtype=torch.float64)
+    matrix = signs
+    n = 2
+    while n < size:
+        matrix = torch.kron(matrix, signs)
+        n *= 2
+    assert n == size
+    return matrix
+
+
+def quantize(x, interleaved, hadamard_size=32):
     if interleaved:
         x = x.reshape(-1, 32, 8).transpose(1, 2).reshape_as(x)
     # Dense Sylvester matrix, independent of the kernel's butterfly and repack.
-    signs = torch.tensor([[1., 1.], [1., -1.]], dtype=torch.float64)
-    matrix = signs
-    for _ in range(4):
-        matrix = torch.kron(matrix, signs)
-    y = (x.double().reshape(-1, 32) @ matrix).reshape_as(x).float()
+    matrix = sylvester(hadamard_size)
+    y = (x.double().reshape(-1, hadamard_size) @ matrix).reshape_as(x).float()
     peak = y.abs().amax(1, keepdim=True)
     scale = torch.where(peak > 0, peak / 127, 1.)
     return torch.round(y * scale.reciprocal()).double(), scale
@@ -42,8 +50,8 @@ def projection(x, weight):
     return (((codes @ w.T).float() * unit) * scale).bfloat16().float()
 
 
-def reference(x, ids, routing, weights):
-    q, d = quantize(x, False)
+def reference(x, ids, routing, weights, *, mid_hadamard=32, fp32_mid=False):
+    q, d = quantize(x, False, 32)
     out = torch.zeros_like(x, dtype=torch.float)
     for e, (gate, up, down) in enumerate(weights):
         rows, slots = torch.where(ids == e)
@@ -52,8 +60,10 @@ def reference(x, ids, routing, weights):
         source = q[rows], d[rows]
         a = projection(source, gate).clamp(max=10.)
         b = projection(source, up).clamp(-10., 10.)
-        mid = (torch.nn.functional.silu(a) * b).bfloat16()
-        value = projection(quantize(mid, True), down)
+        mid = torch.nn.functional.silu(a) * b
+        if not fp32_mid:
+            mid = mid.bfloat16()
+        value = projection(quantize(mid, True, mid_hadamard), down)
         out.index_add_(0, rows, value * routing[rows, slots, None])
     return out
 
@@ -64,10 +74,18 @@ def fixtures(h, i):
         tensors = []
         for n, k in ((i, h), (i, h), (h, i)):
             w = torch.randint(256, (n, k // 2), dtype=torch.uint8, generator=gen)
-            # Every multiplier from 1 to 16, different row units including
-            # non-power-of-two values. Exercises both scale nibble positions.
-            factors = torch.randint(256, (n, k // 64), dtype=torch.uint8, generator=gen)
-            unit = torch.linspace(.0011, .0021, n).view(torch.uint8).reshape(n, 4)
+            # Option A: signed int8 factors covering [-15..-1, +1..+16] and signed row units,
+            # plus explicit extrema rows (q=-8, t=+16 -> -128; q=-8, t=-15 -> +120).
+            idx = torch.randint(31, (n, k // 32), generator=gen)
+            t = torch.where(idx < 15, idx - 15, idx - 14).to(torch.int8)
+            w[0].fill_(0x88)  # q = -8 everywhere
+            t[0].fill_(16)
+            w[1].fill_(0x88)  # q = -8 everywhere
+            t[1].fill_(-15)
+            factors = t.view(torch.uint8)
+            signs = torch.where(torch.arange(n) % 2 == 0, 1.0, -1.0)
+            unit_f32 = torch.linspace(.0011, .0021, n) * signs
+            unit = unit_f32.view(torch.uint8).reshape(n, 4)
             tensors.extend((w, torch.cat((factors, unit), 1)))
         yield tensors
 
@@ -86,13 +104,14 @@ def checkpoint(model):
         yield tensors
 
 
-def check(tensors, cases, shards):
+def check(tensors, cases, shards, *, mid_hadamard=32):
     i, half_h = tensors[0][0].shape
     h = half_h * 2
     weights = [decode(parts) for parts in tensors]
     engines = []
     for tp in shards:
-        engine = torch.classes.nanovllm.QuaRotG32MoE(2, h, i, tp, [], 2, 10.)
+        engine = torch.classes.nanovllm.QuaRotG32MoE(2, h, i, tp, [], 2, 10., True, True, mid_hadamard)
+        assert engine.mid_hadamard() == mid_hadamard
         for e, expert in enumerate(tensors):
             engine.load_expert(e, *expert)
         assert engine.packed_bytes() == sum(t.numel() for parts in tensors for t in parts)
@@ -107,14 +126,14 @@ def check(tensors, cases, shards):
             x[1, h // 2] = 80
             ids[-1, 0] = -1
             routing[-1, 0] = torch.nan
-        expected = reference(x, ids, routing, weights) if m else x.float()
+        expected = reference(x, ids, routing, weights, mid_hadamard=mid_hadamard) if m else x.float()
         y = engines[0].forward(x, ids, routing)
         for engine in engines[1:]:
             assert torch.equal(engine.forward(x, ids, routing), y)
         diff = (y - expected).double()
         rel = float(diff.norm() / expected.double().norm().clamp_min(1e-30))
-        assert rel < 0.001, (h, i, m, rel)
-        print(f"H={h} I={i} M={m} TP={shards} relative_l2={rel:.8g}", flush=True)
+        assert rel < 0.001, (h, i, m, mid_hadamard, rel)
+        print(f"H={h} I={i} M={m} TP={shards} midH={mid_hadamard} relative_l2={rel:.8g}", flush=True)
     # A failing worker on just one shard must not partially replace the expert.
     corrupt = [*tensors[0]]
     corrupt[1] = corrupt[1].clone()
@@ -194,7 +213,9 @@ def main():
         p.error("--npu-reference requires --model")
     torch.set_num_threads(1)
     torch.ops.load_library(str(args.library.resolve()))
-    check(list(fixtures(320, 512)), (0, 1, 2, 3, 4, 5, 9, 33, 257), (1, 3, 4))
+    fx = list(fixtures(320, 512))
+    for mid_h in (32, 128):
+        check(fx, (0, 1, 2, 3, 4, 5, 9, 33, 257), (1, 3, 4), mid_hadamard=mid_h)
     if args.model:
         experts = list(checkpoint(args.model))
         check(experts, (1, 7), (1, 4))

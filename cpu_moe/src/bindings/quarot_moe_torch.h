@@ -3,18 +3,20 @@
 #include "quarot_moe.h"
 #include <optional>
 
-struct QuaRotMoEHandle : CpuMoEHandle<quarot_g32::MoE, 64, 4> {
+struct QuaRotMoEHandle : CpuMoEHandle<quarot_g32::MoE, 32, 4> {
     QuaRotMoEHandle(int64_t experts, int64_t hidden, int64_t intermediate,
                     int64_t tp_size, std::vector<int64_t> nodes,
                     int64_t threads, double limit,
                     std::optional<bool> gate_up_interleaved = std::nullopt,
-                    bool mid_sign_folded = true)
-        : CpuMoEHandle<quarot_g32::MoE, 64, 4>(
+                    bool mid_sign_folded = true,
+                    int64_t mid_hadamard = 32)
+        : CpuMoEHandle<quarot_g32::MoE, 32, 4>(
               experts, hidden, intermediate, tp_size, std::move(nodes), threads, limit, true,
-              gate_up_interleaved.value_or(intermediate % 256 == 0), mid_sign_folded) {}
+              gate_up_interleaved.value_or(intermediate % 256 == 0), mid_sign_folded, mid_hadamard) {}
 
     bool gate_up_interleaved() const { return engine->config().gate_up_interleaved; }
     bool mid_sign_folded() const { return engine->config().mid_sign_folded; }
+    int64_t mid_hadamard() const { return engine->config().mid_hadamard; }
 
     void load_expert(int64_t expert, const at::Tensor& w1, const at::Tensor& s1,
                      const at::Tensor& w3, const at::Tensor& s3,
