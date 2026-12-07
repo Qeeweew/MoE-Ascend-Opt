@@ -53,10 +53,10 @@ def g32_packed_layout(hidden: int, intermediate: int) -> tuple[int, int, int, in
     product = hidden * intermediate
     return (
         product,           # w13_codes:   uint8   [H * I]
-        product // 32,     # w13_factors: uint8   [H * I // 32]
+        product // 16,     # w13_factors: uint8   [H * I // 16] (Option A raw signed int8 bytes)
         8 * intermediate,  # w13_units:   float32 [2 * I] -> 8 * I bytes
         product // 2,      # w2_codes:    uint8   [H * I // 2]
-        product // 64,     # w2_factors:  uint8   [H * I // 64]
+        product // 32,     # w2_factors:  uint8   [H * I // 32] (Option A raw signed int8 bytes)
         4 * hidden,        # w2_units:    float32 [H] -> 4 * H bytes
     )
 
@@ -64,6 +64,50 @@ def g32_packed_layout(hidden: int, intermediate: int) -> tuple[int, int, int, in
 def g32_slot_bytes(hidden: int, intermediate: int) -> int:
     """Total HBM bytes per G32 expert slot."""
     return sum(g32_packed_layout(hidden, intermediate))
+
+
+def mxfp4_packed_layout(hidden: int, intermediate: int) -> tuple[int, int, int, int]:
+    """Exact 4-segment byte layout of one MXFP4 expert matching 1C2V grouped_gemm_mxfp4."""
+    if hidden <= 0 or hidden % 64 != 0 or intermediate <= 0 or intermediate % 64 != 0:
+        raise ValueError(
+            f"MXFP4 grouped expert pool requires H%64==0 and I%64==0, got H={hidden}, I={intermediate}"
+        )
+    product = hidden * intermediate
+    return (
+        product,        # w13_packed: int32 [2*I * H // 8] -> H * I bytes
+        product // 16,  # w13_scales: uint8 [2*I * H // 32] -> H * I // 16 bytes
+        product // 2,   # w2_packed:  int32 [H * I // 8]   -> H * I // 2 bytes
+        product // 32,  # w2_scales:  uint8 [H * I // 32]  -> H * I // 32 bytes
+    )
+
+
+def expert_packed_layout(
+    hidden: int, intermediate: int, weight_format: str = "quarot_g32"
+) -> tuple[int, ...]:
+    if weight_format == "mxfp4":
+        return mxfp4_packed_layout(hidden, intermediate)
+    if weight_format == "quarot_g32":
+        return g32_packed_layout(hidden, intermediate)
+    raise ValueError(f"unsupported cache pool weight_format={weight_format!r}")
+
+
+def expert_slot_bytes(
+    hidden: int, intermediate: int, weight_format: str = "quarot_g32"
+) -> int:
+    return sum(expert_packed_layout(hidden, intermediate, weight_format))
+
+
+def _split_expert_panels(
+    flat: torch.Tensor,
+    layout: tuple[int, ...],
+    weight_format: str,
+) -> tuple[torch.Tensor, ...]:
+    """View a flat packed byte slice as typed per-segment panel tensors."""
+    if weight_format == "mxfp4":
+        w13p, w13s, w2p, w2s = flat.split(layout)
+        return (w13p.view(torch.int32), w13s, w2p.view(torch.int32), w2s)
+    wc, wf, wu, dc, df, du = flat.split(layout)
+    return (wc, wf, wu.view(torch.float32), dc, df, du.view(torch.float32))
 
 
 def uniform_seed_owners(
@@ -169,11 +213,18 @@ class UnifiedCacheConfig:
             or (self.cache_gb is not None and self.cache_gb > 0)
         )
 
-    def resolve_spare_slots(self, hidden: int, intermediate: int, active_slots: int) -> int:
+    def resolve_spare_slots(
+        self,
+        hidden: int,
+        intermediate: int,
+        active_slots: int,
+        *,
+        weight_format: str = "quarot_g32",
+    ) -> int:
         if not self.auto_scale_spare:
             return int(self.spare_slots)
-        per_slot = g32_slot_bytes(hidden, intermediate)
-        # Keep spare HBM bounded to ~128 MiB: 8 slots for DSV4.1 (17.44 MiB), 48 for Qwen3.8 (2.43 MiB), 64 for Qwen4-35B.
+        per_slot = expert_slot_bytes(hidden, intermediate, weight_format)
+        # Keep spare HBM bounded to ~128 MiB: 8 slots for DSV4.1 (~17.9 MiB), 48 for Qwen3.8 (2.43 MiB), 64 for Qwen4-35B.
         target = int((128 * (1 << 20)) // per_slot)
         cap_by_active = max(8, int(active_slots) // 8) if active_slots > 0 else 8
         return max(8, min(64, target, cap_by_active))
@@ -184,15 +235,18 @@ class UnifiedCacheConfig:
         intermediate: int,
         *,
         device: str | torch.device | None = None,
+        weight_format: str = "quarot_g32",
     ) -> int:
         if self.policy == "off":
             return 0
         if self.active_slots > 0:
             return int(self.active_slots)
         if self.cache_gb is not None:
-            per_slot = g32_slot_bytes(hidden, intermediate)
+            per_slot = expert_slot_bytes(hidden, intermediate, weight_format)
             total = int(self.cache_gb * (1 << 30)) // per_slot
-            spare = self.resolve_spare_slots(hidden, intermediate, max(1, total))
+            spare = self.resolve_spare_slots(
+                hidden, intermediate, max(1, total), weight_format=weight_format
+            )
             active = total - spare
             if active < 1:
                 raise ValueError(
@@ -209,9 +263,11 @@ class UnifiedCacheConfig:
             free_bytes, _total_bytes = torch.npu.mem_get_info(dev)
             reserve_bytes = int(self.auto_reserve_gb * (1 << 30))
             avail_bytes = max(0, int(free_bytes) - reserve_bytes)
-            per_slot = g32_slot_bytes(hidden, intermediate)
+            per_slot = expert_slot_bytes(hidden, intermediate, weight_format)
             total = avail_bytes // per_slot
-            spare = self.resolve_spare_slots(hidden, intermediate, max(1, total))
+            spare = self.resolve_spare_slots(
+                hidden, intermediate, max(1, total), weight_format=weight_format
+            )
             active = total - spare
             if active >= 64:
                 active = (active // 64) * 64
@@ -1122,10 +1178,12 @@ class NumaStagingBanks:
         device: torch.device,
         numa_node: int | None = None,
         num_banks: int = 2,
+        weight_format: str = "quarot_g32",
     ):
         self.hidden = int(hidden)
         self.intermediate = int(intermediate)
-        self.layout = g32_packed_layout(self.hidden, self.intermediate)
+        self.weight_format = str(weight_format)
+        self.layout = expert_packed_layout(self.hidden, self.intermediate, self.weight_format)
         self.slot_bytes = sum(self.layout)
         self.slots_per_bank = int(slots_per_bank)
         self.num_banks = int(num_banks)
@@ -1164,17 +1222,7 @@ class NumaStagingBanks:
                     start = row * self.slot_bytes
                     flat = raw[start : start + self.slot_bytes]
                     flats.append(flat)
-                    wc, wf, wu, dc, df, du = flat.split(self.layout)
-                    panels.append(
-                        (
-                            wc,
-                            wf,
-                            wu.view(torch.float32),
-                            dc,
-                            df,
-                            du.view(torch.float32),
-                        )
-                    )
+                    panels.append(_split_expert_panels(flat, self.layout, self.weight_format))
                 self.flat_views.append(flats)
                 self.panel_views.append(panels)
         except BaseException:
@@ -1230,17 +1278,24 @@ class UnifiedG32ExpertPool:
         device: str | torch.device = "npu:0",
         topk: int = 6,
         numa_node: int | None = None,
+        weight_format: str = "quarot_g32",
     ):
         config.validate()
         self.h = int(hidden)
         self.i = int(intermediate)
-        self.layout = g32_packed_layout(self.h, self.i)
+        self.weight_format = str(weight_format)
+        self.is_mxfp4 = self.weight_format == "mxfp4"
+        self.layout = expert_packed_layout(self.h, self.i, self.weight_format)
         self.slot_bytes = sum(self.layout)
         self.config = config
         self.device = npu_device(device)
         self.topk = max(1, int(topk))
-        self.active_slots = config.resolve_active_slots(self.h, self.i, device=self.device)
-        self.spare_slots = config.resolve_spare_slots(self.h, self.i, self.active_slots)
+        self.active_slots = config.resolve_active_slots(
+            self.h, self.i, device=self.device, weight_format=self.weight_format
+        )
+        self.spare_slots = config.resolve_spare_slots(
+            self.h, self.i, self.active_slots, weight_format=self.weight_format
+        )
         self.capacity = self.active_slots + self.spare_slots
         eff_cfg = config
         if config.auto_scale_spare and self.spare_slots != config.spare_slots:
@@ -1272,24 +1327,45 @@ class UnifiedG32ExpertPool:
         if self.active_slots < 1:
             raise ValueError("UnifiedG32ExpertPool requires active_slots >= 1")
 
-        # Allocate the exact 6-tensor G32 packed NPU layout matching 1C2V int4_g32_grouped
+        # Allocate packed NPU cache tensors matching either 1C2V mxfp4_grouped (4 segs)
+        # or 1C2V int4_g32_grouped (6 segs).
         with torch.npu.device(self.device):
-            self.w13_codes = torch.empty((self.capacity, self.layout[0]), dtype=torch.uint8, device=self.device)
-            self.w13_factors = torch.empty((self.capacity, self.layout[1]), dtype=torch.uint8, device=self.device)
-            self.w13_units = torch.empty((self.capacity, 2 * self.i), dtype=torch.float32, device=self.device)
-            self.w2_codes = torch.empty((self.capacity, self.layout[3]), dtype=torch.uint8, device=self.device)
-            self.w2_factors = torch.empty((self.capacity, self.layout[4]), dtype=torch.uint8, device=self.device)
-            self.w2_units = torch.empty((self.capacity, self.h), dtype=torch.float32, device=self.device)
+            if self.is_mxfp4:
+                self.w13_packed = torch.empty(
+                    (self.capacity, self.layout[0] // 4), dtype=torch.int32, device=self.device
+                )
+                self.w13_scales = torch.empty(
+                    (self.capacity, self.layout[1]), dtype=torch.uint8, device=self.device
+                )
+                self.w2_packed = torch.empty(
+                    (self.capacity, self.layout[2] // 4), dtype=torch.int32, device=self.device
+                )
+                self.w2_scales = torch.empty(
+                    (self.capacity, self.layout[3]), dtype=torch.uint8, device=self.device
+                )
+                self.weights: tuple[torch.Tensor, ...] = (
+                    self.w13_packed,
+                    self.w13_scales,
+                    self.w2_packed,
+                    self.w2_scales,
+                )
+            else:
+                self.w13_codes = torch.empty((self.capacity, self.layout[0]), dtype=torch.uint8, device=self.device)
+                self.w13_factors = torch.empty((self.capacity, self.layout[1]), dtype=torch.uint8, device=self.device)
+                self.w13_units = torch.empty((self.capacity, 2 * self.i), dtype=torch.float32, device=self.device)
+                self.w2_codes = torch.empty((self.capacity, self.layout[3]), dtype=torch.uint8, device=self.device)
+                self.w2_factors = torch.empty((self.capacity, self.layout[4]), dtype=torch.uint8, device=self.device)
+                self.w2_units = torch.empty((self.capacity, self.h), dtype=torch.float32, device=self.device)
+                self.weights = (
+                    self.w13_codes,
+                    self.w13_factors,
+                    self.w13_units,
+                    self.w2_codes,
+                    self.w2_factors,
+                    self.w2_units,
+                )
             self.copy_stream = torch.npu.Stream(device=self.device)
 
-        self.weights: tuple[torch.Tensor, ...] = (
-            self.w13_codes,
-            self.w13_factors,
-            self.w13_units,
-            self.w2_codes,
-            self.w2_factors,
-            self.w2_units,
-        )
         # Pre-slice zero-copy (1, ...) panel views per slot for Streaming Prefill resident skip
         self._slot_panels: list[tuple[torch.Tensor, ...]] = [
             tuple(w[slot : slot + 1] for w in self.weights)
@@ -1302,6 +1378,7 @@ class UnifiedG32ExpertPool:
             self.spare_slots,
             device=self.device,
             numa_node=numa_node,
+            weight_format=self.weight_format,
         )
         self.bank_done: list[torch.npu.Event | None] = [None] * self.staging.num_banks
 
@@ -1362,12 +1439,22 @@ class UnifiedG32ExpertPool:
                 pass
 
     @property
-    def gate_up_weights(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def gate_up_weights(self) -> tuple[torch.Tensor, ...]:
+        if self.is_mxfp4:
+            return (self.w13_packed, self.w13_scales)
         return (self.w13_codes, self.w13_factors, self.w13_units)
 
     @property
-    def down_weights(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def down_weights(self) -> tuple[torch.Tensor, ...]:
+        if self.is_mxfp4:
+            return (self.w2_packed, self.w2_scales)
         return (self.w2_codes, self.w2_factors, self.w2_units)
+
+    def _export_expert_to_host(self, handle: object, expert_id: int, dst_flat: torch.Tensor) -> None:
+        if self.is_mxfp4:
+            handle.copy_expert_packed_grouped_npu(expert_id, dst_flat)
+        else:
+            handle.copy_expert_packed_npu(expert_id, dst_flat)
 
     @property
     def weight_bytes(self) -> int:
@@ -1482,7 +1569,7 @@ class UnifiedG32ExpertPool:
             chunk = owners[begin : begin + self.spare_slots]
             for row, (layer_id, expert_id) in enumerate(chunk):
                 handle = self._layers[layer_id].handle
-                handle.copy_expert_packed_npu(expert_id, self.staging.flat_views[bank][row])
+                self._export_expert_to_host(handle, expert_id, self.staging.flat_views[bank][row])
             slots = list(range(begin, begin + len(chunk)))
             event = self._submit_upload(slots, bank)
             stream.wait_event(event)
@@ -1546,8 +1633,7 @@ class UnifiedG32ExpertPool:
     ) -> None:
         """On-device HBM->HBM promotion from a Streaming Prefill ring slot (zero PCIe!)."""
         flat = packed_device_buf[: self.slot_bytes]
-        wc, wf, wu, dc, df, du = flat.split(self.layout)
-        src_panels = (wc, wf, wu.view(torch.float32), dc, df, du.view(torch.float32))
+        src_panels = _split_expert_panels(flat, self.layout, self.weight_format)
         target_stream = torch.npu.current_stream(self.device) if stream is None else stream
         with torch.npu.device(self.device), torch.npu.stream(target_stream):
             for target, source in zip(self.weights, src_panels):
@@ -1734,7 +1820,7 @@ class UnifiedG32ExpertPool:
                 for row, swap in enumerate(plan):
                     layer_id, expert_id = swap.incoming
                     handle = self._layers[layer_id].handle
-                    handle.copy_expert_packed_npu(expert_id, self.staging.flat_views[bank][row])
+                    self._export_expert_to_host(handle, expert_id, self.staging.flat_views[bank][row])
                 export_ms = (time.perf_counter_ns() - t0) / 1e6
                 # Submit H2D on copy_stream from background thread to keep main decode thread stall-free!
                 copy_done = self._submit_upload(dst_slots, bank)
@@ -1959,6 +2045,7 @@ class UnifiedG32CacheManager:
         intermediate: int,
         topk: int = 6,
         device: str | torch.device | None = None,
+        weight_format: str = "quarot_g32",
     ) -> UnifiedG32ExpertPool | None:
         if not self.config.enabled:
             return None
@@ -1976,13 +2063,21 @@ class UnifiedG32CacheManager:
                     self.config,
                     device=dev,
                     topk=topk,
+                    weight_format=weight_format,
                 )
                 for cb in self._callbacks:
                     pool.register_telemetry_callback(cb)
                 self.pools[role] = pool
-            elif (pool.h, pool.i, pool.device) != (int(hidden), int(intermediate), dev):
+            elif (pool.h, pool.i, pool.device, pool.weight_format) != (
+                int(hidden),
+                int(intermediate),
+                dev,
+                str(weight_format),
+            ):
                 raise ValueError(
-                    f"role {role!r} geometry mismatch: {(hidden, intermediate, dev)} vs {(pool.h, pool.i, pool.device)}"
+                    f"role {role!r} geometry/format mismatch: "
+                    f"{(hidden, intermediate, dev, weight_format)} vs "
+                    f"{(pool.h, pool.i, pool.device, pool.weight_format)}"
                 )
             pool.register_layer(layer_id, handle, num_experts)
             return pool

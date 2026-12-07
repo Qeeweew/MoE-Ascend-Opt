@@ -234,6 +234,7 @@ def install():
 
     from moe_ascend_npu.integrations.moe import forward as offload_forward
     from moe_ascend_npu.integrations.qwen4 import (
+        extract_mid_hadamard,
         install_qwen4_patches,
         is_qwen4_g32_checkpoint,
     )
@@ -300,9 +301,10 @@ def install():
                 else:
                     bound.arguments["quant_method"] = CPUOffloadMethod(
                         weight_format=fmt,
-                        cache_config=cache_cfg if fmt == "quarot_g32" else None,
+                        cache_config=cache_cfg if not is_draft else None,
                         role="draft" if is_draft else "target",
                         model_family="dsv41",
+                        mid_hadamard=extract_mid_hadamard(hf_config, config) if fmt == "quarot_g32" else 32,
                     )
             elif is_qwen4_g32_checkpoint(hf_config, config):
                 prefix = str(bound.arguments.get("prefix", "") or "")
@@ -317,6 +319,7 @@ def install():
                         cache_config=cache_cfg,
                         role="target",
                         model_family="qwen4",
+                        mid_hadamard=extract_mid_hadamard(hf_config, config),
                     )
             elif (
                 str(bound.arguments.get("prefix", "") or "").startswith("mtp.")

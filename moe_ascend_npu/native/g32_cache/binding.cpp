@@ -95,11 +95,17 @@ void g32_cache_weighted_combine(const at::Tensor &hit_y, const at::Tensor &topk_
                                 const at::Tensor &hit_order, const at::Tensor &hit_route_idx,
                                 const at::Tensor &hit_meta, const at::Tensor &out_hit) {
     const auto device = hit_y.device();
-    TORCH_CHECK_VALUE(hit_y.scalar_type() == at::kBFloat16 || hit_y.scalar_type() == at::kFloat,
-                      "hit_y must be bfloat16 or float32");
+    int in_dtype = -1;
+    if (hit_y.scalar_type() == at::kFloat) {
+        in_dtype = g32_cache::kCombineInFp32;
+    } else if (hit_y.scalar_type() == at::kBFloat16) {
+        in_dtype = g32_cache::kCombineInBf16;
+    } else if (hit_y.scalar_type() == at::kHalf) {
+        in_dtype = g32_cache::kCombineInFp16;
+    }
+    TORCH_CHECK_VALUE(in_dtype >= 0, "hit_y must be bfloat16, float16, or float32");
     TORCH_CHECK_VALUE(out_hit.scalar_type() == at::kBFloat16 || out_hit.scalar_type() == at::kFloat,
                       "out_hit must be bfloat16 or float32");
-    const bool in_bf16 = hit_y.scalar_type() == at::kBFloat16;
     const bool out_bf16 = out_hit.scalar_type() == at::kBFloat16;
     check(hit_y, hit_y.scalar_type(), device);
     check(out_hit, out_hit.scalar_type(), device);
@@ -131,16 +137,17 @@ void g32_cache_weighted_combine(const at::Tensor &hit_y, const at::Tensor &topk_
         record(t, stream);
     const uint32_t workers = u32(core_count(device.index()));
     g32_cache::launch_weighted_combine(
-        stream.stream(), workers, in_bf16, out_bf16, ptr(hit_y), ptr(topk_weights),
+        stream.stream(), workers, in_dtype, out_bf16, ptr(hit_y), ptr(topk_weights),
         ptr(hit_order), ptr(hit_route_idx), ptr(hit_meta), ptr(out_hit),
         m, h, out_cap, topk_weights.numel());
 }
 
-void precompile_g32_cache(int64_t device, bool include_fp32_out, bool include_bf16_out) {
+void precompile_g32_cache(int64_t device, bool include_fp32_out, bool include_bf16_out,
+                          bool include_fp16_in) {
     const int dev = device < 0 ? int(c10_npu::current_device()) : int(device);
     c10_npu::NPUGuard guard(at::Device(c10::DeviceType::PrivateUse1, dev));
     const uint32_t workers = u32(core_count(dev));
-    g32_cache::precompile(workers, include_fp32_out, include_bf16_out);
+    g32_cache::precompile(workers, include_fp32_out, include_bf16_out, include_fp16_in);
 }
 
 } // namespace
@@ -157,7 +164,7 @@ TORCH_LIBRARY_FRAGMENT(moe_offload, m) {
           "Tensor hit_route_idx, Tensor hit_meta, Tensor(a!) out_hit) -> ()",
           &g32_cache_weighted_combine);
     m.def("precompile_g32_cache(int device=-1, bool include_fp32_out=True, "
-          "bool include_bf16_out=True) -> ()",
+          "bool include_bf16_out=True, bool include_fp16_in=True) -> ()",
           &precompile_g32_cache);
 }
 

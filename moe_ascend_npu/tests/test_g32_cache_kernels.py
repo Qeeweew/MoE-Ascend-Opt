@@ -132,7 +132,12 @@ def test_gather_and_combine_unit(ops):
     rng = torch.Generator().manual_seed(123)
     stream = torch.npu.Stream()
     for h in (2048, 2560, 5120):
-        for m, k, live in ((1, 6, 0), (1, 6, 1), (1, 8, 5), (4, 8, 17), (6, 6, 36), (16, 10, 83), (64, 8, 257), (128, 10, 911)):
+        shapes = [
+            (1, 6, 0), (1, 6, 1), (1, 6, 3), (1, 6, 6),
+            (2, 6, 7), (3, 6, 11), (4, 6, 15), (5, 6, 19), (6, 6, 0), (6, 6, 18), (6, 6, 36),
+            (1, 8, 5), (4, 8, 17), (16, 10, 83), (64, 8, 257), (128, 10, 911),
+        ]
+        for m, k, live in shapes:
             cap = m * k
             qx_cpu = torch.randint(-127, 128, (m, h), dtype=torch.int8, generator=rng)
             sc_cpu = torch.rand(m, dtype=torch.float32, generator=rng) + 0.01
@@ -160,33 +165,309 @@ def test_gather_and_combine_unit(ops):
                 assert (out_qx.cpu()[live:] == -128).all()
                 assert (out_sc.cpu()[live:] == -7.5).all()
 
-            # Test weighted_combine for both bf16 and fp32 outputs (plus stale non-zero initial out_hit!)
+            # Test weighted_combine for bf16, fp16, and fp32 inputs -> bf16 and fp32 outputs
+            # (always starting from stale non-zero out_hit to verify zero-hit/overwrite handling!)
             weights_cpu = torch.randn((m, k), dtype=torch.float32, generator=rng)
-            hit_y_cpu = torch.randn((cap, h), dtype=torch.bfloat16, generator=rng)
-            ref = torch.zeros((m, h), dtype=torch.float32)
             w_flat = weights_cpu.flatten()
-            for r in range(live):
-                tok = int(order_cpu[r].item())
-                w = float(w_flat[int(ridx_cpu[r].item())].item())
-                ref[tok] += hit_y_cpu[r].float() * w
-
             with torch.npu.stream(stream):
-                hit_y_d = hit_y_cpu.npu()
                 weights_d = weights_cpu.npu()
-                for out_dtype in (torch.bfloat16, torch.float32):
-                    out_hit = torch.full((m, h), 123.0, dtype=out_dtype, device="npu")
-                    ops.g32_cache_weighted_combine(hit_y_d, weights_d, order_d, ridx_d, meta_d, out_hit)
-                    stream.synchronize()
-                    got = out_hit.cpu().float()
-                    expected = ref.bfloat16().float() if out_dtype == torch.bfloat16 else ref
-                    if live == 0:
-                        assert got.count_nonzero() == 0
+            for in_dtype in (torch.bfloat16, torch.float16, torch.float32):
+                hit_y_cpu = torch.randn((cap, h), dtype=in_dtype, generator=rng)
+                ref = torch.zeros((m, h), dtype=torch.float32)
+                for r in range(live):
+                    tok = int(order_cpu[r].item())
+                    w = float(w_flat[int(ridx_cpu[r].item())].item())
+                    ref[tok] += hit_y_cpu[r].float() * w
+
+                with torch.npu.stream(stream):
+                    hit_y_d = hit_y_cpu.npu()
+                    for out_dtype in (torch.bfloat16, torch.float32):
+                        out_hit = torch.full((m, h), 123.0, dtype=out_dtype, device="npu")
+                        ops.g32_cache_weighted_combine(hit_y_d, weights_d, order_d, ridx_d, meta_d, out_hit)
+                        stream.synchronize()
+                        got = out_hit.cpu().float()
+                        expected = ref.bfloat16().float() if out_dtype == torch.bfloat16 else ref
+                        if live == 0:
+                            assert got.count_nonzero() == 0, (h, m, in_dtype, out_dtype)
+                        else:
+                            max_err = (got - expected).abs().max().item()
+                            rel = float((got - expected).norm() / expected.norm().clamp_min(1e-20))
+                            assert rel < (5e-3 if out_dtype == torch.bfloat16 else 1e-5), (
+                                h, m, live, in_dtype, out_dtype, rel, max_err
+                            )
+    print(
+        "PASS g32_cache_gather_qint8 & g32_cache_weighted_combine unit tests "
+        "(BF16/FP16/FP32 in -> BF16/FP32 out, non-default stream)",
+        flush=True,
+    )
+
+
+def test_route_split_dsv41_gather_fp16_combine(ops):
+    from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import load_library as load_dsv41
+
+    dsv41 = load_dsv41()
+    rng = torch.Generator().manual_seed(20261207)
+    stream = torch.npu.Stream()
+
+    # 1. Eager roundtrip: g32_cache_route_split -> dsv41::route_gather (BF16->FP16) -> g32_cache_weighted_combine (FP16->BF16/FP32)
+    eager_configs = [
+        # (name, H, E, cap, K, M_list)
+        ("DSV4.1-Flash", 5120, 384, 128, 6, (1, 2, 3, 4, 5, 6, 8)),
+        ("Qwen4-35B-A3B", 2048, 256, 64, 8, (1, 4)),
+        ("Qwen3.8-Flash-Next", 2560, 512, 128, 10, (1, 4)),
+    ]
+    for name, h, e_cnt, cap, k, m_list in eager_configs:
+        for m in m_list:
+            slots = m * k
+            scenarios = [
+                ("0pct_hit", m, 0.0),
+                ("partial_hit", m, 0.5),
+                ("100pct_hit", m, 1.0),
+                ("padded_vt0", 0, 0.5),
+            ]
+            if m > 1:
+                scenarios.append(("padded_vt_half", max(1, m // 2), 0.75))
+
+            for tag, vt, hit_frac in scenarios:
+                x_cpu = torch.randn((m, h), dtype=torch.bfloat16, generator=rng)
+                w_cpu = torch.randn((m, k), dtype=torch.float32, generator=rng)
+                slot_cpu = torch.full((e_cnt,), -1, dtype=torch.int32)
+                if hit_frac > 0.0:
+                    slot_cpu[:cap] = torch.arange(cap, dtype=torch.int32)
+                ids_cpu = torch.empty((m, k), dtype=torch.int32)
+                n_hit = int(round(k * hit_frac))
+                for tok in range(m):
+                    # Ensure mixed hit counts (including a 0-hit token on partial_hit when m > 1)
+                    tok_hits = 0 if (tag == "partial_hit" and m > 1 and tok == m - 1) else n_hit
+                    for j in range(k):
+                        if j < tok_hits:
+                            ids_cpu[tok, j] = (tok * k + j) % cap
+                        else:
+                            ids_cpu[tok, j] = cap + ((tok * k + j) % (e_cnt - cap))
+
+                ref_meta, ref_order, ref_ridx, ref_miss, _ = reference_route_split(
+                    ids_cpu, slot_cpu, vt, cap
+                )
+                live = int(ref_meta[1].item())
+
+                with torch.npu.stream(stream):
+                    x_d = x_cpu.npu()
+                    w_d = w_cpu.npu()
+                    ids_d = ids_cpu.npu()
+                    slot_d = slot_cpu.npu()
+                    vt_d = torch.tensor([vt], dtype=torch.int32, device="npu")
+                    hit_meta = torch.full((4 * (cap + 1),), 777, dtype=torch.int32, device="npu")
+                    hit_order = torch.full((slots,), -99, dtype=torch.int32, device="npu")
+                    hit_route_idx = torch.full((slots,), -99, dtype=torch.int32, device="npu")
+                    miss_ids = torch.full((m, k), 999, dtype=torch.int32, device="npu")
+                    hist = torch.zeros(e_cnt + 2, dtype=torch.int64, device="npu")
+                    sorted_x_fp16 = torch.full((slots, h), -77.0, dtype=torch.float16, device="npu")
+                    dummy_inverse = torch.full((slots,), -88, dtype=torch.int32, device="npu")
+
+                    ops.g32_cache_route_split(
+                        ids_d, slot_d, vt_d, hit_meta, hit_order, hit_route_idx,
+                        miss_ids, hist, cap, True,
+                    )
+                    dsv41.route_gather(x_d, hit_route_idx, hit_meta, sorted_x_fp16, dummy_inverse, k)
+                stream.synchronize()
+
+                assert torch.equal(miss_ids.cpu(), ref_miss), (name, m, tag)
+                got_sorted = sorted_x_fp16.cpu()
+                got_inv = dummy_inverse.cpu()
+                if live > 0:
+                    exp_sorted = x_cpu[ref_order.long()].float().to(torch.float16)
+                    assert torch.equal(got_sorted[:live], exp_sorted), (
+                        name, m, tag, (got_sorted[:live].float() - exp_sorted.float()).abs().max().item()
+                    )
+                    for pos in range(live):
+                        ridx = int(ref_ridx[pos].item())
+                        assert int(got_inv[ridx].item()) == pos, (name, m, tag, pos, ridx, got_inv[ridx].item())
+                if live < slots:
+                    assert (got_sorted[live:] == torch.tensor(-77.0, dtype=torch.float16)).all(), (name, m, tag)
+                hit_set = set(int(r) for r in ref_ridx.tolist())
+                for sidx in range(slots):
+                    if sidx not in hit_set:
+                        assert int(got_inv[sidx].item()) == -88, (name, m, tag, sidx, got_inv[sidx].item())
+
+                # Distinct per-row FP16 expert output simulation + combine (FP16 -> BF16 & FP16 -> FP32)
+                row_scale = torch.linspace(0.5, 1.5, slots, dtype=torch.float32).unsqueeze(1)
+                row_bias = torch.linspace(-0.25, 0.25, slots, dtype=torch.float32).unsqueeze(1)
+                hit_y_fp16_cpu = torch.full((slots, h), 99.0, dtype=torch.float16)
+                ref_comb = torch.zeros((m, h), dtype=torch.float32)
+                w_flat = w_cpu.flatten()
+                if live > 0:
+                    hit_y_fp16_cpu[:live] = (
+                        got_sorted[:live].float() * row_scale[:live] + row_bias[:live]
+                    ).to(torch.float16)
+                    for pos in range(live):
+                        tok = int(ref_order[pos].item())
+                        w = float(w_flat[int(ref_ridx[pos].item())].item())
+                        ref_comb[tok] += hit_y_fp16_cpu[pos].float() * w
+
+                with torch.npu.stream(stream):
+                    hit_y_d = hit_y_fp16_cpu.npu()
+                    for out_dtype in (torch.bfloat16, torch.float32):
+                        out_hit = torch.full((m, h), 123.0, dtype=out_dtype, device="npu")
+                        ops.g32_cache_weighted_combine(
+                            hit_y_d, w_d, hit_order, hit_route_idx, hit_meta, out_hit
+                        )
+                        stream.synchronize()
+                        got_out = out_hit.cpu().float()
+                        expected = ref_comb.bfloat16().float() if out_dtype == torch.bfloat16 else ref_comb
+                        if live == 0:
+                            assert got_out.count_nonzero() == 0, (name, m, tag, out_dtype)
+                        else:
+                            if vt < m:
+                                assert got_out[vt:].count_nonzero() == 0, (name, m, tag, out_dtype)
+                            rel = float((got_out - expected).norm() / expected.norm().clamp_min(1e-20))
+                            assert rel < (5e-3 if out_dtype == torch.bfloat16 else 1e-5), (
+                                name, m, tag, out_dtype, rel
+                            )
+    print(
+        "PASS eager route_split -> dsv41::route_gather (BF16->FP16) -> weighted_combine "
+        "(FP16->BF16/FP32) across DSV4.1/Qwen4/Qwen3.8",
+        flush=True,
+    )
+
+    # 2. NPUGraph capture & replay for route_split -> dsv41::route_gather -> weighted_combine (FP16->BF16 & FP16->FP32)
+    h, e_cnt, cap, k = 5120, 384, 128, 6
+    for m_cap in (1, 6):
+        slots = m_cap * k
+        x_d = torch.randn((m_cap, h), dtype=torch.bfloat16, generator=rng).npu()
+        ids_d = torch.randint(0, e_cnt, (m_cap, k), dtype=torch.int32, generator=rng).npu()
+        w_d = torch.randn((m_cap, k), dtype=torch.float32, generator=rng).npu()
+        slot_d = torch.full((e_cnt,), -1, dtype=torch.int32, device="npu")
+        slot_d[:cap] = torch.arange(cap, dtype=torch.int32, device="npu")
+        vt_d = torch.tensor([m_cap], dtype=torch.int32, device="npu")
+        hit_meta = torch.zeros(4 * (cap + 1), dtype=torch.int32, device="npu")
+        hit_order = torch.zeros(slots, dtype=torch.int32, device="npu")
+        hit_route_idx = torch.zeros(slots, dtype=torch.int32, device="npu")
+        miss_ids = torch.full((m_cap, k), -1, dtype=torch.int32, device="npu")
+        hist = torch.zeros(e_cnt + 2, dtype=torch.int64, device="npu")
+        sorted_x_fp16 = torch.empty((slots, h), dtype=torch.float16, device="npu")
+        dummy_inverse = torch.empty((slots,), dtype=torch.int32, device="npu")
+        out_bf16 = torch.empty((m_cap, h), dtype=torch.bfloat16, device="npu")
+        out_fp32 = torch.empty((m_cap, h), dtype=torch.float32, device="npu")
+
+        # Precompile before Graph capture
+        ops.precompile_g32_cache(-1, True, True, True)
+        dsv41.prepare_route_gather(x_d, hit_route_idx, hit_meta, sorted_x_fp16, dummy_inverse, k)
+
+        def graph_step():
+            ops.g32_cache_route_split(
+                ids_d, slot_d, vt_d, hit_meta, hit_order, hit_route_idx,
+                miss_ids, hist, cap, True,
+            )
+            dsv41.route_gather(x_d, hit_route_idx, hit_meta, sorted_x_fp16, dummy_inverse, k)
+            ops.g32_cache_weighted_combine(
+                sorted_x_fp16, w_d, hit_order, hit_route_idx, hit_meta, out_bf16
+            )
+            ops.g32_cache_weighted_combine(
+                sorted_x_fp16, w_d, hit_order, hit_route_idx, hit_meta, out_fp32
+            )
+
+        # Warmup once on stream
+        with torch.npu.stream(stream):
+            graph_step()
+        stream.synchronize()
+
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=stream):
+            graph_step()
+        stream.synchronize()
+
+        hist.zero_()
+        expected_hist = torch.zeros(e_cnt + 2, dtype=torch.int64)
+        replay_cases = [
+            ("0pct_hit", m_cap, 0.0, False),
+            ("100pct_hit", m_cap, 1.0, False),
+            ("partial_hit", m_cap, 0.5, False),
+            ("padded_vt1_100pct", 1, 1.0, True),
+            ("padded_vt_mid_perm", max(1, m_cap // 2), 0.6, True),
+            ("padded_vt0", 0, 1.0, False),
+            ("100pct_hit_post_zero", m_cap, 1.0, True),
+        ]
+        for r_idx, (r_tag, vt, hit_frac, permute) in enumerate(replay_cases):
+            x_cpu = torch.randn((m_cap, h), dtype=torch.bfloat16, generator=rng)
+            w_cpu = torch.randn((m_cap, k), dtype=torch.float32, generator=rng)
+            slot_cpu = torch.full((e_cnt,), -1, dtype=torch.int32)
+            if hit_frac > 0.0:
+                if permute:
+                    perm = torch.randperm(e_cnt, generator=rng)[:cap]
+                    slot_cpu[perm] = torch.arange(cap, dtype=torch.int32)
+                    resident = perm.tolist()
+                    non_resident = [e for e in range(e_cnt) if int(slot_cpu[e].item()) < 0]
+                else:
+                    slot_cpu[:cap] = torch.arange(cap, dtype=torch.int32)
+                    resident = list(range(cap))
+                    non_resident = list(range(cap, e_cnt))
+            else:
+                resident = []
+                non_resident = list(range(e_cnt))
+
+            ids_cpu = torch.empty((m_cap, k), dtype=torch.int32)
+            n_hit = int(round(k * hit_frac)) if resident else 0
+            for tok in range(m_cap):
+                tok_hits = 0 if (r_tag == "partial_hit" and m_cap > 1 and tok == m_cap - 1) else n_hit
+                for j in range(k):
+                    if j < tok_hits and resident:
+                        ids_cpu[tok, j] = resident[(tok * k + j + r_idx) % len(resident)]
                     else:
-                        max_err = (got - expected).abs().max().item()
-                        tol = 2e-2 if out_dtype == torch.bfloat16 else 1e-4
-                        rel = float((got - expected).norm() / expected.norm().clamp_min(1e-20))
-                        assert rel < (5e-3 if out_dtype == torch.bfloat16 else 1e-5), (h, m, live, out_dtype, rel, max_err)
-    print("PASS g32_cache_gather_qint8 & g32_cache_weighted_combine unit tests (BF16/FP32, non-default stream)", flush=True)
+                        ids_cpu[tok, j] = non_resident[(tok * k + j + r_idx) % len(non_resident)]
+
+            x_d.copy_(x_cpu)
+            ids_d.copy_(ids_cpu)
+            w_d.copy_(w_cpu)
+            slot_d.copy_(slot_cpu)
+            vt_d.fill_(vt)
+            out_bf16.fill_(77.0)
+            out_fp32.fill_(77.0)
+            torch.npu.synchronize()
+
+            graph.replay()
+            torch.npu.synchronize()
+
+            ref_meta, ref_order, ref_ridx, ref_miss, ref_hdelta = reference_route_split(
+                ids_cpu, slot_cpu, vt, cap
+            )
+            live = int(ref_meta[1].item())
+            expected_hist += ref_hdelta
+            assert torch.equal(hist.cpu(), expected_hist), (m_cap, r_tag)
+            assert torch.equal(miss_ids.cpu(), ref_miss), (m_cap, r_tag)
+
+            if live > 0:
+                exp_sorted = x_cpu[ref_order.long()].float().to(torch.float16)
+                assert torch.equal(sorted_x_fp16.cpu()[:live], exp_sorted), (m_cap, r_tag)
+                inv_cpu = dummy_inverse.cpu()
+                for pos in range(live):
+                    assert int(inv_cpu[int(ref_ridx[pos].item())].item()) == pos, (m_cap, r_tag, pos)
+
+            ref_comb = torch.zeros((m_cap, h), dtype=torch.float32)
+            w_flat = w_cpu.flatten()
+            for pos in range(live):
+                tok = int(ref_order[pos].item())
+                w = float(w_flat[int(ref_ridx[pos].item())].item())
+                ref_comb[tok] += x_cpu[tok].float().to(torch.float16).float() * w
+
+            got_bf16 = out_bf16.cpu().float()
+            got_fp32 = out_fp32.cpu().float()
+            if live == 0:
+                assert got_bf16.count_nonzero() == 0, (m_cap, r_tag)
+                assert got_fp32.count_nonzero() == 0, (m_cap, r_tag)
+            else:
+                if vt < m_cap:
+                    assert got_bf16[vt:].count_nonzero() == 0, (m_cap, r_tag)
+                    assert got_fp32[vt:].count_nonzero() == 0, (m_cap, r_tag)
+                exp_bf16 = ref_comb.bfloat16().float()
+                rel_bf16 = float((got_bf16 - exp_bf16).norm() / exp_bf16.norm().clamp_min(1e-20))
+                rel_fp32 = float((got_fp32 - ref_comb).norm() / ref_comb.norm().clamp_min(1e-20))
+                assert rel_bf16 < 5e-3, (m_cap, r_tag, rel_bf16)
+                assert rel_fp32 < 1e-5, (m_cap, r_tag, rel_fp32)
+    print(
+        "PASS NPUGraph capture & 7-case replay for route_split -> dsv41::route_gather -> "
+        "weighted_combine (FP16->BF16/FP32, DSV4.1 H=5120 M_cap=1,6)",
+        flush=True,
+    )
 
 
 def make_g32_fixtures(h, i, count, seed=31):
@@ -196,8 +477,10 @@ def make_g32_fixtures(h, i, count, seed=31):
         parts = []
         for n, k in ((i, h), (i, h), (h, i)):
             w = torch.randint(256, (n, k // 2), dtype=torch.uint8, generator=gen)
-            factors = torch.randint(256, (n, k // 64), dtype=torch.uint8, generator=gen)
-            unit = torch.linspace(0.0006 + 0.0001 * (e % 7), 0.0018 + 0.0001 * (e % 7), n).view(torch.uint8).reshape(n, 4)
+            idx = torch.randint(31, (n, k // 32), generator=gen)
+            factors = torch.where(idx < 15, idx - 15, idx - 14).to(torch.int8).view(torch.uint8)
+            signs = torch.where((torch.arange(n) + e) % 2 == 0, 1.0, -1.0)
+            unit = (torch.linspace(0.0006 + 0.0001 * (e % 7), 0.0018 + 0.0001 * (e % 7), n) * signs).view(torch.uint8).reshape(n, 4)
             parts.extend((w, torch.cat((factors, unit), 1)))
         experts.append(parts)
     return experts
@@ -226,14 +509,15 @@ def pack_cache_slots(cpu_engine, expert_ids, device="npu"):
     return (w13_c, w13_f, w13_u), (w2_c, w2_f, w2_u)
 
 
-def test_hybrid_e2e_and_graph(ops, name, e_cnt, cap, h, i, k, limit, threads=4):
+def test_hybrid_e2e_and_graph(ops, name, e_cnt, cap, h, i, k, limit, mid_hadamard=32, threads=4):
     from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import load_library as load_dsv41
 
     dsv41 = load_dsv41()
     swiglu_limit = float(limit) if (math.isfinite(limit) and limit > 0.0) else 3.4e38
+    clipped = math.isfinite(limit) and limit > 0.0
 
-    fixtures = make_g32_fixtures(h, i, e_cnt, seed=500 + i)
-    cpu_engine = torch.classes.nanovllm.QuaRotG32MoE(e_cnt, h, i, 4, [], threads, limit, True, True)
+    fixtures = make_g32_fixtures(h, i, e_cnt, seed=500 + i + mid_hadamard)
+    cpu_engine = torch.classes.nanovllm.QuaRotG32MoE(e_cnt, h, i, 4, [], threads, limit, True, True, mid_hadamard)
     for e, parts in enumerate(fixtures):
         cpu_engine.load_expert(e, *parts)
 
@@ -243,8 +527,12 @@ def test_hybrid_e2e_and_graph(ops, name, e_cnt, cap, h, i, k, limit, threads=4):
     # Precompile all NPU kernels before any Graph capture
     ops.precompile_g32_cache()
     dsv41.precompile_h32_quant(h, True, False)
-    dsv41.precompile_h32_quant(i, True, True)
-    dsv41.precompile_grouped_gemm("int4_g32", h, 2 * i); dsv41.precompile_swiglu_h32_quant(i, True)
+    if mid_hadamard == 32:
+        dsv41.precompile_h32_quant(i, True, True)
+    else:
+        dsv41.precompile_h32_quant(i, True, True, mid_hadamard)
+    dsv41.precompile_grouped_gemm("int4_g32", h, 2 * i)
+    dsv41.precompile_swiglu_h32_quant(i, True, True, clipped, mid_hadamard)
     dsv41.precompile_grouped_gemm("int4_g32", i, h)
     scratch1_bytes = dsv41.int4_g32_a8_scratch(h, 2 * i, 0)
     scratch2_bytes = dsv41.int4_g32_a8_scratch(i, h, 0)
@@ -295,10 +583,10 @@ def test_hybrid_e2e_and_graph(ops, name, e_cnt, cap, h, i, k, limit, threads=4):
         ops.g32_cache_gather_qint8(b["qx"], b["sx"], b["hit_order"], b["hit_meta"], b["hit_qx"], b["hit_sx"])
         dsv41.int4_g32_a8(b["hit_qx"], w13[0], w13[1], w13[2], b["hit_sx"], b["hit_meta"], b["hit_gu"], scratch1, False)
         if fused_swiglu:
-            dsv41.swiglu_h32_quant(b["hit_gu"], b["hit_qmid"], b["hit_smid"], swiglu_limit, b["hit_meta"][1:2])
+            dsv41.swiglu_h32_quant(b["hit_gu"], b["hit_qmid"], b["hit_smid"], swiglu_limit, b["hit_meta"][1:2], True, mid_hadamard)
         else:
             dsv41.swiglu(b["hit_gu"], b["hit_gu"], b["hit_meta"][1:2], b["hit_mid"], swiglu_limit, True)
-            dsv41.h32_quant(b["hit_mid"], b["hit_qmid"], b["hit_smid"], True, b["hit_meta"][1:2])
+            dsv41.h32_quant(b["hit_mid"], b["hit_qmid"], b["hit_smid"], True, b["hit_meta"][1:2], mid_hadamard)
         dsv41.int4_g32_a8(b["hit_qmid"], w2[0], w2[1], w2[2], b["hit_smid"], b["hit_meta"], b["hit_y"], scratch2, False)
         ops.g32_cache_weighted_combine(b["hit_y"], b["topk_weights"], b["hit_order"], b["hit_route_idx"], b["hit_meta"], b["out_hit"])
         # Join CPU miss branch & sum
@@ -444,7 +732,7 @@ def test_hybrid_e2e_and_graph(ops, name, e_cnt, cap, h, i, k, limit, threads=4):
     print(f"PASS {name} ({h},{i}) captured NPU Graph with 6 live slot_table/valid_tokens replays + exact histogram", flush=True)
 
 
-def run_benchmarks(ops):
+def run_benchmarks(ops, include_hybrid=True):
     from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import load_library as load_dsv41
 
     dsv41 = load_dsv41()
@@ -509,7 +797,9 @@ def run_benchmarks(ops):
             sx = torch.rand(m, dtype=torch.float32, generator=rng).npu()
             out_qx = torch.empty((slots, h), dtype=torch.int8, device="npu")
             out_sx = torch.empty((slots,), dtype=torch.float32, device="npu")
-            hit_y = torch.randn((slots, h), dtype=torch.bfloat16, generator=rng).npu()
+            hit_y_bf16 = torch.randn((slots, h), dtype=torch.bfloat16, generator=rng).npu()
+            hit_y_fp16 = torch.randn((slots, h), dtype=torch.float16, generator=rng).npu()
+            hit_y_fp32 = torch.randn((slots, h), dtype=torch.float32, generator=rng).npu()
             weights = torch.rand((m, k), dtype=torch.float32, generator=rng).npu()
             out_hit_bf16 = torch.empty((m, h), dtype=torch.bfloat16, device="npu")
             out_hit_fp32 = torch.empty((m, h), dtype=torch.float32, device="npu")
@@ -518,14 +808,23 @@ def run_benchmarks(ops):
             ops.g32_cache_route_split(topk_d, slot_d, vt_d, hit_meta, hit_order, hit_route_idx, miss_ids, hist, cap, True)
             torch.npu.synchronize()
 
-            bench_op(f"route_split   M={m} (track=True)", lambda: ops.g32_cache_route_split(
+            bench_op(f"route_split        M={m} (track=True)", lambda: ops.g32_cache_route_split(
                 topk_d, slot_d, vt_d, hit_meta, hit_order, hit_route_idx, miss_ids, hist, cap, True))
-            bench_op(f"gather_qint8  M={m} (H={h})", lambda: ops.g32_cache_gather_qint8(
+            bench_op(f"gather_qint8       M={m} (H={h})", lambda: ops.g32_cache_gather_qint8(
                 qx, sx, hit_order, hit_meta, out_qx, out_sx))
-            bench_op(f"combine_bf16  M={m} (H={h})", lambda: ops.g32_cache_weighted_combine(
-                hit_y, weights, hit_order, hit_route_idx, hit_meta, out_hit_bf16))
-            bench_op(f"combine_fp32  M={m} (H={h})", lambda: ops.g32_cache_weighted_combine(
-                hit_y, weights, hit_order, hit_route_idx, hit_meta, out_hit_fp32))
+            bench_op(f"combine_bf16->bf16 M={m} (H={h})", lambda: ops.g32_cache_weighted_combine(
+                hit_y_bf16, weights, hit_order, hit_route_idx, hit_meta, out_hit_bf16))
+            bench_op(f"combine_bf16->fp32 M={m} (H={h})", lambda: ops.g32_cache_weighted_combine(
+                hit_y_bf16, weights, hit_order, hit_route_idx, hit_meta, out_hit_fp32))
+            bench_op(f"combine_fp16->bf16 M={m} (H={h})", lambda: ops.g32_cache_weighted_combine(
+                hit_y_fp16, weights, hit_order, hit_route_idx, hit_meta, out_hit_bf16))
+            bench_op(f"combine_fp16->fp32 M={m} (H={h})", lambda: ops.g32_cache_weighted_combine(
+                hit_y_fp16, weights, hit_order, hit_route_idx, hit_meta, out_hit_fp32))
+            bench_op(f"combine_fp32->bf16 M={m} (H={h})", lambda: ops.g32_cache_weighted_combine(
+                hit_y_fp32, weights, hit_order, hit_route_idx, hit_meta, out_hit_bf16))
+
+    if not include_hybrid:
+        return
 
     # 2. Full Hybrid Layer Benchmark (4 NUMA x 20 threads = 80 CPU workers):
     #    Async overlap vs Serial vs 100% CPU vs 100% NPU (in-Graph)
@@ -656,6 +955,7 @@ def main():
     parser.add_argument("--cpu-lib", required=True, type=Path)
     parser.add_argument("--native-dir", required=True, type=Path)
     parser.add_argument("--bench", action="store_true")
+    parser.add_argument("--standalone-bench", action="store_true")
     args = parser.parse_args()
 
     torch.set_num_threads(1)
@@ -665,14 +965,18 @@ def main():
 
     ops = load_offload(str(args.native_dir.resolve()))
     ops.precompile_g32_cache()
-    print("PASS precompile_g32_cache()", flush=True)
+    ops.precompile_g32_cache(-1, True, True)
+    ops.precompile_g32_cache(-1, True, True, True)
+    ops.precompile_g32_cache(-1, True, True, False)
+    print("PASS precompile_g32_cache() (default + 3-arg compat + include_fp16_in=True/False)", flush=True)
 
     test_route_split_unit(ops)
     test_gather_and_combine_unit(ops)
-    test_hybrid_e2e_and_graph(ops, "Qwen4-35B-A3B", 32, 16, 2048, 512, 8, float("inf"))
-    test_hybrid_e2e_and_graph(ops, "DSV4.1-Flash", 24, 12, 5120, 2304, 6, 10.0)
-    if args.bench:
-        run_benchmarks(ops)
+    test_route_split_dsv41_gather_fp16_combine(ops)
+    test_hybrid_e2e_and_graph(ops, "Qwen4-35B-A3B-H128", 32, 16, 2048, 512, 8, float("inf"), mid_hadamard=128)
+    test_hybrid_e2e_and_graph(ops, "DSV4.1-Flash-H32", 24, 12, 5120, 2304, 6, 10.0, mid_hadamard=32)
+    if args.bench or args.standalone_bench:
+        run_benchmarks(ops, include_hybrid=args.bench)
     print("\nALL g32_cache KERNEL TESTS PASSED", flush=True)
 
 

@@ -61,6 +61,14 @@ bool pack_weight_panels(PackedWeights& out, const uint8_t* values,
 void repack_npu_panels(const PackedWeights& source, uint8_t* values, uint8_t* scales,
                        size_t panel_begin, size_t panel_end);
 
+// Repack N16 tiles [tile_begin, tile_end) into sglang 1C2V grouped_gemm_mxfp4
+// NZ C0=16 packed codes ([N/16, total_k, 8 bytes]) and compact sign-tagged FP16
+// high-byte scales ([N/16, total_k/32, 16 bytes]). Supports K-sharded writes via
+// total_k and k_offset (both multiples of 32); source.n must be divisible by 16.
+void repack_npu_grouped_tiles(const PackedWeights& source, uint8_t* packed_dst,
+                              uint8_t* scales_dst, size_t total_k, size_t k_offset,
+                              size_t tile_begin, size_t tile_end);
+
 // Finite FP32 activations, lda >= K, no batch size limit. Zero blocks use scale 0.
 PackedActivations quantize_activations(int m, int k, const float* a, int lda);
 void quantize_block32(const float* input, int8_t* values, float* scale);

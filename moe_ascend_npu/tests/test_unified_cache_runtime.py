@@ -52,7 +52,7 @@ from moe_ascend_npu.offload.prefill import StreamedMoE
 # ---------------------------------------------------------------------------
 
 def pack_g32_relaxed(codes: torch.Tensor, metadata: torch.Tensor):
-    """Exact SGLang 1C2V int4_g32_a8 packing supporting depth%32==0 and width%64==0."""
+    """Exact SGLang Option A 1C2V int4_g32_a8 packing supporting depth%32==0 and width%64==0."""
     width, packed = codes.shape
     depth = 2 * packed
     if (
@@ -63,7 +63,7 @@ def pack_g32_relaxed(codes: torch.Tensor, metadata: torch.Tensor):
         or depth < 256
         or depth % 32 != 0
         or width % 64 != 0
-        or metadata.shape != (width, depth // 64 + 4)
+        or metadata.shape != (width, depth // 32 + 4)
     ):
         raise ValueError(f"invalid G32 tensor shape codes={tuple(codes.shape)} meta={tuple(metadata.shape)}")
     stripe = next(
@@ -80,13 +80,11 @@ def pack_g32_relaxed(codes: torch.Tensor, metadata: torch.Tensor):
     slab[..., 0, :] = (even & 15) | (odd << 4)
     slab[..., 1, :] = (even >> 4) | (odd & 240)
     data = metadata.numpy()
-    nibbles = data[:, :-4].reshape(-1, stripe, groups // 2).transpose(0, 2, 1)
-    even, odd = nibbles[..., ::2], nibbles[..., 1::2]
-    factors = np.empty(even.shape[:-1] + (2, stripe // 2), np.uint8)
-    factors[..., 0, :] = (even & 15) | (odd << 4)
-    factors[..., 1, :] = (even >> 4) | (odd & 240)
+    factors = np.ascontiguousarray(
+        data[:, :-4].reshape(width // stripe, stripe, groups).transpose(0, 2, 1)
+    )
     channel = data[:, -4:].copy().view("<f4").reshape(-1)
-    if not np.all(np.isfinite(channel) & (channel > 0)):
+    if not np.all(np.isfinite(channel) & (channel != 0)):
         raise ValueError("invalid INT4 channel scale")
     return tuple(torch.from_numpy(v.reshape(-1)) for v in (slab, factors, channel))
 
@@ -100,20 +98,22 @@ def decode_g32_expert(parts):
     result = []
     for w, s in zip(parts[::2], parts[1::2]):
         unit = s[:, -4:].contiguous().view(torch.float32).flatten()
-        factor = _unpack_int4(s[:, :-4]) + 9
+        factor = s[:, :-4].contiguous().view(torch.int8).int()
         values = (_unpack_int4(w).reshape(*factor.shape, 32) * factor[:, :, None]).flatten(1)
         result.append((values.to(torch.float64), unit))
     return result
 
 
-def sylvester_h32_quantize(x: torch.Tensor, interleaved: bool):
+def sylvester_h32_quantize(x: torch.Tensor, interleaved: bool, hadamard_size: int = 32):
     if interleaved:
         x = x.reshape(-1, 32, 8).transpose(1, 2).reshape_as(x)
     signs = torch.tensor([[1.0, 1.0], [1.0, -1.0]], dtype=torch.float64)
     mat = signs
-    for _ in range(4):
+    n = 2
+    while n < hadamard_size:
         mat = torch.kron(mat, signs)
-    y = (x.double().reshape(-1, 32) @ mat).reshape_as(x).float()
+        n *= 2
+    y = (x.double().reshape(-1, hadamard_size) @ mat).reshape_as(x).float()
     peak = y.abs().amax(1, keepdim=True)
     scale = torch.where(peak > 0, peak / 127.0, 1.0)
     return torch.round(y * scale.reciprocal()).double(), scale
@@ -127,6 +127,7 @@ def reference_g32_moe(
     *,
     limit: float,
     interleaved: bool,
+    mid_hadamard: int = 32,
     fp32_mid: bool = False,
 ) -> torch.Tensor:
     def _proj(act, weight):
@@ -134,7 +135,7 @@ def reference_g32_moe(
         w, unit = weight
         return (((codes @ w.T).float() * unit) * scale).bfloat16().float()
 
-    q, d = sylvester_h32_quantize(x, False)
+    q, d = sylvester_h32_quantize(x, False, 32)
     out = torch.zeros_like(x, dtype=torch.float32)
     for e, (gate, up, down) in enumerate(decoded_weights):
         rows, slots = torch.where(ids == e)
@@ -149,7 +150,7 @@ def reference_g32_moe(
         mid = F.silu(a) * b
         if not fp32_mid:
             mid = mid.bfloat16()
-        val = _proj(sylvester_h32_quantize(mid, interleaved), down)
+        val = _proj(sylvester_h32_quantize(mid, interleaved, mid_hadamard), down)
         out.index_add_(0, rows, val * routing[rows, slots, None])
     return out
 
@@ -161,8 +162,10 @@ def make_synthetic_g32_experts(num_experts: int, h: int, i: int, seed: int = 31)
         parts = []
         for n, k in ((i, h), (i, h), (h, i)):
             w = torch.randint(256, (n, k // 2), dtype=torch.uint8, generator=gen)
-            factors = torch.randint(256, (n, k // 64), dtype=torch.uint8, generator=gen)
-            unit = torch.linspace(0.0011, 0.0021, n).view(torch.uint8).reshape(n, 4)
+            idx = torch.randint(31, (n, k // 32), generator=gen)
+            factors = torch.where(idx < 15, idx - 15, idx - 14).to(torch.int8).view(torch.uint8)
+            signs = torch.where(torch.arange(n) % 2 == 0, 1.0, -1.0)
+            unit = (torch.linspace(0.0011, 0.0021, n) * signs).view(torch.uint8).reshape(n, 4)
             parts.extend((w, torch.cat((factors, unit), 1).contiguous()))
         experts.append(parts)
     return experts
@@ -205,8 +208,9 @@ class MockPackedG32Engine:
     """Pure-Python/NumPy G32 engine supporting I%64==0 (e.g. I=640) and unclipped SwiGLU
     before Subagent 2's updated cpu_moe binary is merged."""
 
-    def __init__(self, experts, h: int, i: int, limit: float):
+    def __init__(self, experts, h: int, i: int, limit: float, *, mid_hadamard: int = 32):
         self.h, self.i, self.limit = h, i, float(limit)
+        self._mid_hadamard = int(mid_hadamard)
         self.interleaved = (i % 256 == 0)
         self.layout = list(g32_packed_layout(h, i))
         self.decoded = [decode_g32_expert(p) for p in experts]
@@ -216,6 +220,9 @@ class MockPackedG32Engine:
             p2 = pack_g32_relaxed(w2, s2)
             self.packed.append(torch.cat([t.view(torch.uint8).flatten() for t in (*p13, *p2)]))
         self.export_calls = 0
+
+    def mid_hadamard(self):
+        return self._mid_hadamard
 
     def weight_format(self):
         return "quarot_g32"
@@ -238,6 +245,7 @@ class MockPackedG32Engine:
             self.decoded,
             limit=self.limit,
             interleaved=self.interleaved,
+            mid_hadamard=self._mid_hadamard,
             fp32_mid=self.interleaved,
         )
 
@@ -592,12 +600,12 @@ def test_streaming_prefill_coresidency_real_dsv41_weights(model_dir: Path):
 # ---------------------------------------------------------------------------
 
 def test_qwen4_geometries_i512_i640_unclipped_swiglu():
-    print("\n[Test 3] Qwen4 geometries (I=512 & I=640 non-256, unclipped SwiGLU limit=0.0)...", flush=True)
-    for H, I in ((2048, 512), (2048, 640)):
+    print("\n[Test 3] Qwen4 geometries (I=512 & I=640 non-256, unclipped SwiGLU limit=0.0, midH=32 & 128)...", flush=True)
+    for H, I, mid_h in ((2048, 512, 32), (2048, 512, 128), (2048, 640, 32), (2048, 640, 128)):
         E = 4
         interleaved = (I % 256 == 0)
-        experts = make_synthetic_g32_experts(E, H, I, seed=300 + I)
-        mock_eng = MockPackedG32Engine(experts, H, I, limit=0.0)
+        experts = make_synthetic_g32_experts(E, H, I, seed=300 + I + mid_h)
+        mock_eng = MockPackedG32Engine(experts, H, I, limit=0.0, mid_hadamard=mid_h)
         cfg = UnifiedCacheConfig(
             active_slots=2,
             spare_slots=2,
@@ -618,12 +626,13 @@ def test_qwen4_geometries_i512_i640_unclipped_swiglu():
             tile_rows=32,
             slots=2,
             limit=0.0,
+            mid_hadamard=mid_h,
             topk=2,
             cache_pool=pool,
             layer_id=0,
             prefill_warmstart=True,
         )
-        gen = torch.Generator().manual_seed(500 + I)
+        gen = torch.Generator().manual_seed(500 + I + mid_h)
         x_cpu = torch.randn(16, H, generator=gen).bfloat16()
         ids_cpu = torch.tensor([[0, 1]] * 12 + [[2, 3]] * 4, dtype=torch.int32)
         w_cpu = torch.full((16, 2), 0.5, dtype=torch.float32)
@@ -632,7 +641,7 @@ def test_qwen4_geometries_i512_i640_unclipped_swiglu():
         t1 = streamed.start(x_cpu.npu(), ids_cpu.npu(), w_cpu.npu())
         out_p1 = streamed.finish(t1)
         err_p1 = rel_l2(out_p1, ref)
-        assert err_p1 < 0.01, f"H={H} I={I} unclipped prefill failed: rel_l2={err_p1}"
+        assert err_p1 < 0.01, f"H={H} I={I} midH={mid_h} unclipped prefill failed: rel_l2={err_p1}"
         assert t1.promoted_experts == 2
 
         # Second prefill hits promoted experts 0, 1 with 0 PCIe exports!
@@ -644,14 +653,14 @@ def test_qwen4_geometries_i512_i640_unclipped_swiglu():
 
         # Verify HybridG32Executor in BOTH eager (partial hit + aux_stream shared_fn) AND NPUGraph (100% hit)
         bridge = MockCPUBridge(mock_eng)
-        hybrid = HybridG32Executor(pool, 0, bridge, limit=0.0, use_aux_stream=True)
+        hybrid = HybridG32Executor(pool, 0, bridge, limit=0.0, mid_hadamard=mid_h, use_aux_stream=True)
         shared_bias = torch.randn(H, H, generator=gen).bfloat16().npu() * 0.01
         shared_fn = lambda inp, _q: inp @ shared_bias
 
         out_hyb = hybrid(x_cpu.npu(), ids_cpu.npu(), w_cpu.npu(), shared_fn=shared_fn)
         ref_with_shared = ref + (x_cpu.npu() @ shared_bias).cpu()
         err_hyb = rel_l2(out_hyb, ref_with_shared)
-        assert err_hyb < 0.01, f"H={H} I={I} hybrid+aux_stream failed: rel_l2={err_hyb}"
+        assert err_hyb < 0.01, f"H={H} I={I} midH={mid_h} hybrid+aux_stream failed: rel_l2={err_hyb}"
 
         # NPUGraph replay for 100%-hit decode on I=512 and I=640!
         stream = torch.npu.Stream()
@@ -672,8 +681,8 @@ def test_qwen4_geometries_i512_i640_unclipped_swiglu():
         g.replay()
         stream.synchronize()
         err_g = rel_l2(out_g, ref_hit)
-        assert err_g < 0.01, f"H={H} I={I} Graph replay failed: rel_l2={err_g}"
-        print(f"  H={H} I={I} (interleaved={interleaved}, limit=0.0): prefill_rel_l2={err_p1:.6g}, "
+        assert err_g < 0.01, f"H={H} I={I} midH={mid_h} Graph replay failed: rel_l2={err_g}"
+        print(f"  H={H} I={I} midH={mid_h} (interleaved={interleaved}, limit=0.0): prefill_rel_l2={err_p1:.6g}, "
               f"resident_skip_rel_l2={err_p2:.6g}, hybrid_aux_rel_l2={err_hyb:.6g}, graph_rel_l2={err_g:.6g}")
         pool.close()
     print("PASS Test 3!", flush=True)
@@ -686,6 +695,7 @@ def test_qwen4_geometries_i512_i640_unclipped_swiglu():
 def test_multi_model_plugin_and_qwen4_integration():
     print("\n[Test 4] Multi-model SGLang Plugin CLI/Env + Qwen4 SparseMoeBlock Integration...", flush=True)
     from moe_ascend_npu.integrations.qwen4 import (
+        extract_mid_hadamard,
         is_qwen4_g32_checkpoint,
         is_qwen4_model_config,
         qwen4_moe_forward,
@@ -699,6 +709,7 @@ def test_multi_model_plugin_and_qwen4_integration():
         text_config=SimpleNamespace(
             model_type="qwen4_moe_text",
             moe_format="quarot_h32_int4_g32_v1",
+            quarot_g32_mid_hadamard=128,
             hidden_size=2048,
             moe_intermediate_size=512,
         ),
@@ -710,6 +721,8 @@ def test_multi_model_plugin_and_qwen4_integration():
     )
     assert is_qwen4_model_config(qwen4_cfg)
     assert is_qwen4_g32_checkpoint(qwen4_cfg)
+    assert extract_mid_hadamard(qwen4_cfg) == 128
+    assert extract_mid_hadamard(qwen4_bf16_cfg) == 32
     assert not is_qwen4_g32_checkpoint(qwen4_bf16_cfg)
 
     # 4b. UnifiedCacheConfig env & CLI override validation
@@ -956,12 +969,116 @@ def simulate_hetero_trace():
     print("PASS Test 5!", flush=True)
 
 
+def test_native_mxfp4_unified_cache_and_coresidency(model_dir: Path):
+    """Test 6: Native DeepSeek-V4.1-Flash MXFP4 unified cache, NPUGraph swap & streaming co-residency."""
+    print(f"\n[Test 6] Native MXFP4 Unified Cache + Streaming Co-Residency ({model_dir})...", flush=True)
+    index = json.loads((model_dir / "model.safetensors.index.json").read_text())["weight_map"]
+    sample = next(k for k in index if "experts.0." in k and "layers.0." in k and k.endswith(".weight"))
+    prefix = sample.split("experts.0.")[0] + "experts"
+    E, H, I, K = 8, 5120, 2304, 6
+    dev = torch.device("npu:0")
+
+    def _load(name: str) -> torch.Tensor:
+        with safe_open(model_dir / index[name], framework="pt", device="cpu") as sf:
+            return sf.get_tensor(name).view(torch.uint8).contiguous()
+
+    def _scale_key(wkey: str) -> str:
+        s = wkey[: -len(".weight")] + ".scale"
+        return s if s in index else wkey + "_scale_inv"
+
+    engine = torch.classes.nanovllm.MXFP4MoE(E, H, I, 4, [], 16, 10.0, True)
+    for e in range(E):
+        w1, w3, w2 = f"{prefix}.{e}.w1.weight", f"{prefix}.{e}.w3.weight", f"{prefix}.{e}.w2.weight"
+        engine.load_expert(e, _load(w1), _load(_scale_key(w1)), _load(w3), _load(_scale_key(w3)), _load(w2), _load(_scale_key(w2)))
+
+    def _cpu_ref(x_npu, ids_npu, w_npu):
+        return engine.forward(x_npu.float().cpu(), ids_npu.cpu(), w_npu.cpu()).to(x_npu.dtype)
+
+    cfg = UnifiedCacheConfig(active_slots=4, spare_slots=2, policy="cost_aware", prefill_warmstart=True, auto_scale_spare=False)
+    pool = UnifiedG32ExpertPool(H, I, cfg, device=dev, topk=K, weight_format="mxfp4")
+    pool.register_layer(0, engine, E)
+    pool.initialize(seed_owners=[(0, 0), (0, 1), (0, 2), (0, 3)])
+    bridge = CPUBridge(engine)
+    executor = HybridG32Executor(pool, 0, bridge, limit=10.0, backend="native")
+
+    # Zero-recapture NPUGraph replay across live spare-slot swap
+    gen = torch.Generator(device=dev).manual_seed(6001)
+    cap_stream = torch.npu.Stream(device=dev)
+    sx = (torch.randn((2, H), generator=gen, device=dev, dtype=torch.bfloat16) * 0.5).contiguous()
+    sids = torch.tensor([[0, 1, 4, 5, 6, 7], [2, 3, 4, 5, 6, 7]], device=dev, dtype=torch.int32)
+    sw = torch.softmax(torch.randn((2, K), generator=gen, device=dev, dtype=torch.float32), dim=-1)
+    with torch.npu.stream(cap_stream):
+        executor.prepare(2, K, dtype=torch.bfloat16)
+        _ = executor(sx, sids, sw, shared_fn=lambda xi, _q: xi * 0.25)
+    cap_stream.synchronize()
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=cap_stream):
+        sout = executor(sx, sids, sw, shared_fn=lambda xi, _q: xi * 0.25)
+    cap_stream.synchronize()
+
+    pool.before_replay()
+    graph.replay()
+    pool.record_use()
+    torch.npu.synchronize()
+    err1 = rel_l2(sout, _cpu_ref(sx, sids, sw) + (sx * 0.25).cpu())
+    assert err1 < 0.02, f"MXFP4 NPUGraph pre-swap failed: rel_l2={err1}"
+
+    s1, s2 = pool.controller.free_slots.popleft(), pool.controller.free_slots.popleft()
+    swaps = [
+        SwapPlan(incoming=(0, 4), victim=(0, 0), dst_slot=s1, old_slot=pool.controller.owner_slot[(0, 0)], generation=pool.controller.generation),
+        SwapPlan(incoming=(0, 5), victim=(0, 1), dst_slot=s2, old_slot=pool.controller.owner_slot[(0, 1)], generation=pool.controller.generation),
+    ]
+    assert pool.schedule_swaps(swaps, synchronous=True)
+    sx.copy_(torch.randn((2, H), generator=gen, device=dev, dtype=torch.bfloat16) * 0.5)
+    sids.copy_(torch.tensor([[4, 5, 2, 3, 0, 1], [5, 4, 6, 7, 0, 2]], device=dev, dtype=torch.int32))
+    pool.before_replay()
+    graph.replay()
+    pool.record_use()
+    torch.npu.synchronize()
+    err2 = rel_l2(sout, _cpu_ref(sx, sids, sw) + (sx * 0.25).cpu())
+    assert err2 < 0.02, f"MXFP4 NPUGraph post-swap failed: rel_l2={err2}"
+    pool.close()
+
+    # Streaming Prefill Co-Residency: cold -> HBM->HBM warmstart -> warm resident skip
+    cfg_pf = UnifiedCacheConfig(active_slots=4, spare_slots=4, policy="cost_aware", prefill_warmstart=True, auto_scale_spare=False)
+    pool2 = UnifiedG32ExpertPool(H, I, cfg_pf, device=dev, topk=K, weight_format="mxfp4")
+    pool2.register_layer(0, engine, E)
+    pool2.initialize(seed_uniform=False)
+    streamed = StreamedMoE(engine, H, I, E, device=dev, tile_rows=128, slots=4, limit=10.0, topk=K, cache_pool=pool2, layer_id=0, prefill_warmstart=True)
+    x_pf = (torch.randn((96, H), generator=gen, device=dev, dtype=torch.bfloat16) * 0.5).contiguous()
+    probs = torch.tensor([0.02, 0.02, 0.03, 0.03, 0.25, 0.25, 0.20, 0.20], device=dev)
+    ids_pf = torch.multinomial(probs.expand(96, -1), K, replacement=False).to(torch.int32).contiguous()
+    w_pf = torch.softmax(torch.randn((96, K), generator=gen, device=dev, dtype=torch.float32), dim=-1)
+    ref_pf = _cpu_ref(x_pf, ids_pf, w_pf)
+
+    t1 = streamed.start(x_pf, ids_pf, w_pf)
+    out1 = streamed.finish(t1)
+    torch.npu.synchronize()
+    e_cold = rel_l2(out1, ref_pf)
+    assert e_cold < 0.02 and t1.promoted_experts == 4
+
+    t2 = streamed.start(x_pf, ids_pf, w_pf)
+    out2 = streamed.finish(t2)
+    torch.npu.synchronize()
+    e_warm = rel_l2(out2, ref_pf)
+    assert e_warm < 0.02 and t2.resident_skips == 4
+    pool2.close()
+    print(f"  MXFP4 NPUGraph pre={err1:.5f} post={err2:.5f}, Prefill cold={e_cold:.5f} warm={e_warm:.5f} (skips=4, saved={t2.pcie_bytes_saved/(1<<20):.1f} MiB)")
+    print("PASS Test 6!", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--model",
         type=Path,
-        default=Path("/mnt/models/DeepSeek-V4.1-Flash-1017-quarot-int4-g32"),
+        default=Path("/mnt/models/DeepSeek-V4.1-Flash-1017-quarot-int4-g32-v2"),
+    )
+    parser.add_argument(
+        "--mxfp4-model",
+        type=Path,
+        default=Path("/mnt/models/DeepSeek-V4.1-Flash-1017"),
     )
     args = parser.parse_args()
     torch.set_num_threads(4)
@@ -969,15 +1086,19 @@ def main():
     from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import load_library as _load_dsv41
     _load_dsv41()
     physical = torch.ops.dsv41.physical_device(0)
-    print(f"Running unified G32 cache runtime verification on logical npu:0 (physical NPU {physical})", flush=True)
+    print(f"Running unified cache runtime verification on logical npu:0 (physical NPU {physical})", flush=True)
     test_fixed_pool_async_replacement_and_graph_replay()
     if args.model.is_dir():
         test_streaming_prefill_coresidency_real_dsv41_weights(args.model)
     else:
-        print(f"Skipping real checkpoint test ({args.model} not found)", flush=True)
+        print(f"Skipping real G32 checkpoint test ({args.model} not found)", flush=True)
     test_qwen4_geometries_i512_i640_unclipped_swiglu()
     test_multi_model_plugin_and_qwen4_integration()
     simulate_hetero_trace()
+    if args.mxfp4_model.is_dir():
+        test_native_mxfp4_unified_cache_and_coresidency(args.mxfp4_model)
+    else:
+        print(f"Skipping real MXFP4 checkpoint test ({args.mxfp4_model} not found)", flush=True)
     print("\nALL UNIFIED CACHE RUNTIME TESTS PASSED!", flush=True)
 
 

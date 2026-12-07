@@ -35,6 +35,10 @@ public:
     std::vector<int64_t> packed_layout() const;
     void copy_expert_packed(int expert, uint8_t* output, size_t bytes) const;
     void copy_expert_packed_npu(int expert, uint8_t* output, size_t bytes) const;
+    // Direct sglang 1C2V grouped_gemm_mxfp4 NZ C0=16 slot export:
+    // [w13_packed (H*I), w13_scales (H*I/16), w2_packed (H*I/2), w2_scales (H*I/32)].
+    std::vector<int64_t> grouped_packed_layout() const;
+    void copy_expert_packed_grouped_npu(int expert, uint8_t* output, size_t bytes) const;
 private:
     void export_expert(int expert, uint8_t* output, size_t bytes, bool npu_layout) const;
     struct Impl;

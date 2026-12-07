@@ -15,6 +15,8 @@ TORCH_LIBRARY_FRAGMENT(nanovllm, m) {
         .def("packed_npu_abi", &MXFP4MoEHandle::packed_npu_abi)
         .def("copy_expert_packed", &MXFP4MoEHandle::copy_expert_packed)
         .def("copy_expert_packed_npu", &MXFP4MoEHandle::copy_expert_packed_npu)
+        .def("grouped_packed_layout", &MXFP4MoEHandle::grouped_packed_layout)
+        .def("copy_expert_packed_grouped_npu", &MXFP4MoEHandle::copy_expert_packed_grouped_npu)
         .def("packed_bytes", &MXFP4MoEHandle::packed_bytes);
 #ifdef WITH_NPU
     // TorchBind argument types must be registered before dependent contexts.

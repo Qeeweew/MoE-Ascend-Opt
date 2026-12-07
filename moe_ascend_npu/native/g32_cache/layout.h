@@ -53,6 +53,12 @@ static_assert(kGatherUbEnd <= arch2201::kUbBytes);
 static_assert(kGatherTileBytes % 32 == 0 && kGatherScalesOff % 32 == 0);
 
 // ---------------- Kernel 3: g32_cache_weighted_combine (3-Bank zero-conflict) ----------------
+enum CombineInDtype : int32_t {
+    kCombineInFp32 = 0,
+    kCombineInBf16 = 1,
+    kCombineInFp16 = 2,
+};
+
 inline constexpr uint32_t kCombineMaxBatchToks = 1024;
 inline constexpr uint32_t kCombineVecTile = 2048; // elements, multiple of 64
 
@@ -80,6 +86,8 @@ static_assert(kCombRouteIdxOff + kMaxSlots * 4 <= arch2201::kUbBankBytes);
 static_assert(kCombRaw1Off + kCombineVecTile * 4 <= arch2201::kUbBankBytes);
 static_assert(kCombFpOff + kCombineVecTile * 4 <= 2 * arch2201::kUbBankBytes);
 static_assert(kCombUbEnd <= arch2201::kUbBytes);
+static_assert(kCombSumOff % 512 == 0 && kCombRaw0Off % 512 == 0 && kCombRaw1Off % 512 == 0 &&
+              kCombFpOff % 512 == 0 && kCombOut0Off % 512 == 0 && kCombOut1Off % 512 == 0);
 
 #if defined(__NPU_ARCH__)
 template <class T, class Offset>

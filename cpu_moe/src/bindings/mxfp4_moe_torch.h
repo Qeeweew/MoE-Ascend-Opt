@@ -24,4 +24,13 @@ struct MXFP4MoEHandle : CpuMoEHandle<mxfp4::MoE, 32, 0> {
     void copy_expert_packed_npu(int64_t expert, const at::Tensor& output) const {
         CpuMoEHandle::copy_expert_packed_npu(expert, output);
     }
+    std::vector<int64_t> grouped_packed_layout() const { return engine->grouped_packed_layout(); }
+    void copy_expert_packed_grouped_npu(int64_t expert, const at::Tensor& output) const {
+        TORCH_CHECK(expert >= 0 && expert < engine->config().experts, "invalid MXFP4 expert id");
+        TORCH_CHECK(output.device().is_cpu() && output.scalar_type() == at::kByte &&
+                    output.dim() == 1 && output.is_contiguous(),
+                    "grouped packed output must be contiguous CPU uint8");
+        engine->copy_expert_packed_grouped_npu(
+            int(expert), output.mutable_data_ptr<uint8_t>(), size_t(output.numel()));
+    }
 };

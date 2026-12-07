@@ -314,6 +314,62 @@ void MoE::copy_expert_packed_npu(int expert, uint8_t* output, size_t bytes) cons
     export_expert(expert, output, bytes, true);
 }
 
+std::vector<int64_t> MoE::grouped_packed_layout() const {
+    const int64_t h = config().hidden, inter = config().intermediate;
+    if (h <= 0 || h % 64 != 0 || inter <= 0 || inter % 64 != 0)
+        throw std::invalid_argument("MXFP4 grouped NPU layout requires H%64==0 and I%64==0");
+    const int64_t prod = h * inter;
+    return {prod, prod / 16, prod / 2, prod / 32};
+}
+
+void MoE::copy_expert_packed_grouped_npu(int expert, uint8_t* output, size_t bytes) const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (expert < 0 || expert >= config().experts || output == nullptr)
+        throw std::invalid_argument("invalid MXFP4 grouped packed expert destination/id");
+    const auto segs = grouped_packed_layout();
+    const size_t required = size_t(segs[0] + segs[1] + segs[2] + segs[3]);
+    if (bytes != required)
+        throw std::invalid_argument("MXFP4 grouped packed destination size mismatch");
+    for (const auto& node : impl_->nodes) {
+        if (!node.experts[expert].loaded)
+            throw std::invalid_argument("MXFP4 expert not loaded");
+        if (node.width % 16 != 0 || node.offset % 32 != 0 || node.width % 32 != 0)
+            throw std::invalid_argument("MXFP4 grouped NPU export requires 32-aligned NUMA intermediate shards");
+    }
+    const size_t h = size_t(config().hidden), inter = size_t(config().intermediate);
+    uint8_t* w13_p = output;
+    uint8_t* w13_s = w13_p + segs[0];
+    uint8_t* w2_p = w13_s + segs[1];
+    uint8_t* w2_s = w2_p + segs[2];
+    cpu_moe::on_nodes(impl_->nodes, [&](size_t, const Impl::Node& node) {
+        const auto& weight = node.experts[expert];
+        const size_t gu_tiles = size_t(node.width) / 16;
+        const size_t dn_tiles = h / 16;
+        const size_t gate_tile_off = size_t(node.offset) / 16;
+        const size_t up_tile_off = (inter + size_t(node.offset)) / 16;
+        node.executor->pool->execute_per_thread(node.threads, [&](int tid) {
+            const size_t g_b = gu_tiles * tid / node.threads;
+            const size_t g_e = gu_tiles * (tid + 1) / node.threads;
+            repack_npu_grouped_tiles(
+                weight.gate,
+                w13_p + gate_tile_off * h * 8,
+                w13_s + gate_tile_off * (h / 32) * 16,
+                h, 0, g_b, g_e);
+            repack_npu_grouped_tiles(
+                weight.up,
+                w13_p + up_tile_off * h * 8,
+                w13_s + up_tile_off * (h / 32) * 16,
+                h, 0, g_b, g_e);
+            const size_t d_b = dn_tiles * tid / node.threads;
+            const size_t d_e = dn_tiles * (tid + 1) / node.threads;
+            repack_npu_grouped_tiles(
+                weight.down,
+                w2_p, w2_s,
+                inter, size_t(node.offset), d_b, d_e);
+        });
+    });
+}
+
 void MoE::export_expert(int expert, uint8_t* output, size_t bytes, bool npu_layout) const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (expert < 0 || expert >= config().experts || output == nullptr)

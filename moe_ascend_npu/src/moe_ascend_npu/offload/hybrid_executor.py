@@ -38,6 +38,7 @@ import torch_npu  # noqa: F401
 from moe_ascend_npu.offload.bridge import CPUBridge
 from moe_ascend_npu.offload.expert_cache import UnifiedG32ExpertPool
 from moe_ascend_npu.offload.quarot_prefill import (
+    _call_precompile_swiglu,
     h32_padded_width,
     swiglu_h32_activation,
 )
@@ -92,10 +93,11 @@ class G32CacheKernelOps:
         )
         self._native_precompiled = False
 
-    def precompile(self) -> None:
+    def precompile(self, *, include_fp16_in: bool = False) -> None:
         if self.use_native and not self._native_precompiled:
-            if hasattr(self.offload, "precompile_g32_cache"):
-                self.offload.precompile_g32_cache(self.device.index, True, True)
+            self.offload.precompile_g32_cache(
+                self.device.index, True, True, bool(include_fp16_in)
+            )
             self._native_precompiled = True
 
     def route_split(
@@ -238,19 +240,25 @@ class _HybridContext:
     hit_order: torch.Tensor
     hit_route_idx: torch.Tensor
     miss_ids: torch.Tensor
-    qx: torch.Tensor
-    scales: torch.Tensor
-    sorted_qx: torch.Tensor
-    sorted_scales: torch.Tensor
     gate_up: torch.Tensor
-    qmid: torch.Tensor
-    smid: torch.Tensor
     values: torch.Tensor
     hit_out: torch.Tensor
     cpu_out: torch.Tensor
     scratch: torch.Tensor
+    # G32-only buffers (None for native MXFP4)
+    qx: torch.Tensor | None = None
+    scales: torch.Tensor | None = None
+    sorted_qx: torch.Tensor | None = None
+    sorted_scales: torch.Tensor | None = None
+    qmid: torch.Tensor | None = None
+    smid: torch.Tensor | None = None
     mid_pad: torch.Tensor | None = None
     qmid_pad: torch.Tensor | None = None
+    # MXFP4-only buffers (None for G32)
+    sorted_x_f16: torch.Tensor | None = None
+    mid_f16: torch.Tensor | None = None
+    gather_inverse: torch.Tensor | None = None
+    mxfp4_workspace: torch.Tensor | None = None
     cpu_out_fp32: torch.Tensor | None = None
     # Fallback-only buffers (None when native g32_cache ops are active)
     meta_local: torch.Tensor | None = None
@@ -272,8 +280,9 @@ class _SharedHybridWorkspace:
     scratch: torch.Tensor
     graph_contexts: dict[tuple[int, int, int, torch.dtype, bool], _HybridContext] = field(default_factory=dict)
     eager_contexts: dict[tuple[int, int, torch.dtype, bool], _HybridContext] = field(default_factory=dict)
-    warmed_backends: set[bool] = field(default_factory=set)
-    native_swiglu_ok: bool | None = None
+    warmed_backends: set[tuple] = field(default_factory=set)
+    native_swiglu_ok: dict[tuple[bool, bool, int], bool] = field(default_factory=dict)
+    mxfp4_swiglu_ops: dict[float, object] = field(default_factory=dict)
     narrow_cpu_out_ok: bool | None = None
     aux_stream: torch.npu.Stream | None = None
 
@@ -306,6 +315,7 @@ class HybridG32Executor:
         bridge: CPUBridge,
         *,
         limit: float = 10.0,
+        mid_hadamard: int = 32,
         backend: str = "auto",
         use_aux_stream: bool | None = None,
     ):
@@ -315,18 +325,55 @@ class HybridG32Executor:
         self.limit = float(limit)
         if not math.isfinite(self.limit) or self.limit < 0.0:
             raise ValueError(f"HybridG32Executor limit must be finite >= 0, got {limit}")
+        self.clipped = self.limit > 0.0
         self.device = pool.device
         self.h = pool.h
         self.i = pool.i
+        self.weight_format = pool.weight_format
+        self.is_mxfp4 = pool.is_mxfp4
+        self.mid_hadamard = int(mid_hadamard)
+        if not self.is_mxfp4:
+            if self.mid_hadamard not in (32, 128):
+                raise ValueError(f"HybridG32Executor mid_hadamard must be 32 or 128, got {mid_hadamard}")
+            if self.mid_hadamard == 128 and self.i % 128 != 0:
+                raise ValueError(f"HybridG32Executor mid_hadamard=128 requires I%128==0, got I={self.i}")
+        elif not self.clipped:
+            raise ValueError(f"HybridG32Executor MXFP4 requires positive SwiGLU limit, got {limit}")
         self.interleaved = (self.i % 256 == 0)
         self.i_pad = self.i if self.interleaved else h32_padded_width(self.i)
         self.kernel_ops = G32CacheKernelOps(device=self.device, backend=backend)
         self.dsv41 = self.kernel_ops.dsv41
-        self.scratch_bytes = max(
-            int(self.dsv41.int4_g32_a8_scratch(self.h, 2 * self.i, self.device.index)),
-            int(self.dsv41.int4_g32_a8_scratch(self.i, self.h, self.device.index)),
-        )
+        if self.is_mxfp4:
+            from moe_ascend_npu.offload.mxfp4_grouped_prefill import (
+                mxfp4_quant_gmm_workspace_elements,
+            )
+
+            self._mxfp4_ws_elems = mxfp4_quant_gmm_workspace_elements(
+                self.dsv41, self.h, self.i, self.device.index
+            )
+            self._gmm_cores = int(self.dsv41.quant_gmm_cores(self.device.index))
+            self.scratch_bytes = self._mxfp4_ws_elems * 2
+        else:
+            self._mxfp4_ws_elems = 0
+            self._gmm_cores = 0
+            self.scratch_bytes = max(
+                int(self.dsv41.int4_g32_a8_scratch(self.h, 2 * self.i, self.device.index)),
+                int(self.dsv41.int4_g32_a8_scratch(self.i, self.h, self.device.index)),
+            )
         self._ws = _get_shared_workspace(self.pool, self.scratch_bytes, self.device)
+        if self.is_mxfp4:
+            self._mxfp4_swiglu_op = self._ws.mxfp4_swiglu_ops.get(self.limit)
+            if self._mxfp4_swiglu_op is None:
+                from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.elementwise import (
+                    PackedClippedSwiGLU,
+                )
+
+                self._mxfp4_swiglu_op = PackedClippedSwiGLU(
+                    dimension=self.i, limit=self.limit, dtype="f16", prefix=True
+                )
+                self._ws.mxfp4_swiglu_ops[self.limit] = self._mxfp4_swiglu_op
+        else:
+            self._mxfp4_swiglu_op = None
         if use_aux_stream is None:
             use_aux_stream = os.environ.get("MOE_SHARED_AUX_STREAM", "0") == "1"
         self.use_aux_stream = bool(use_aux_stream)
@@ -346,19 +393,16 @@ class HybridG32Executor:
         )
 
     def _supports_native_swiglu(self) -> bool:
-        if self._ws.native_swiglu_ok is not None:
-            return self._ws.native_swiglu_ok
+        key = (self.interleaved, self.clipped, self.mid_hadamard)
+        cached = self._ws.native_swiglu_ok.get(key)
+        if cached is not None:
+            return cached
         ok = False
         if 64 <= self.i <= 5120 and self.i % 64 == 0 and hasattr(self.dsv41, "swiglu_h32_quant"):
-            if self.interleaved:
-                ok = True
-            else:
-                try:
-                    self.dsv41.precompile_swiglu_h32_quant(self.i, True, False)
-                    ok = True
-                except (TypeError, RuntimeError):
-                    ok = False
-        self._ws.native_swiglu_ok = ok
+            ok = _call_precompile_swiglu(
+                self.dsv41, self.i, True, self.interleaved, self.clipped, self.mid_hadamard
+            )
+        self._ws.native_swiglu_ok[key] = ok
         return ok
 
     def _allocate_context(self, rows: int, topk: int, dtype: torch.dtype) -> _HybridContext:
@@ -371,45 +415,64 @@ class HybridG32Executor:
         total_routes = rows * topk
         dev = self.device
         use_native = self.kernel_ops.use_native
-        native_swiglu = self._supports_native_swiglu()
-
         # Native route_split buckets by local expert e in [0, E) and emits at most min(E, capacity) groups.
         meta_entries = capacity if use_native else max(num_experts, capacity)
         hit_meta = torch.zeros(4 * (meta_entries + 1), dtype=torch.int32, device=dev)
         hit_meta[3] = 1
         hit_out_dtype = torch.bfloat16 if dtype == torch.bfloat16 else torch.float32
 
-        need_pad = (not self.interleaved) and (not native_swiglu)
-        ctx = _HybridContext(
-            rows=rows,
-            topk=topk,
-            dtype=dtype,
-            hit_meta=hit_meta,
-            hit_order=torch.empty(total_routes, dtype=torch.int32, device=dev),
-            hit_route_idx=torch.empty(total_routes, dtype=torch.int32, device=dev),
-            miss_ids=torch.empty((rows, topk), dtype=torch.int32, device=dev),
-            qx=torch.empty((rows, self.h), dtype=torch.int8, device=dev),
-            scales=torch.empty(rows, dtype=torch.float32, device=dev),
-            sorted_qx=torch.empty((total_routes, self.h), dtype=torch.int8, device=dev),
-            sorted_scales=torch.empty(total_routes, dtype=torch.float32, device=dev),
-            gate_up=torch.empty((total_routes, 2 * self.i), dtype=torch.bfloat16, device=dev),
-            qmid=torch.empty((total_routes, self.i), dtype=torch.int8, device=dev),
-            smid=torch.empty(total_routes, dtype=torch.float32, device=dev),
-            values=torch.empty((total_routes, self.h), dtype=torch.bfloat16, device=dev),
-            hit_out=torch.empty((rows, self.h), dtype=hit_out_dtype, device=dev),
-            cpu_out=torch.empty((rows, self.h), dtype=dtype, device=dev),
-            scratch=self._ws.scratch,
-            mid_pad=(
-                torch.zeros((total_routes, self.i_pad), dtype=torch.bfloat16, device=dev)
-                if need_pad
-                else None
-            ),
-            qmid_pad=(
-                torch.empty((total_routes, self.i_pad), dtype=torch.int8, device=dev)
-                if need_pad
-                else None
-            ),
-        )
+        if self.is_mxfp4:
+            ctx = _HybridContext(
+                rows=rows,
+                topk=topk,
+                dtype=dtype,
+                hit_meta=hit_meta,
+                hit_order=torch.empty(total_routes, dtype=torch.int32, device=dev),
+                hit_route_idx=torch.empty(total_routes, dtype=torch.int32, device=dev),
+                miss_ids=torch.empty((rows, topk), dtype=torch.int32, device=dev),
+                gate_up=torch.empty((total_routes, 2 * self.i), dtype=torch.float16, device=dev),
+                values=torch.empty((total_routes, self.h), dtype=torch.float16, device=dev),
+                hit_out=torch.empty((rows, self.h), dtype=hit_out_dtype, device=dev),
+                cpu_out=torch.empty((rows, self.h), dtype=dtype, device=dev),
+                scratch=self._ws.scratch,
+                sorted_x_f16=torch.empty((total_routes, self.h), dtype=torch.float16, device=dev),
+                mid_f16=torch.empty((total_routes, self.i), dtype=torch.float16, device=dev),
+                gather_inverse=torch.empty(total_routes, dtype=torch.int32, device=dev),
+                mxfp4_workspace=self._ws.scratch[: self._mxfp4_ws_elems * 2].view(torch.float16),
+            )
+        else:
+            native_swiglu = self._supports_native_swiglu()
+            need_pad = (self.mid_hadamard == 32) and (not self.interleaved) and (not native_swiglu)
+            ctx = _HybridContext(
+                rows=rows,
+                topk=topk,
+                dtype=dtype,
+                hit_meta=hit_meta,
+                hit_order=torch.empty(total_routes, dtype=torch.int32, device=dev),
+                hit_route_idx=torch.empty(total_routes, dtype=torch.int32, device=dev),
+                miss_ids=torch.empty((rows, topk), dtype=torch.int32, device=dev),
+                gate_up=torch.empty((total_routes, 2 * self.i), dtype=torch.bfloat16, device=dev),
+                values=torch.empty((total_routes, self.h), dtype=torch.bfloat16, device=dev),
+                hit_out=torch.empty((rows, self.h), dtype=hit_out_dtype, device=dev),
+                cpu_out=torch.empty((rows, self.h), dtype=dtype, device=dev),
+                scratch=self._ws.scratch,
+                qx=torch.empty((rows, self.h), dtype=torch.int8, device=dev),
+                scales=torch.empty(rows, dtype=torch.float32, device=dev),
+                sorted_qx=torch.empty((total_routes, self.h), dtype=torch.int8, device=dev),
+                sorted_scales=torch.empty(total_routes, dtype=torch.float32, device=dev),
+                qmid=torch.empty((total_routes, self.i), dtype=torch.int8, device=dev),
+                smid=torch.empty(total_routes, dtype=torch.float32, device=dev),
+                mid_pad=(
+                    torch.zeros((total_routes, self.i_pad), dtype=torch.bfloat16, device=dev)
+                    if need_pad
+                    else None
+                ),
+                qmid_pad=(
+                    torch.empty((total_routes, self.i_pad), dtype=torch.int8, device=dev)
+                    if need_pad
+                    else None
+                ),
+            )
         if not use_native:
             meta_local = torch.zeros(4 * (num_experts + 1), dtype=torch.int32, device=dev)
             meta_local[3] = 1
@@ -433,19 +496,60 @@ class HybridG32Executor:
 
     def _warm_kernels(self, ctx: _HybridContext) -> None:
         use_native = self.kernel_ops.use_native
-        if use_native in self._ws.warmed_backends:
+        if self.is_mxfp4:
+            self.kernel_ops.precompile(include_fp16_in=True)
+            warm_key = ("mxfp4", use_native, self.limit)
+            if warm_key not in self._ws.warmed_backends and ctx.rows > 0:
+                for bm in (16, 128, 256):
+                    self.dsv41.prepare_quant_gmm(
+                        ctx.sorted_x_f16[:1],
+                        *self.pool.gate_up_weights,
+                        ctx.hit_meta,
+                        ctx.gate_up[:1],
+                        ctx.mxfp4_workspace,
+                        bm,
+                    )
+                    self.dsv41.prepare_quant_gmm(
+                        ctx.mid_f16[:1],
+                        *self.pool.down_weights,
+                        ctx.hit_meta,
+                        ctx.values[:1],
+                        ctx.mxfp4_workspace,
+                        bm,
+                    )
+                self._ws.warmed_backends.add(warm_key)
+            # Per-shape precompile for Graph-safe route_gather & prefix SwiGLU
+            if ctx.rows > 0:
+                self._mxfp4_swiglu_op.bind(
+                    ctx.gate_up, out=ctx.mid_f16, rows=ctx.hit_meta[1:2]
+                )
+                if hasattr(self.dsv41, "prepare_route_gather"):
+                    gather_order = ctx.hit_route_idx if use_native else ctx.hit_order
+                    gather_inv = ctx.gather_inverse if use_native else ctx.inverse
+                    x_dummy = (
+                        ctx.cpu_out
+                        if ctx.cpu_out.dtype == torch.bfloat16
+                        else torch.empty((ctx.rows, self.h), dtype=torch.bfloat16, device=self.device)
+                    )
+                    self.dsv41.prepare_route_gather(
+                        x_dummy, gather_order, ctx.hit_meta, ctx.sorted_x_f16, gather_inv, ctx.topk
+                    )
             return
-        self.kernel_ops.precompile()
+
+        warm_key = ("g32", use_native, self.mid_hadamard, self.clipped)
+        if warm_key in self._ws.warmed_backends:
+            return
+        self.kernel_ops.precompile(include_fp16_in=False)
         self.dsv41.precompile_h32_quant(self.h, True, False)
         if self._supports_native_swiglu():
+            _call_precompile_swiglu(
+                self.dsv41, self.i, True, self.interleaved, self.clipped, self.mid_hadamard
+            )
+        elif self.mid_hadamard == 32:
             if self.interleaved:
-                self.dsv41.precompile_swiglu_h32_quant(self.i, True)
+                self.dsv41.precompile_h32_quant(self.i, True, True)
             else:
-                self.dsv41.precompile_swiglu_h32_quant(self.i, True, False)
-        elif self.interleaved:
-            self.dsv41.precompile_h32_quant(self.i, True, True)
-        else:
-            self.dsv41.precompile_h32_quant(self.i_pad, True, False)
+                self.dsv41.precompile_h32_quant(self.i_pad, True, False)
         if hasattr(self.dsv41, "precompile_grouped_gemm"):
             try:
                 self.dsv41.precompile_grouped_gemm("int4_g32", self.h, 2 * self.i)
@@ -471,7 +575,7 @@ class HybridG32Executor:
                 ctx.scratch,
                 True,
             )
-        self._ws.warmed_backends.add(use_native)
+        self._ws.warmed_backends.add(warm_key)
 
     def prepare(self, rows: int, topk: int, dtype: torch.dtype = torch.bfloat16) -> _HybridContext:
         """Preallocate fixed-address shared Graph buffers and JIT kernels before capture."""
@@ -606,38 +710,98 @@ class HybridG32Executor:
             scratch_ctx=ctx,
         )
 
-        # 2. Launch async CPU QuaRotG32MoE callback on miss_ids (non-blocking, zero dynamic alloc!)
+        # 2. Launch async CPU MoE callback on miss_ids (non-blocking, zero dynamic alloc!)
+        use_direct, cpu_ticket = self._launch_cpu_miss(x_c, ctx, weights_c)
+
+        # 3. Concurrently on NPU: resident hits (+ optional shared expert overlap)
+        shared_q = None
+        if not self.is_mxfp4:
+            if quantized_input is None:
+                self.dsv41.h32_quant(x_c, ctx.qx, ctx.scales, False, None)
+                shared_q = (ctx.qx, ctx.scales)
+            else:
+                shared_q = quantized_input
+
+        shared_out, aux_done = self._launch_aux_shared(shared_fn, x_c, shared_q)
+        if self.is_mxfp4:
+            self._run_npu_hits_mxfp4(ctx, x_c, weights_c, topk)
+        else:
+            self._run_npu_hits_g32(ctx, shared_q[0], shared_q[1], weights_c, topk)
+
+        if shared_fn is not None:
+            if aux_done is not None:
+                torch.npu.current_stream(self.device).wait_event(aux_done)
+            else:
+                shared_out = shared_fn(x_c, shared_q)
+
+        # 4. Join CPU callback -> direct BF16/FP16 H2D into static ctx.cpu_out (zero cast kernel!)
+        cpu_out = self._join_cpu_miss(use_direct, cpu_ticket, x_c, ctx)
+        hit_out = ctx.hit_out if ctx.hit_out.dtype == x_c.dtype else ctx.hit_out.to(x_c.dtype)
+        routed = torch.add(hit_out, cpu_out)
+
+        if return_separate_shared:
+            return routed, shared_out
+        if shared_out is not None:
+            routed.add_(shared_out)
+        return routed
+
+    def _launch_cpu_miss(self, x_c: torch.Tensor, ctx: _HybridContext, weights_c: torch.Tensor):
         use_direct = self._has_direct_bridge and (
             x_c.dtype == torch.float32 or self._ws.narrow_cpu_out_ok is not False
         )
         if use_direct:
             cpu_ctx = self.bridge.context(x_c, ctx.miss_ids)
             torch.ops.nanovllm.mxfp4_moe_npu_start(x_c, ctx.miss_ids, weights_c, cpu_ctx)
-            cpu_ticket = cpu_ctx
+            return True, cpu_ctx
+        return False, self.bridge.start(x_c, ctx.miss_ids, weights_c)
+
+    def _join_cpu_miss(
+        self, use_direct: bool, cpu_ticket, x_c: torch.Tensor, ctx: _HybridContext
+    ) -> torch.Tensor:
+        if not use_direct:
+            return self.bridge.finish(cpu_ticket)
+        if self._ws.narrow_cpu_out_ok is None and x_c.dtype != torch.float32:
+            try:
+                torch.ops.nanovllm.mxfp4_moe_npu_wait_out(ctx.cpu_out, cpu_ticket)
+                self._ws.narrow_cpu_out_ok = True
+                cpu_out = ctx.cpu_out
+            except RuntimeError:
+                self._ws.narrow_cpu_out_ok = False
+                if ctx.cpu_out_fp32 is None:
+                    ctx.cpu_out_fp32 = torch.empty(
+                        (ctx.rows, self.h), dtype=torch.float32, device=self.device
+                    )
+                torch.ops.nanovllm.mxfp4_moe_npu_wait_out(ctx.cpu_out_fp32, cpu_ticket)
+                cpu_out = ctx.cpu_out_fp32.to(x_c.dtype)
         else:
-            cpu_ticket = self.bridge.start(x_c, ctx.miss_ids, weights_c)
+            torch.ops.nanovllm.mxfp4_moe_npu_wait_out(ctx.cpu_out, cpu_ticket)
+            cpu_out = ctx.cpu_out
+        self.bridge.record_use(cpu_ticket, x_c.device)
+        return cpu_out
 
-        # 3. Concurrently on NPU: H32 quant -> gather -> w13 -> swiglu_h32 -> w2 -> combine
-        if quantized_input is None:
-            self.dsv41.h32_quant(x_c, ctx.qx, ctx.scales, False, None)
-            qx, scales = ctx.qx, ctx.scales
-        else:
-            qx, scales = quantized_input
+    def _launch_aux_shared(self, shared_fn, x_c: torch.Tensor, shared_q):
+        if shared_fn is None or not self.use_aux_stream or self._aux_stream is None:
+            return None, None
+        main_stream = torch.npu.current_stream(self.device)
+        fork_ev = torch.npu.Event()
+        fork_ev.record(main_stream)
+        self._aux_stream.wait_event(fork_ev)
+        with torch.npu.stream(self._aux_stream):
+            shared_out = shared_fn(x_c, shared_q)
+            if shared_out is not None:
+                shared_out.record_stream(main_stream)
+            aux_done = torch.npu.Event()
+            aux_done.record(self._aux_stream)
+        return shared_out, aux_done
 
-        shared_out = None
-        aux_done = None
-        if shared_fn is not None and self.use_aux_stream and self._aux_stream is not None:
-            main_stream = torch.npu.current_stream(self.device)
-            fork_ev = torch.npu.Event()
-            fork_ev.record(main_stream)
-            self._aux_stream.wait_event(fork_ev)
-            with torch.npu.stream(self._aux_stream):
-                shared_out = shared_fn(x_c, (qx, scales))
-                if shared_out is not None:
-                    shared_out.record_stream(main_stream)
-                aux_done = torch.npu.Event()
-                aux_done.record(self._aux_stream)
-
+    def _run_npu_hits_g32(
+        self,
+        ctx: _HybridContext,
+        qx: torch.Tensor,
+        scales: torch.Tensor,
+        weights_c: torch.Tensor,
+        topk: int,
+    ) -> None:
         self.kernel_ops.gather_qint8(
             qx,
             scales,
@@ -657,7 +821,6 @@ class HybridG32Executor:
             ctx.scratch,
             False,
         )
-        count_view = ctx.hit_meta[1:2]
         swiglu_h32_activation(
             ctx.gate_up,
             self.limit,
@@ -666,7 +829,8 @@ class HybridG32Executor:
             out_scales=ctx.smid,
             mid_pad=ctx.mid_pad,
             qmid_pad=ctx.qmid_pad,
-            count=count_view,
+            count=ctx.hit_meta[1:2],
+            mid_hadamard=self.mid_hadamard,
             dsv41_lib=self.dsv41,
         )
         self.dsv41.int4_g32_a8(
@@ -689,41 +853,61 @@ class HybridG32Executor:
             inverse=ctx.inverse,
         )
 
-        if shared_fn is not None:
-            if aux_done is not None:
-                torch.npu.current_stream(self.device).wait_event(aux_done)
-            else:
-                shared_out = shared_fn(x_c, (qx, scales))
-
-        # 4. Join CPU callback -> direct BF16/FP16 H2D into static ctx.cpu_out (zero cast kernel!)
-        if use_direct:
-            if self._ws.narrow_cpu_out_ok is None and x_c.dtype != torch.float32:
-                try:
-                    torch.ops.nanovllm.mxfp4_moe_npu_wait_out(ctx.cpu_out, cpu_ticket)
-                    self._ws.narrow_cpu_out_ok = True
-                    cpu_out = ctx.cpu_out
-                except RuntimeError:
-                    self._ws.narrow_cpu_out_ok = False
-                    if ctx.cpu_out_fp32 is None:
-                        ctx.cpu_out_fp32 = torch.empty(
-                            (rows, self.h), dtype=torch.float32, device=self.device
-                        )
-                    torch.ops.nanovllm.mxfp4_moe_npu_wait_out(ctx.cpu_out_fp32, cpu_ticket)
-                    cpu_out = ctx.cpu_out_fp32.to(x_c.dtype)
-            else:
-                torch.ops.nanovllm.mxfp4_moe_npu_wait_out(ctx.cpu_out, cpu_ticket)
-                cpu_out = ctx.cpu_out
-            self.bridge.record_use(cpu_ticket, x_c.device)
+    def _run_npu_hits_mxfp4(
+        self,
+        ctx: _HybridContext,
+        x_c: torch.Tensor,
+        weights_c: torch.Tensor,
+        topk: int,
+    ) -> None:
+        x_bf16 = x_c if x_c.dtype == torch.bfloat16 else x_c.to(torch.bfloat16)
+        use_native = self.kernel_ops.use_native
+        gather_order = ctx.hit_route_idx if use_native else ctx.hit_order
+        gather_inv = ctx.gather_inverse if use_native else ctx.inverse
+        self.dsv41.route_gather(
+            x_bf16, gather_order, ctx.hit_meta, ctx.sorted_x_f16, gather_inv, int(topk)
+        )
+        total_routes = ctx.rows * topk
+        if ctx.rows <= 16:
+            bm_gu = bm_dn = 16
         else:
-            cpu_out = self.bridge.finish(cpu_ticket)
-
-        hit_out = ctx.hit_out if ctx.hit_out.dtype == x_c.dtype else ctx.hit_out.to(x_c.dtype)
-        routed = torch.add(hit_out, cpu_out)
-
-        if return_separate_shared:
-            return routed, shared_out
-        if shared_out is not None:
-            routed.add_(shared_out)
-        return routed
+            est_active = max(1, min(self.pool.capacity, total_routes))
+            bm_gu = int(
+                self.dsv41.quant_gmm_select(
+                    self.h, 2 * self.i, total_routes, total_routes / est_active, ctx.rows, self._gmm_cores
+                )
+            )
+            bm_dn = int(
+                self.dsv41.quant_gmm_select(
+                    self.i, self.h, total_routes, total_routes / est_active, ctx.rows, self._gmm_cores
+                )
+            )
+        self.dsv41.quant_gmm(
+            ctx.sorted_x_f16,
+            *self.pool.gate_up_weights,
+            ctx.hit_meta,
+            ctx.gate_up,
+            ctx.mxfp4_workspace,
+            bm_gu,
+        )
+        self._mxfp4_swiglu_op(ctx.gate_up, out=ctx.mid_f16, rows=ctx.hit_meta[1:2])
+        self.dsv41.quant_gmm(
+            ctx.mid_f16,
+            *self.pool.down_weights,
+            ctx.hit_meta,
+            ctx.values,
+            ctx.mxfp4_workspace,
+            bm_dn,
+        )
+        self.kernel_ops.weighted_combine(
+            ctx.values,
+            weights_c,
+            ctx.hit_order,
+            ctx.hit_route_idx,
+            ctx.hit_meta,
+            ctx.hit_out,
+            out_hit_ids=ctx.out_hit_ids,
+            inverse=gather_inv,
+        )
 
     __call__ = forward

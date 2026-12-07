@@ -127,24 +127,32 @@ def forward(
         and hidden_states.shape[0] > 0
     )
 
-    # Decode/Verify Unified G32 Hybrid Cache path (NPU hits + async CPU misses + shared MLP)
-    if not prefill and g32 and getattr(method, "hybrid_executor", None) is not None:
+    # Decode/Verify Unified Expert Cache path (supports both quarot_g32 and native mxfp4)
+    if not prefill and getattr(method, "hybrid_executor", None) is not None:
         quantized = None
         shared_fn = None
         if run_shared:
-            from sglang.srt.hardware_backend.npu.dsv41.linear import SharedW8A8Method
+            if g32:
+                from sglang.srt.hardware_backend.npu.dsv41.linear import SharedW8A8Method
 
-            # Let hybrid_executor run h32_quant AFTER route_split & bridge.start so
-            # CPU miss execution launches immediately while reusing (qx, scales) for shared_fn.
-            expert = self.shared_experts
+                # Let hybrid_executor run h32_quant AFTER route_split & bridge.start so
+                # CPU miss execution launches immediately while reusing (qx, scales) for shared_fn.
+                expert = self.shared_experts
 
-            def _run_shared(_x, q):
-                gate = SharedW8A8Method.from_quantized(expert.gate_up_proj, *q)
-                mid = method.shared_activate(gate)
-                out, _ = expert.down_proj(mid)
-                return out
+                def _run_shared(_x, q):
+                    gate = SharedW8A8Method.from_quantized(expert.gate_up_proj, *q)
+                    mid = method.shared_activate(gate)
+                    out, _ = expert.down_proj(mid)
+                    return out
 
-            shared_fn = _run_shared
+                shared_fn = _run_shared
+            else:
+                def _run_shared_w8a16(x_in, _q):
+                    return self._forward_shared_experts(
+                        x_in, gemm_output_zero_allocator
+                    )
+
+                shared_fn = _run_shared_w8a16
 
         routed, shared = method.hybrid_executor(
             hidden_states,

@@ -58,6 +58,7 @@ class CPUOffloadMethod(FusedMoEMethodBase):
         cache_config=None,
         role="target",
         model_family="dsv41",
+        mid_hadamard: int = 32,
     ):
         if weight_format not in ("mxfp4", "quarot_g32"):
             raise ValueError(f"unknown CPU expert format {weight_format}")
@@ -65,6 +66,9 @@ class CPUOffloadMethod(FusedMoEMethodBase):
         self.g32 = weight_format == "quarot_g32"
         self.role = str(role)
         self.model_family = str(model_family)
+        self.mid_hadamard = int(mid_hadamard)
+        if self.mid_hadamard not in (32, 128):
+            raise ValueError(f"G32 mid_hadamard must be 32 or 128, got {self.mid_hadamard}")
         self._cpu_tp_explicit = (cpu_tp_size is not None) or (
             "NANOVLLM_TP_SIZE" in os.environ
         )
@@ -88,7 +92,7 @@ class CPUOffloadMethod(FusedMoEMethodBase):
         self.limit = 0.0
         self.topk = None
 
-        if cache_config is None and self.g32:
+        if cache_config is None:
             from moe_ascend_npu.offload.expert_cache import UnifiedCacheConfig
 
             cache_config = UnifiedCacheConfig.from_env()
@@ -140,6 +144,10 @@ class CPUOffloadMethod(FusedMoEMethodBase):
             raise ValueError(
                 f"G32 NPU projections require H%256==0 and I>=256 with I%64==0, got H={self.h}, I={self.i}"
             )
+        if self.g32 and self.mid_hadamard == 128 and self.i % 128:
+            raise ValueError(
+                f"G32 mid_hadamard=128 requires I%128==0, got I={self.i}"
+            )
         self.loaded = [[False] * 6 for _ in range(self.e)]
         self._pending_expert = None
         self._pending = {}
@@ -171,7 +179,7 @@ class CPUOffloadMethod(FusedMoEMethodBase):
         rows, depth = (self.i, self.h) if projection < 2 else (self.h, self.i)
         cols = depth // 2
         if scale:
-            cols = depth // 64 + 4 if self.g32 else depth // 32
+            cols = depth // 32 + 4 if self.g32 else depth // 32
         expected = (rows, cols)
         if tuple(raw.shape) != expected or not raw.is_contiguous():
             raise ValueError(
@@ -244,10 +252,9 @@ class CPUOffloadMethod(FusedMoEMethodBase):
             self.limit,
         )
         if self.g32:
-            try:
-                self.handle = handle_type(*args, (self.global_i % 256 == 0), True)
-            except (TypeError, RuntimeError):
-                self.handle = handle_type(*args)
+            self.handle = handle_type(
+                *args, (self.global_i % 256 == 0), True, int(self.mid_hadamard)
+            )
         else:
             self.handle = handle_type(*args, self.params_dtype == torch.bfloat16)
 
@@ -278,8 +285,12 @@ class CPUOffloadMethod(FusedMoEMethodBase):
                 dimension=self.i, dtype="bf16", limit=self.limit
             )
 
-        # Register into UnifiedG32ExpertPool when cache budget is enabled
-        if self.g32 and self.cache_config is not None and self.cache_config.enabled:
+        # Register into UnifiedG32ExpertPool when cache budget is enabled (supports both quarot_g32 and native mxfp4)
+        if (
+            self.cache_config is not None
+            and self.cache_config.enabled
+            and (self.g32 or hasattr(self.handle, "copy_expert_packed_grouped_npu"))
+        ):
             from moe_ascend_npu.offload.expert_cache import get_unified_cache_manager
             from moe_ascend_npu.offload.hybrid_executor import HybridG32Executor
 
@@ -295,6 +306,7 @@ class CPUOffloadMethod(FusedMoEMethodBase):
                 intermediate=self.i,
                 topk=self.topk or (8 if self.model_family == "qwen4" else 6),
                 device=f"npu:{torch.npu.current_device()}",
+                weight_format=self.weight_format,
             )
             if self.cache_pool is not None:
                 self.hybrid_executor = HybridG32Executor(
@@ -302,6 +314,7 @@ class CPUOffloadMethod(FusedMoEMethodBase):
                     self.layer_id,
                     self.bridge,
                     limit=self.limit,
+                    mid_hadamard=self.mid_hadamard,
                 )
 
         if getattr(self, "_needs_initial_telemetry", False):
@@ -341,6 +354,7 @@ class CPUOffloadMethod(FusedMoEMethodBase):
                 self.e,
                 device=f"npu:{torch.npu.current_device()}",
                 limit=self.limit,
+                mid_hadamard=self.mid_hadamard,
                 topk=self.topk,
                 tile_rows=int(os.environ.get("DSV41_NPU_PREFILL_TILE_ROWS", "1024")),
                 slots=int(os.environ.get("DSV41_NPU_PREFILL_TRANSFER_SLOTS", "8")),

@@ -139,37 +139,37 @@ def check(experts, tp, tile):
 
 def _make_g32_experts(num_experts: int, h: int, i: int, seed: int):
     rng = torch.Generator().manual_seed(seed)
+
+    def _factors(n, k):
+        idx = torch.randint(0, 31, (n, k // 32), generator=rng)
+        return torch.where(idx < 15, idx - 15, idx - 14).to(torch.int8).view(torch.uint8)
+
+    def _units(n):
+        signs = torch.where(torch.arange(n) % 2 == 0, 1.0, -1.0)
+        return ((torch.rand((n, 1), generator=rng) * 0.02 + 0.005) * signs[:, None]).view(torch.uint8)
+
     out = []
     for _ in range(num_experts):
         w1 = torch.randint(0, 256, (i, h // 2), dtype=torch.uint8, generator=rng)
-        s1 = torch.cat(
-            (
-                torch.randint(0, 256, (i, h // 64), dtype=torch.uint8, generator=rng),
-                (torch.rand((i, 1), generator=rng) * 0.02 + 0.005).view(torch.uint8),
-            ),
-            dim=1,
-        ).contiguous()
+        s1 = torch.cat((_factors(i, h), _units(i)), dim=1).contiguous()
         w3 = torch.randint(0, 256, (i, h // 2), dtype=torch.uint8, generator=rng)
-        s3 = torch.cat(
-            (
-                torch.randint(0, 256, (i, h // 64), dtype=torch.uint8, generator=rng),
-                (torch.rand((i, 1), generator=rng) * 0.02 + 0.005).view(torch.uint8),
-            ),
-            dim=1,
-        ).contiguous()
+        s3 = torch.cat((_factors(i, h), _units(i)), dim=1).contiguous()
         w2 = torch.randint(0, 256, (h, i // 2), dtype=torch.uint8, generator=rng)
-        s2 = torch.cat(
-            (
-                torch.randint(0, 256, (h, i // 64), dtype=torch.uint8, generator=rng),
-                (torch.rand((h, 1), generator=rng) * 0.02 + 0.005).view(torch.uint8),
-            ),
-            dim=1,
-        ).contiguous()
+        s2 = torch.cat((_factors(h, i), _units(h)), dim=1).contiguous()
         out.append((w1, s1, w3, s3, w2, s2))
     return out
 
 
-def _sylvester_h32_ref(x: torch.Tensor, ids: torch.Tensor, routing: torch.Tensor, experts, *, limit: float, interleaved: bool):
+def _sylvester_h32_ref(
+    x: torch.Tensor,
+    ids: torch.Tensor,
+    routing: torch.Tensor,
+    experts,
+    *,
+    limit: float,
+    interleaved: bool,
+    mid_hadamard: int = 32,
+):
     def _unpack_int4(raw):
         v = torch.stack((raw & 15, raw >> 4), -1).flatten(1).int()
         return (v ^ 8) - 8
@@ -178,19 +178,21 @@ def _sylvester_h32_ref(x: torch.Tensor, ids: torch.Tensor, routing: torch.Tensor
         res = []
         for w, s in zip(parts[::2], parts[1::2]):
             unit = s[:, -4:].contiguous().view(torch.float32).flatten()
-            factor = _unpack_int4(s[:, :-4]) + 9
+            factor = s[:, :-4].contiguous().view(torch.int8).int()
             values = (_unpack_int4(w).reshape(*factor.shape, 32) * factor[:, :, None]).flatten(1)
             res.append((values.to(torch.float64), unit))
         return res
 
-    def _h32(t, inter):
+    def _hadamard(t, inter, size):
         if inter:
             t = t.reshape(-1, 32, 8).transpose(1, 2).reshape_as(t)
         signs = torch.tensor([[1.0, 1.0], [1.0, -1.0]], dtype=torch.float64)
         mat = signs
-        for _ in range(4):
+        n = 2
+        while n < size:
             mat = torch.kron(mat, signs)
-        y = (t.double().reshape(-1, 32) @ mat).reshape_as(t).float()
+            n *= 2
+        y = (t.double().reshape(-1, size) @ mat).reshape_as(t).float()
         peak = y.abs().amax(1, keepdim=True)
         scale = torch.where(peak > 0, peak / 127.0, 1.0)
         return torch.round(y * scale.reciprocal()).double(), scale
@@ -200,7 +202,7 @@ def _sylvester_h32_ref(x: torch.Tensor, ids: torch.Tensor, routing: torch.Tensor
         w, unit = weight
         return (((codes @ w.T).float() * unit) * scale).bfloat16().float()
 
-    q, d = _h32(x, False)
+    q, d = _hadamard(x, False, 32)
     out = torch.zeros_like(x, dtype=torch.float32)
     for e, parts in enumerate(experts):
         rows, slots = torch.where(ids == e)
@@ -213,7 +215,7 @@ def _sylvester_h32_ref(x: torch.Tensor, ids: torch.Tensor, routing: torch.Tensor
             a = a.clamp(max=limit)
             b = b.clamp(-limit, limit)
         mid = F.silu(a) * b
-        y = _proj(_h32(mid, interleaved), down)
+        y = _proj(_hadamard(mid, interleaved, mid_hadamard), down)
         out.index_add_(0, rows, y * routing[rows, slots, None])
     return out.bfloat16().float()
 
@@ -221,20 +223,22 @@ def _sylvester_h32_ref(x: torch.Tensor, ids: torch.Tensor, routing: torch.Tensor
 def check_batched_three_geometries():
     """Verify batched resident grouped GEMM, super-slot streaming, and warm-start across all 3 models."""
     configs = [
-        # (name, H, I, E, K, limit, group_size, tile_rows, res_experts, M)
-        # Qwen4-35B: interleaved=True, unclipped, partial tail (18-6=12, 18%4=2)
-        ("Qwen4-35B", 2048, 512, 18, 4, 0.0, 4, 48, [1, 4, 7, 10, 13, 16], 97),
-        # Qwen3.8-Next: non-256 I=640 interleaved=False, unclipped, 1-expert tail (13%4=1, 8%3=2)
-        ("Qwen3.8-Next", 2560, 640, 13, 5, 0.0, 4, 64, [0, 3, 6, 9, 12], 83),
-        # DeepSeek-V4.1: interleaved=True, clipped limit=10.0, G=1 streamed + batched resident
-        ("DeepSeek-V4.1", 5120, 2304, 6, 3, 10.0, 1, 32, [1, 3, 5], 53),
+        # (name, H, I, E, K, limit, mid_hadamard, group_size, tile_rows, res_experts, M)
+        # Qwen4-35B: interleaved=True, unclipped, midH=128, partial tail (18-6=12, 18%4=2)
+        ("Qwen4-35B", 2048, 512, 18, 4, 0.0, 128, 4, 48, [1, 4, 7, 10, 13, 16], 97),
+        # Qwen3.8-Next: non-256 I=640 interleaved=False, unclipped, midH=128, 1-expert tail
+        ("Qwen3.8-Next", 2560, 640, 13, 5, 0.0, 128, 4, 64, [0, 3, 6, 9, 12], 83),
+        # DeepSeek-V4.1: interleaved=True, clipped limit=10.0, midH=32, G=1 streamed + batched resident
+        ("DeepSeek-V4.1", 5120, 2304, 6, 3, 10.0, 32, 1, 32, [1, 3, 5], 53),
     ]
     prev_group = os.environ.get("MOE_PREFILL_EXPERT_GROUP_SIZE")
     prev_tile = os.environ.get("MOE_PREFILL_BATCH_TILE_ROWS")
     try:
-        for idx, (name, h, i, e_cnt, k, limit, g_size, tile_rows, res_ids, m) in enumerate(configs):
+        for idx, (name, h, i, e_cnt, k, limit, mid_h, g_size, tile_rows, res_ids, m) in enumerate(configs):
             experts = _make_g32_experts(e_cnt, h, i, seed=3100 + idx)
-            engine = torch.classes.nanovllm.QuaRotG32MoE(e_cnt, h, i, 2, [], 2, limit)
+            engine = torch.classes.nanovllm.QuaRotG32MoE(
+                e_cnt, h, i, 2, [], 2, limit, (i % 256 == 0), True, mid_h
+            )
             for e, parts in enumerate(experts):
                 engine.load_expert(e, *parts)
 
@@ -254,19 +258,19 @@ def check_batched_three_geometries():
             os.environ["MOE_PREFILL_EXPERT_GROUP_SIZE"] = "1"
             os.environ["MOE_PREFILL_BATCH_TILE_ROWS"] = str(tile_rows)
             ref_runner = StreamedMoE(
-                engine, h, i, e_cnt, tile_rows=tile_rows, slots=2, limit=limit, topk=k
+                engine, h, i, e_cnt, tile_rows=tile_rows, slots=2, limit=limit, mid_hadamard=mid_h, topk=k
             )
             assert ref_runner.workspace.group_size == 1
             out_g1 = ref_runner(x_d, ids_d, w_d).cpu().float()
             out_fp64 = _sylvester_h32_ref(
-                x, ids, weights, experts, limit=limit, interleaved=(i % 256 == 0)
+                x, ids, weights, experts, limit=limit, interleaved=(i % 256 == 0), mid_hadamard=mid_h
             )
 
             # 2. Batched super-slot streaming (0% resident)
             os.environ["MOE_PREFILL_EXPERT_GROUP_SIZE"] = str(g_size)
             os.environ["MOE_PREFILL_BATCH_TILE_ROWS"] = str(tile_rows)
             batched_runner = StreamedMoE(
-                engine, h, i, e_cnt, tile_rows=tile_rows, slots=4, limit=limit, topk=k
+                engine, h, i, e_cnt, tile_rows=tile_rows, slots=4, limit=limit, mid_hadamard=mid_h, topk=k
             )
             assert batched_runner.workspace.group_size == g_size
             out_batched = batched_runner(x_d, ids_d, w_d).cpu().float()
@@ -300,6 +304,7 @@ def check_batched_three_geometries():
                 tile_rows=tile_rows,
                 slots=4,
                 limit=limit,
+                mid_hadamard=mid_h,
                 topk=k,
                 cache_pool=pool,
                 layer_id=0,
@@ -339,6 +344,7 @@ def check_batched_three_geometries():
                 tile_rows=tile_rows,
                 slots=4,
                 limit=limit,
+                mid_hadamard=mid_h,
                 topk=k,
                 cache_pool=pool_full,
                 layer_id=0,

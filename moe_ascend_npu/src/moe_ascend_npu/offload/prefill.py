@@ -373,9 +373,12 @@ class _MXFP4Workspace(_Workspace):
         return sum(t.numel() * t.element_size() for t in tensors)
 
 
-class _G32Workspace(_Workspace):
-    def __init__(self, ops, tile_rows, ring, *, group_size: int = 1):
+class _GroupedCoResidencyWorkspace(_Workspace):
+    """Unified 1C2V grouped streaming & cache co-residency workspace for G32 and MXFP4."""
+
+    def __init__(self, ops, tile_rows, ring, *, group_size: int = 1, is_mxfp4: bool = False):
         super().__init__(ops, tile_rows, ring, group_size=group_size)
+        self.is_mxfp4 = bool(is_mxfp4)
         with torch.npu.stream(self.compute):
             self.execution = ops.allocate(self.packed, tile_rows, group_size=self.group_size)
 
@@ -385,8 +388,13 @@ class _G32Workspace(_Workspace):
                 copied.synchronize()
             eb = self.ops.bytes
             host_slot = self.host[slot]
+            export_fn = (
+                engine.copy_expert_packed_grouped_npu
+                if self.is_mxfp4
+                else engine.copy_expert_packed_npu
+            )
             for idx, expert in enumerate(experts):
-                engine.copy_expert_packed_npu(expert, host_slot[idx * eb : (idx + 1) * eb])
+                export_fn(expert, host_slot[idx * eb : (idx + 1) * eb])
 
     @staticmethod
     def _build_packed_spans(resident_active, streamed_active):
@@ -428,7 +436,7 @@ class _G32Workspace(_Workspace):
         resident_map=None,
         promotions=None,
     ):
-        from .quarot_prefill import build_grouped_tile_plan
+        from .grouped_prefill_base import build_grouped_tile_plan
 
         with torch.npu.device(self.ops.device):
             resident_map = resident_map or {}
@@ -466,7 +474,7 @@ class _G32Workspace(_Workspace):
                 if cache_pool is not None and getattr(cache_pool, "_publication_event", None) is not None:
                     self.compute.wait_event(cache_pool._publication_event)
 
-                qx = None
+                act_inputs = None
                 packed_order = order
                 packed_tokens = None
                 packed_scales = None
@@ -479,7 +487,6 @@ class _G32Workspace(_Workspace):
                         t.record_stream(self.compute)
                     output.zero_()
                     if active:
-                        qx, scales = inputs
                         live = sum(count for _, _, count in active)
                         spans, res_offsets, str_packed_offsets, is_identity = (
                             self._build_packed_spans(resident_active, streamed_active)
@@ -492,7 +499,13 @@ class _G32Workspace(_Workspace):
                         live_order = packed_order[:live]
                         topk = weights.shape[1]
                         packed_tokens = live_order // topk
-                        packed_scales = scales.index_select(0, packed_tokens)
+                        if self.is_mxfp4:
+                            act_inputs = inputs[0]
+                            packed_scales = None
+                        else:
+                            qx, scales = inputs
+                            act_inputs = qx.view(torch.bfloat16)
+                            packed_scales = scales.index_select(0, packed_tokens)
                         need_batched_scatter = (len(resident_active) > 1) or (
                             gsize > 1 and len(streamed_active) > 1
                         )
@@ -538,7 +551,7 @@ class _G32Workspace(_Workspace):
                                 res_tile_plan,
                                 dev_meta_buf,
                                 res_meta_slices,
-                                qx,
+                                act_inputs,
                                 packed_order,
                                 packed_tokens,
                                 packed_scales,
@@ -575,7 +588,7 @@ class _G32Workspace(_Workspace):
                             g_count,
                             tile_plan,
                             group_meta_views[group_idx],
-                            qx,
+                            act_inputs,
                             packed_order,
                             packed_tokens,
                             packed_scales,
@@ -612,9 +625,6 @@ class _G32Workspace(_Workspace):
                     done = pub
         return done
 
-    def submit_resident(self, panels, inputs, order, weights, output, first, count, limit):
-        self.execution.run_panels(panels, inputs, order, weights, output, first, count)
-
     @property
     def workspace_bytes(self):
         return self.slots * self.ring.capacity + self.execution.workspace_bytes
@@ -637,6 +647,7 @@ class StreamedMoE:
         tile_rows=1024,
         slots=8,
         limit=10.0,
+        mid_hadamard: int | None = None,
         library_dir=None,
         numa_node=None,
         topk=None,
@@ -655,23 +666,55 @@ class StreamedMoE:
 
         weight_format = engine.weight_format()
         self.weight_format = weight_format
+        if weight_format == "quarot_g32":
+            engine_mid_h = int(engine.mid_hadamard()) if hasattr(engine, "mid_hadamard") else 32
+            self.mid_hadamard = engine_mid_h if mid_hadamard is None else int(mid_hadamard)
+            if self.mid_hadamard not in (32, 128):
+                raise ValueError(f"G32 mid_hadamard must be 32 or 128, got {self.mid_hadamard}")
+            if hasattr(engine, "mid_hadamard") and self.mid_hadamard != engine_mid_h:
+                raise ValueError(
+                    f"StreamedMoE mid_hadamard={self.mid_hadamard} conflicts with CPU engine mid_hadamard={engine_mid_h}"
+                )
+        else:
+            self.mid_hadamard = 32
         abi = {"mxfp4": 4, "quarot_g32": 1}[weight_format]
         if engine.packed_npu_abi() != abi:
             raise RuntimeError("incompatible CPU NPU-export ABI; rebuild nanovllm_ext")
         device = npu_device(device)
-        layout = tuple(engine.packed_layout())
+        use_mxfp4_grouped = (
+            weight_format == "mxfp4"
+            and cache_pool is not None
+            and hasattr(engine, "copy_expert_packed_grouped_npu")
+        )
+        self._use_mxfp4_grouped = use_mxfp4_grouped
+        self._supports_coresidency = (weight_format == "quarot_g32") or use_mxfp4_grouped
+
+        layout = (
+            tuple(engine.grouped_packed_layout())
+            if use_mxfp4_grouped
+            else tuple(engine.packed_layout())
+        )
         numa_node = prefill_numa_node(device, numa_node)
         if tile_rows < 1 or tile_rows % 8:
             raise ValueError("tile rows must align to 8")
 
-        expert_bytes = sum(layout) if weight_format == "quarot_g32" else 0
-        group_size = _resolve_expert_group_size(weight_format, expert_bytes, experts)
-        eff_tile_rows = _resolve_batch_tile_rows(weight_format, tile_rows, hidden, intermediate)
+        expert_bytes = sum(layout) if self._supports_coresidency else 0
+        group_size = _resolve_expert_group_size(
+            "quarot_g32" if self._supports_coresidency else weight_format,
+            expert_bytes,
+            experts,
+        )
+        eff_tile_rows = _resolve_batch_tile_rows(
+            "quarot_g32" if self._supports_coresidency else weight_format,
+            tile_rows,
+            hidden,
+            intermediate,
+        )
         ring_slots = slots if group_size == 1 else max(2, min(int(slots), _MAX_GROUPED_RING_SLOTS))
 
         key = (
             str(torch.device(device)),
-            weight_format,
+            "mxfp4_grouped" if use_mxfp4_grouped else weight_format,
             hidden,
             intermediate,
             layout,
@@ -680,13 +723,27 @@ class StreamedMoE:
             group_size,
             str(library_dir),
             numa_node,
-            self.limit if weight_format == "quarot_g32" else None,
+            self.limit if self._supports_coresidency else None,
+            self.mid_hadamard if weight_format == "quarot_g32" else None,
         )
         with _workspace_lock:
             if key not in _workspaces:
-                if weight_format == "mxfp4":
+                if use_mxfp4_grouped:
+                    from .mxfp4_grouped_prefill import MXFP4GroupedPrefillOps
+
+                    ops = MXFP4GroupedPrefillOps(
+                        hidden,
+                        intermediate,
+                        device=device,
+                        limit=self.limit,
+                        library_dir=library_dir,
+                    )
+                    workspace_factory = lambda o, t, r, g: _GroupedCoResidencyWorkspace(
+                        o, t, r, group_size=g, is_mxfp4=True
+                    )
+                elif weight_format == "mxfp4":
                     ops = MXFP4PrefillOps(layout, hidden, intermediate, device=device, library_dir=library_dir)
-                    workspace_type = _MXFP4Workspace
+                    workspace_factory = lambda o, t, r, g: _MXFP4Workspace(o, t, r, group_size=g)
                 else:
                     from .quarot_prefill import G32PrefillOps
 
@@ -696,9 +753,12 @@ class StreamedMoE:
                         intermediate,
                         device=device,
                         limit=self.limit,
+                        mid_hadamard=self.mid_hadamard,
                         library_dir=library_dir,
                     )
-                    workspace_type = _G32Workspace
+                    workspace_factory = lambda o, t, r, g: _GroupedCoResidencyWorkspace(
+                        o, t, r, group_size=g, is_mxfp4=False
+                    )
                 # Share one ring across matching target/draft formats at the same geometry
                 # whenever the existing ring's slot capacity covers this workspace's slot.
                 needed_capacity = max(
@@ -716,7 +776,7 @@ class StreamedMoE:
                     if ring is None:
                         ring = _TransferRing(device, needed_capacity, ring_slots, numa_node)
                         _rings[sized_key] = ring
-                workspace = workspace_type(ops, eff_tile_rows, ring, group_size=group_size)
+                workspace = workspace_factory(ops, eff_tile_rows, ring, group_size)
                 _workspaces[key] = workspace
             self.workspace = _workspaces[key]
             if topk is not None and topk not in self.workspace.prepared_topk:
@@ -725,7 +785,7 @@ class StreamedMoE:
                 prepare("scatter", ops.cores, 0, 0, [], hidden, topk)
                 gather_width = hidden if weight_format == "mxfp4" else hidden // 2
                 prepare("gather", ops.cores, 0, 0, [], gather_width, topk)
-                if weight_format == "mxfp4":
+                if weight_format == "mxfp4" and not use_mxfp4_grouped:
                     prepare("activate", ops.cores, 0, 0, [], intermediate, 0)
                 self.workspace.prepared_topk.add(topk)
         self.device = self.workspace.ops.device
@@ -797,7 +857,7 @@ class StreamedMoE:
         resident_map = {}
         promotions = []
         if (
-            self.weight_format == "quarot_g32"
+            self._supports_coresidency
             and self.cache_pool is not None
             and self.layer_id is not None
             and active
@@ -850,7 +910,7 @@ class StreamedMoE:
             output,
             input_ready,
             self.limit,
-            cache_pool=self.cache_pool if self.weight_format == "quarot_g32" else None,
+            cache_pool=self.cache_pool if self._supports_coresidency else None,
             layer_id=self.layer_id,
             resident_map=resident_map,
             promotions=promotions,

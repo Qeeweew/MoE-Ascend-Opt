@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 #include "mxfp4_gemm_neon.h"
 
@@ -272,6 +273,94 @@ void repack_npu_panels(const PackedWeights& source, uint8_t* values, uint8_t* sc
         }
         std::memcpy(values + p * groups * 128, staged_values, size_t(groups) * 128);
         std::memcpy(scales + p * groups * 8, staged_scales, size_t(groups) * 8);
+    }
+}
+
+void repack_npu_grouped_tiles(const PackedWeights& source, uint8_t* packed_dst,
+                              uint8_t* scales_dst, size_t total_k, size_t k_offset,
+                              size_t tile_begin, size_t tile_end) {
+    if (source.n < 0 || source.n % 16 != 0 || source.k <= 0 || source.k % 32 != 0 ||
+        total_k < size_t(source.k) || total_k % 32 != 0 || k_offset % 32 != 0 ||
+        k_offset + size_t(source.k) > total_k)
+        throw std::invalid_argument("invalid MXFP4 grouped NPU repack geometry");
+    const size_t tiles = size_t(source.n) / 16;
+    const size_t groups = size_t(source.k) / 32;
+    const size_t total_groups = total_k / 32;
+    if (tile_begin > tile_end || tile_end > tiles ||
+        source.values.size() != tiles * 2 * groups * 128 ||
+        source.scales.size() != tiles * 2 * groups * 8 ||
+        (tile_begin != tile_end && (!packed_dst || !scales_dst)))
+        throw std::invalid_argument("invalid MXFP4 grouped NPU repack range/buffers");
+    if (tile_begin == tile_end) return;
+
+    // Exact match to sglang MXFP4WeightPacker (mxfp4_weight.py / mxfp4_weight.asc):
+    //   rank[8] (-0) maps to 0; compact s2 encodes FP16 high byte of S/2 (normal
+    //   E>=114: 4*(E-113); subnormal 104<=E<114: 4*(E-113)+168).
+    static constexpr uint8_t grouped_rank[16] =
+        {0, 1, 2, 3, 4, 5, 6, 7, 0, 15, 14, 13, 12, 11, 10, 9};
+    const auto rank_lut = vld1q_u8(grouped_rank);
+    const auto low_mask = vdupq_n_u8(15);
+
+    thread_local std::vector<uint8_t> tile_packed;
+    thread_local std::vector<uint8_t> tile_scales;
+    const size_t tile_packed_bytes = size_t(source.k) * 8;
+    const size_t tile_scale_bytes = groups * 16;
+    if (tile_packed.size() < tile_packed_bytes) tile_packed.resize(tile_packed_bytes);
+    if (tile_scales.size() < tile_scale_bytes) tile_scales.resize(tile_scale_bytes);
+
+    auto* out_p = tile_packed.data();
+    auto* out_s = tile_scales.data();
+
+    for (size_t nt = tile_begin; nt < tile_end; ++nt) {
+        const size_t p0 = nt * 2;
+        const size_t p1 = p0 + 1;
+        for (size_t g = 0; g < groups; ++g) {
+            for (int half = 0; half < 2; ++half) {
+                const size_t p = half == 0 ? p0 : p1;
+                const uint8_t* src_v = source.values.data() + (p * groups + g) * 128;
+                const uint8_t* src_s = source.scales.data() + (p * groups + g) * 8;
+                for (int j = 0; j < 8; ++j) {
+                    const uint8_t enc = src_s[j];
+                    const uint8_t e = uint8_t(((enc << 1) | (enc >> 7)) - 22);
+                    if (e < 104 || e > 143) {
+                        throw std::invalid_argument(
+                            "MXFP4 grouped NPU scale exponent out of [104, 143]: " + std::to_string(e));
+                    }
+                    const int s2 = e >= 114 ? (4 * (int(e) - 113)) : (4 * (int(e) - 113) + 168);
+                    out_s[g * 16 + half * 8 + j] = uint8_t(s2);
+                }
+                for (int step = 0; step < 4; ++step) {
+                    // Load 8 rows x 4 bytes = 32 bytes (2x 16-byte NEON loads).
+                    // Row j bytes [0..3] hold k = g*32 + step*8 + [0..3] (lo) and +4..+7 (hi).
+                    const uint8_t* st = src_v + step * 32;
+                    uint8x16_t v0 = vld1q_u8(st);       // rows 0..3
+                    uint8x16_t v1 = vld1q_u8(st + 16);  // rows 4..7
+                    uint8x16_t lo0 = vqtbl1q_u8(rank_lut, vandq_u8(v0, low_mask));
+                    uint8x16_t hi0 = vqtbl1q_u8(rank_lut, vshrq_n_u8(v0, 4));
+                    uint8x16_t lo1 = vqtbl1q_u8(rank_lut, vandq_u8(v1, low_mask));
+                    uint8x16_t hi1 = vqtbl1q_u8(rank_lut, vshrq_n_u8(v1, 4));
+                    alignas(16) uint8_t lbuf[32], hbuf[32];
+                    vst1q_u8(lbuf, lo0);
+                    vst1q_u8(lbuf + 16, lo1);
+                    vst1q_u8(hbuf, hi0);
+                    vst1q_u8(hbuf + 16, hi1);
+                    for (int i = 0; i < 4; ++i) {
+                        uint8_t* dst_lo = out_p + (g * 32 + step * 8 + i) * 8 + half * 4;
+                        uint8_t* dst_hi = out_p + (g * 32 + step * 8 + i + 4) * 8 + half * 4;
+                        dst_lo[0] = uint8_t(lbuf[0 * 4 + i] | (lbuf[1 * 4 + i] << 4));
+                        dst_lo[1] = uint8_t(lbuf[2 * 4 + i] | (lbuf[3 * 4 + i] << 4));
+                        dst_lo[2] = uint8_t(lbuf[4 * 4 + i] | (lbuf[5 * 4 + i] << 4));
+                        dst_lo[3] = uint8_t(lbuf[6 * 4 + i] | (lbuf[7 * 4 + i] << 4));
+                        dst_hi[0] = uint8_t(hbuf[0 * 4 + i] | (hbuf[1 * 4 + i] << 4));
+                        dst_hi[1] = uint8_t(hbuf[2 * 4 + i] | (hbuf[3 * 4 + i] << 4));
+                        dst_hi[2] = uint8_t(hbuf[4 * 4 + i] | (hbuf[5 * 4 + i] << 4));
+                        dst_hi[3] = uint8_t(hbuf[6 * 4 + i] | (hbuf[7 * 4 + i] << 4));
+                    }
+                }
+            }
+        }
+        std::memcpy(packed_dst + nt * total_k * 8 + k_offset * 8, out_p, tile_packed_bytes);
+        std::memcpy(scales_dst + nt * total_groups * 16 + (k_offset / 32) * 16, out_s, tile_scale_bytes);
     }
 }
 
