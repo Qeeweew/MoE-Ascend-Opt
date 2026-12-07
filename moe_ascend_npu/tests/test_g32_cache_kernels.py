@@ -619,6 +619,7 @@ def test_hybrid_e2e_and_graph(ops, name, e_cnt, cap, h, i, k, limit, mid_hadamar
             b["slot_table"].copy_(slot_cpu)
             b["valid_tokens"].fill_(m)
             b["histogram"].zero_()
+            stream.wait_stream(torch.npu.current_stream())
             with torch.npu.stream(stream):
                 run_hybrid_step(b, track=True)
             stream.synchronize()

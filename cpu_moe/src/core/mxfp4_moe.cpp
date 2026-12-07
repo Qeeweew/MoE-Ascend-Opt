@@ -23,13 +23,21 @@ struct Expert { PackedWeights gate, up, down; bool loaded = false; };
 struct Active {
     cpu_moe::ExpertRoutes routes;
     PackedActivations input;
+    const int8_t* aq = nullptr;
+    const float* ad = nullptr;
 };
+struct GateJob { int active, row, rows, column, columns; };
 struct NodeWork {
     std::vector<PackedActivations> hidden;
     std::vector<float> output;
+    std::vector<float> mid;
+    std::vector<GateJob> jobs;
 };
 struct Workspace {
     cpu_moe::RoutePlan plan;
+    std::vector<uint8_t> token_seen;
+    std::vector<int> active_tokens;
+    std::vector<size_t> multi_row_active;
     std::vector<int8_t> input_q;
     std::vector<float> input_d;
     std::vector<Active> active;
@@ -57,8 +65,6 @@ void activate_quantize(const float* gate, const float* up, int rows, int cols,
             store_activation_block(hidden, row_begin + r, (column_begin + g) / 32, q, d);
         }
 }
-
-struct GateJob { int active, row, rows, column, columns; };
 }  // namespace
 
 struct MoE::Impl {
@@ -80,72 +86,214 @@ struct MoE::Impl {
             nodes.push_back({std::move(shard), std::vector<Expert>(config.experts)});
     }
 
-    void run_node(size_t index, int m, const float* weights, int topk, Workspace& ws) const {
+    void run_node(size_t index, int m, const float* weights, int topk, Workspace& ws,
+                  float* out, std::atomic<int>& nodes_done, std::atomic<bool>& abort_flag) const {
         const auto& node = nodes[index];
         auto& work = ws.nodes[index];
         auto& pool = *node.executor->pool;
         const int threads = node.threads;
         const int h = config.hidden, inter = node.width;
-        work.output.resize(size_t(m) * h);
-        work.hidden.resize(ws.active.size());
-        std::vector<GateJob> jobs;
-        for (size_t a = 0; a < ws.active.size(); ++a) {
+        const size_t num_nodes = nodes.size();
+        const size_t active_count = ws.active.size();
+        if (num_nodes > 1) work.output.resize(size_t(m) * h);
+        float* const node_out_ptr = (num_nodes == 1) ? out : work.output.data();
+        work.hidden.resize(active_count);
+
+        bool all_small = true;
+        for (size_t a = 0; a < active_count; ++a) {
             const int count = int(ws.active[a].routes.count);
             resize_activations(work.hidden[a], count, inter);
-            const int columns_per_job = count <= 4 ? 32 : column_tile;
-            for (int row = 0; row < count; row += row_tile)
-                for (int col = 0; col < inter; col += columns_per_job)
-                    jobs.push_back({int(a), row, std::min(row_tile, count - row), col, std::min(columns_per_job, inter - col)});
+            if (count > 4) all_small = false;
         }
-        // A verify batch often mixes one-row experts with experts shared by
-        // several tokens. Contiguous equal-count ranges then leave whole
-        // workers on the expensive experts while others wait at the barrier.
-        // Stripe unequal tiles across workers; keep contiguous streaming for
-        // uniform tiles (ordinary decode and regular large batches).
-        const bool unequal_tiles = !jobs.empty() && std::any_of(
-            jobs.begin(), jobs.end(), [&](const GateJob& job) {
-                return job.rows != jobs.front().rows || job.columns != jobs.front().columns;
-            });
-        pool.execute_per_thread(threads, [&](int tid) {
-            alignas(64) float gate[row_tile * column_tile], up[row_tile * column_tile];
-            const size_t begin = unequal_tiles ? size_t(tid) : jobs.size() * tid / threads;
-            const size_t end = unequal_tiles ? jobs.size() : jobs.size() * (tid + 1) / threads;
-            const size_t step = unequal_tiles ? size_t(threads) : 1;
-            for (size_t job = begin; job < end; job += step) {
-                const auto& task = jobs[job];
-                const auto& active = ws.active[task.active];
-                const auto& expert = node.experts[active.routes.expert];
-                const auto* aq = active.input.values.data() + size_t(task.row) * h;
-                const auto* ad = active.input.scales.data() + size_t(task.row) * (h / 32);
-                gemm_view(task.rows, task.columns, h, aq, ad, expert.gate, task.column, gate, task.columns);
-                gemm_view(task.rows, task.columns, h, aq, ad, expert.up, task.column, up, task.columns);
-                activate_quantize(gate, up, task.rows, task.columns, task.row, task.column,
-                                  config.swiglu_limit, config.bf16_handoff, work.hidden[task.active]);
+
+        const size_t groups_per_expert = size_t(inter) / 32;
+        const size_t total_32_jobs = active_count * groups_per_expert;
+        // Split small-batch decode/verify gate+up into 16-col (64B cache-line aligned) panels
+        // whenever 32-col granularity creates >0 tail imbalance across local workers.
+        const bool fine_gate_panels = all_small && (inter % 16 == 0) &&
+                                      total_32_jobs < size_t(threads) * 12 &&
+                                      (total_32_jobs % size_t(threads) != 0);
+
+        work.jobs.clear();
+        if (fine_gate_panels) {
+            work.mid.resize(ws.plan.tokens.size() * size_t(inter));
+        } else {
+            for (size_t a = 0; a < active_count; ++a) {
+                const int count = int(ws.active[a].routes.count);
+                const int columns_per_job = count <= 4 ? 32 : column_tile;
+                for (int row = 0; row < count; row += row_tile)
+                    for (int col = 0; col < inter; col += columns_per_job)
+                        work.jobs.push_back({int(a), row, std::min(row_tile, count - row),
+                                             col, std::min(columns_per_job, inter - col)});
             }
-            pool.barrier();
-            // A column task owns the output for every token, so weighted scatter
-            // is race-free and needs neither atomics nor a [M,topk,H] buffer.
-            alignas(64) float down[row_tile * column_tile];
-            const int tiles = (h + column_tile - 1) / column_tile;
-            for (int tile = tid; tile < tiles; tile += threads) {
-                const int col = tile * column_tile, cols = std::min(column_tile, h - col);
-                for (int r = 0; r < m; ++r) std::fill_n(work.output.data() + size_t(r) * h + col, cols, 0.f);
-                for (size_t a = 0; a < ws.active.size(); ++a) {
+        }
+        const bool unequal_tiles = !work.jobs.empty() && std::any_of(
+            work.jobs.begin(), work.jobs.end(), [&](const GateJob& job) {
+                return job.rows != work.jobs.front().rows || job.columns != work.jobs.front().columns;
+            });
+        std::atomic<size_t> next_job{0};
+        const bool dynamic_gate = !fine_gate_panels && work.jobs.size() >= size_t(threads) * 4;
+        const size_t gate_grain = unequal_tiles ? 1 : 2;
+        const int down_tiles = (h + column_tile - 1) / column_tile;
+        const size_t total_elems = size_t(m) * size_t(h);
+        const size_t total_lines = total_elems / 16;  // h % 32 == 0 => exact 64B cache lines
+        const size_t node_line_begin = total_lines * index / num_nodes;
+        const size_t node_line_end = total_lines * (index + 1) / num_nodes;
+
+        pool.execute_per_thread(threads, [&](int tid) {
+            if (fine_gate_panels) {
+                alignas(64) float gate[4 * 16], up[4 * 16];
+                const size_t panels16 = size_t(inter) / 16;
+                const size_t total_16_jobs = active_count * panels16;
+                const size_t j_begin = total_16_jobs * size_t(tid) / size_t(threads);
+                const size_t j_end = total_16_jobs * size_t(tid + 1) / size_t(threads);
+                const bool bf16 = config.bf16_handoff;
+                const float limit = config.swiglu_limit;
+                for (size_t jb = j_begin; jb < j_end; ++jb) {
+                    const size_t a = jb / panels16;
+                    const int col = int(jb % panels16) * 16;
                     const auto& active = ws.active[a];
+                    const int rows = int(active.routes.count);
                     const auto& expert = node.experts[active.routes.expert];
-                    const auto& hidden = work.hidden[a];
-                    for (int row = 0; row < hidden.m; row += row_tile) {
-                        const int rows = std::min(row_tile, hidden.m - row);
-                        gemm_view(rows, cols, inter, hidden.values.data() + size_t(row) * inter,
-                                   hidden.scales.data() + size_t(row) * (inter / 32), expert.down, col, down, cols);
-                        for (int r = 0; r < rows; ++r) {
-                            const size_t pos = active.routes.first + row + r;
-                            const int token = ws.plan.tokens[pos];
-                            float* out = work.output.data() + size_t(token) * h + col;
-                            const float w = weights[size_t(token) * topk + ws.plan.slots[pos]];
-                            for (int j = 0; j < cols; j += 4)
-                                vst1q_f32(out + j, vfmaq_n_f32(vld1q_f32(out + j), vld1q_f32(down + r * cols + j), w));
+                    gemm_view(rows, 16, h, active.aq, active.ad, expert.gate, col, gate, 16);
+                    gemm_view(rows, 16, h, active.aq, active.ad, expert.up, col, up, 16);
+                    for (int r = 0; r < rows; ++r) {
+                        float* dst = work.mid.data() + (active.routes.first + size_t(r)) * size_t(inter) + col;
+                        for (int j = 0; j < 16; j += 4) {
+                            auto ga = vld1q_f32(gate + r * 16 + j);
+                            auto ub = vld1q_f32(up + r * 16 + j);
+                            if (bf16) { ga = cpu_moe::bf16_round(ga); ub = cpu_moe::bf16_round(ub); }
+                            auto res = cpu_moe::clipped_swiglu(ga, ub, limit);
+                            if (bf16) res = cpu_moe::bf16_round(res);
+                            vst1q_f32(dst + j, res);
                         }
+                    }
+                }
+                pool.barrier();
+                // Quantize 32-element intermediate blocks in parallel (each worker owns disjoint (a, g)).
+                const size_t q_begin = total_32_jobs * size_t(tid) / size_t(threads);
+                const size_t q_end = total_32_jobs * size_t(tid + 1) / size_t(threads);
+                alignas(16) int8_t qq[32];
+                for (size_t qb = q_begin; qb < q_end; ++qb) {
+                    const size_t a = qb / groups_per_expert;
+                    const int g = int(qb % groups_per_expert);
+                    const auto& active = ws.active[a];
+                    const int rows = int(active.routes.count);
+                    auto& hid = work.hidden[a];
+                    for (int r = 0; r < rows; ++r) {
+                        const float* src = work.mid.data() + (active.routes.first + size_t(r)) * size_t(inter) + g * 32;
+                        float d;
+                        quantize_block32(src, qq, &d);
+                        store_activation_block(hid, r, g, qq, d);
+                    }
+                }
+                pool.barrier();
+            } else {
+                alignas(64) float gate[row_tile * column_tile], up[row_tile * column_tile];
+                auto run_gate_job = [&](size_t job) {
+                    const auto& task = work.jobs[job];
+                    const auto& active = ws.active[task.active];
+                    const auto& expert = node.experts[active.routes.expert];
+                    const auto* aq = active.aq + size_t(task.row) * h;
+                    const auto* ad = active.ad + size_t(task.row) * (h / 32);
+                    gemm_view(task.rows, task.columns, h, aq, ad, expert.gate, task.column, gate, task.columns);
+                    gemm_view(task.rows, task.columns, h, aq, ad, expert.up, task.column, up, task.columns);
+                    activate_quantize(gate, up, task.rows, task.columns, task.row, task.column,
+                                      config.swiglu_limit, config.bf16_handoff, work.hidden[task.active]);
+                };
+                if (dynamic_gate) {
+                    const size_t njobs = work.jobs.size();
+                    while (true) {
+                        const size_t s = next_job.fetch_add(gate_grain, std::memory_order_relaxed);
+                        if (s >= njobs) break;
+                        const size_t e = std::min(njobs, s + gate_grain);
+                        for (size_t job = s; job < e; ++job) run_gate_job(job);
+                    }
+                } else {
+                    const size_t begin = unequal_tiles ? size_t(tid) : work.jobs.size() * size_t(tid) / size_t(threads);
+                    const size_t end = unequal_tiles ? work.jobs.size() : work.jobs.size() * size_t(tid + 1) / size_t(threads);
+                    const size_t step = unequal_tiles ? size_t(threads) : 1;
+                    for (size_t job = begin; job < end; job += step) run_gate_job(job);
+                }
+                pool.barrier();
+            }
+
+            // Contiguous column ownership per worker; accumulate in L1 stack buffer for small-M.
+            const int t_begin = down_tiles * tid / threads;
+            const int t_end = down_tiles * (tid + 1) / threads;
+            if (m <= 8) {
+                alignas(64) float acc[8 * column_tile];
+                alignas(64) float down[8 * column_tile];
+                for (int tile = t_begin; tile < t_end; ++tile) {
+                    const int col = tile * column_tile, cols = std::min(column_tile, h - col);
+                    std::fill_n(acc, size_t(m) * size_t(cols), 0.f);
+                    for (size_t a = 0; a < active_count; ++a) {
+                        const auto& active = ws.active[a];
+                        const auto& expert = node.experts[active.routes.expert];
+                        const auto& hidden = work.hidden[a];
+                        const int rows = hidden.m;
+                        gemm_view(rows, cols, inter, hidden.values.data(), hidden.scales.data(),
+                                  expert.down, col, down, cols);
+                        for (int r = 0; r < rows; ++r) {
+                            const size_t pos = active.routes.first + size_t(r);
+                            const int token = ws.plan.tokens[pos];
+                            float* dst = acc + size_t(token) * size_t(cols);
+                            const float w = weights[size_t(token) * topk + ws.plan.slots[pos]];
+                            const float* src = down + size_t(r) * size_t(cols);
+                            for (int j = 0; j < cols; j += 4)
+                                vst1q_f32(dst + j, vfmaq_n_f32(vld1q_f32(dst + j), vld1q_f32(src + j), w));
+                        }
+                    }
+                    for (int r = 0; r < m; ++r)
+                        std::memcpy(node_out_ptr + size_t(r) * size_t(h) + col,
+                                    acc + size_t(r) * size_t(cols), size_t(cols) * sizeof(float));
+                }
+            } else {
+                alignas(64) float down[row_tile * column_tile];
+                for (int tile = t_begin; tile < t_end; ++tile) {
+                    const int col = tile * column_tile, cols = std::min(column_tile, h - col);
+                    for (int r = 0; r < m; ++r) std::fill_n(node_out_ptr + size_t(r) * h + col, cols, 0.f);
+                    for (size_t a = 0; a < active_count; ++a) {
+                        const auto& active = ws.active[a];
+                        const auto& expert = node.experts[active.routes.expert];
+                        const auto& hidden = work.hidden[a];
+                        for (int row = 0; row < hidden.m; row += row_tile) {
+                            const int rows = std::min(row_tile, hidden.m - row);
+                            gemm_view(rows, cols, inter, hidden.values.data() + size_t(row) * inter,
+                                       hidden.scales.data() + size_t(row) * (inter / 32), expert.down, col, down, cols);
+                            for (int r = 0; r < rows; ++r) {
+                                const size_t pos = active.routes.first + size_t(row + r);
+                                const int token = ws.plan.tokens[pos];
+                                float* dst = node_out_ptr + size_t(token) * h + col;
+                                const float w = weights[size_t(token) * topk + ws.plan.slots[pos]];
+                                for (int j = 0; j < cols; j += 4)
+                                    vst1q_f32(dst + j, vfmaq_n_f32(vld1q_f32(dst + j), vld1q_f32(down + r * cols + j), w));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fused parallel cross-NUMA reduction inside on_nodes (zero extra pool wakeup).
+            if (num_nodes > 1) {
+                pool.barrier();
+                if (tid == 0) {
+                    nodes_done.fetch_add(1, std::memory_order_acq_rel);
+                    while (nodes_done.load(std::memory_order_acquire) < int(num_nodes) &&
+                           !abort_flag.load(std::memory_order_acquire)) {
+                        nanovllm::detail::cpu_pause();
+                    }
+                }
+                pool.barrier();
+                if (!abort_flag.load(std::memory_order_acquire)) {
+                    const size_t span = node_line_end - node_line_begin;
+                    const size_t begin = (node_line_begin + span * size_t(tid) / size_t(threads)) * 16;
+                    const size_t end = (node_line_begin + span * size_t(tid + 1) / size_t(threads)) * 16;
+                    for (size_t j = begin; j < end; j += 4) {
+                        auto sum = vld1q_f32(ws.nodes[0].output.data() + j);
+                        for (size_t n = 1; n < num_nodes; ++n)
+                            sum = vaddq_f32(sum, vld1q_f32(ws.nodes[n].output.data() + j));
+                        vst1q_f32(out + j, sum);
                     }
                 }
             }
@@ -215,74 +363,97 @@ MoeStats MoE::forward(int m, int topk, const float* x, const int32_t* ids, const
     ws.plan.build(m, topk, config().experts, ids, weights,
                   [&](int e) { return impl_->nodes.front().experts[e].loaded; });
     const size_t active_count = ws.plan.active.size();
+    MoeStats stats;
+    stats.nodes = int(impl_->nodes.size());
+    stats.active_experts = int(active_count);
+    for (const auto& node : impl_->nodes) stats.active_threads += node.threads;
+    if (active_count == 0) {
+        if (m) std::fill_n(out, size_t(m) * h, 0.f);
+        stats.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        return stats;
+    }
+
+    ws.token_seen.assign(size_t(m), 0);
+    ws.active_tokens.clear();
+    for (int token : ws.plan.tokens) {
+        if (!ws.token_seen[token]) {
+            ws.token_seen[token] = 1;
+            ws.active_tokens.push_back(token);
+        }
+    }
+
     ws.active.resize(active_count);
     ws.input_q.resize(size_t(m) * h);
     ws.input_d.resize(size_t(m) * (h / 32));
     auto quantize_row = [&](int64_t r) {
-            for (int g = 0; g < h / 32; ++g)
-                quantize_block32(x + size_t(r) * h + g * 32,
-                    ws.input_q.data() + size_t(r) * h + g * 32, ws.input_d.data() + size_t(r) * (h / 32) + g);
+        for (int g = 0; g < h / 32; ++g)
+            quantize_block32(x + size_t(r) * h + g * 32,
+                             ws.input_q.data() + size_t(r) * h + g * 32,
+                             ws.input_d.data() + size_t(r) * (h / 32) + g);
     };
-    // A few independent rows are cheaper than waking/joining a NUMA pool.
-    // Expert GEMMs still use the configured full worker budget.
-    if (m <= 8) for (int r = 0; r < m; ++r) quantize_row(r);
-    else if (m > 1) {
+    const size_t n_act_tok = ws.active_tokens.size();
+    if (n_act_tok == 1 || impl_->nodes[0].threads <= 1) {
+        for (size_t idx = 0; idx < n_act_tok; ++idx) quantize_row(ws.active_tokens[idx]);
+    } else {
         const auto& node = impl_->nodes[0];
-        node.executor->pool->execute_per_thread(node.threads, [&](int tid) {
-            for (int r = tid; r < m; r += node.threads) quantize_row(r);
+        const int workers = std::min<int>(int(n_act_tok), node.threads);
+        node.executor->pool->execute_per_thread(workers, [&](int tid) {
+            for (size_t idx = size_t(tid); idx < n_act_tok; idx += size_t(workers))
+                quantize_row(ws.active_tokens[idx]);
         });
     }
-    MoeStats stats;
+
     stats.routes = ws.plan.tokens.size();
+    ws.multi_row_active.clear();
     for (size_t a = 0; a < active_count; ++a) {
         ws.active[a].routes = ws.plan.active[a];
-        int e = ws.plan.active[a].expert;
+        const int e = ws.plan.active[a].expert;
         for (const auto& node : impl_->nodes) {
             const auto& w = node.experts[e];
             for (const auto* p : {&w.gate, &w.up, &w.down})
                 stats.streamed_weight_bytes += p->values.size() + p->scales.size();
         }
+        if (ws.active[a].routes.count == 1) {
+            // Single-row packed activation layout is byte-identical to contiguous row storage.
+            const size_t tok = size_t(ws.plan.tokens[ws.active[a].routes.first]);
+            ws.active[a].aq = ws.input_q.data() + tok * h;
+            ws.active[a].ad = ws.input_d.data() + tok * (h / 32);
+        } else {
+            ws.multi_row_active.push_back(a);
+        }
     }
-    // Gather each expert's activations once, shared by all NUMA shards.
-    if (active_count) {
-        const auto& node = impl_->nodes[0];
-        auto pack = [&](size_t index) {
-            auto& active = ws.active[index];
+    if (!ws.multi_row_active.empty()) {
+        auto pack = [&](size_t idx) {
+            const size_t a = ws.multi_row_active[idx];
+            auto& active = ws.active[a];
             pack_quantized_rows(active.input, int(active.routes.count), h, ws.input_q.data(), ws.input_d.data(),
                                 ws.plan.tokens.data() + active.routes.first);
+            active.aq = active.input.values.data();
+            active.ad = active.input.scales.data();
         };
-        if (m <= 4) for (size_t j = 0; j < active_count; ++j) pack(j);
-        else node.executor->pool->execute_per_thread(node.threads, [&](int tid) {
-            for (size_t j = tid; j < active_count; j += node.threads) pack(j);
-        });
-    }
-    ws.nodes.resize(impl_->nodes.size());
-    cpu_moe::on_nodes(impl_->nodes, [&](size_t i, const Impl::Node&) {
-        impl_->run_node(i, m, weights, topk, ws);
-    });
-    // Fixed node order gives deterministic accumulation without FP atomics.
-    auto reduce = [&](size_t begin, size_t end) {
-        for (size_t j = begin; j < end; j += 4) {
-            auto sum = vdupq_n_f32(0);
-            for (const auto& node : ws.nodes) sum = vaddq_f32(sum, vld1q_f32(node.output.data() + j));
-            vst1q_f32(out + j, sum);
-        }
-    };
-    const size_t elements = size_t(m) * h;
-    if (elements < 256 * 1024) reduce(0, elements);
-    else {
-        const size_t cache_lines = elements / 16;
-        cpu_moe::on_nodes(impl_->nodes, [&](size_t i, const Impl::Node& node) {
-            const size_t begin = cache_lines * i / impl_->nodes.size();
-            const size_t end = cache_lines * (i + 1) / impl_->nodes.size();
-            node.executor->pool->execute_per_thread(node.threads, [&](int tid) {
-                reduce((begin + (end - begin) * tid / node.threads) * 16,
-                       (begin + (end - begin) * (tid + 1) / node.threads) * 16);
+        const size_t n_multi = ws.multi_row_active.size();
+        if (n_multi == 1 || impl_->nodes[0].threads <= 1) {
+            for (size_t j = 0; j < n_multi; ++j) pack(j);
+        } else {
+            const auto& node = impl_->nodes[0];
+            const int workers = std::min<int>(int(n_multi), node.threads);
+            node.executor->pool->execute_per_thread(workers, [&](int tid) {
+                for (size_t j = size_t(tid); j < n_multi; j += size_t(workers)) pack(j);
             });
-        });
+        }
     }
-    stats.nodes = int(impl_->nodes.size()); stats.active_experts = int(active_count);
-    for (const auto& node : impl_->nodes) stats.active_threads += node.threads;
+
+    ws.nodes.resize(impl_->nodes.size());
+    std::atomic<int> nodes_done{0};
+    std::atomic<bool> abort_flag{false};
+    cpu_moe::on_nodes(impl_->nodes, [&](size_t i, const Impl::Node&) {
+        try {
+            impl_->run_node(i, m, weights, topk, ws, out, nodes_done, abort_flag);
+        } catch (...) {
+            abort_flag.store(true, std::memory_order_release);
+            throw;
+        }
+    });
     stats.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     return stats;
 }

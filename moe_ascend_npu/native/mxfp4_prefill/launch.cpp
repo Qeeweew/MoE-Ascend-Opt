@@ -24,19 +24,22 @@ std::shared_ptr<native_jit::Kernel> make_decode_entry(const std::vector<int64_t>
 native_jit::Kernel &route_entry(Stage stage, int64_t width, int64_t topk, uint32_t workers) {
     static thread_local native_jit::ActualEntries<4> entries;
     return entries.get({uint64_t(stage), uint64_t(width), uint64_t(topk), workers}, [&] {
-        const char *name = stage == Stage::Gather     ? "gather"
-                           : stage == Stage::Activate ? "activate"
-                                                      : "scatter";
+        const char *name = stage == Stage::Gather        ? "gather"
+                           : stage == Stage::Activate    ? "activate"
+                           : stage == Stage::ScatterFp16 ? "scatter_fp16"
+                                                         : "scatter";
         const char *flag = stage == Stage::Gather     ? "GATHER"
                            : stage == Stage::Activate ? "ACTIVATE"
                                                       : "SCATTER";
+        std::vector<std::string> defs{std::string("-DMXFP4_PREFILL_") + flag + "=1",
+                                      "-DMXFP4_PREFILL_WIDTH=" + std::to_string(width),
+                                      "-DMXFP4_PREFILL_TOP_K=" + std::to_string(topk),
+                                      "-DMXFP4_PREFILL_WORKERS=" + std::to_string(workers)};
+        if (stage == Stage::ScatterFp16)
+            defs.emplace_back("-DMXFP4_PREFILL_SCATTER_FP16=1");
         return std::make_unique<native_jit::Kernel>(
             (std::string("mxfp4_") + name).c_str(), "mxfp4_prefill/mxfp4_prefill.asc",
-            std::vector<std::string>{std::string("-DMXFP4_PREFILL_") + flag + "=1",
-                                     "-DMXFP4_PREFILL_WIDTH=" + std::to_string(width),
-                                     "-DMXFP4_PREFILL_TOP_K=" + std::to_string(topk),
-                                     "-DMXFP4_PREFILL_WORKERS=" + std::to_string(workers)},
-            workers);
+            std::move(defs), workers);
     });
 }
 } // namespace mxfp4_prefill
@@ -60,6 +63,14 @@ extern "C" void dsv41_mxfp4_scatter_launch(void *stream, uint32_t blocks, uint8_
                                            int64_t first, int64_t rows, int64_t hidden,
                                            int64_t topk) {
     route_entry(Stage::Scatter, hidden, topk, blocks)
+        .launch_persistent(stream, uint64_t(rows) * ((hidden + mxfp4_prefill::kRowCapacityElements - 1) /
+            mxfp4_prefill::kRowCapacityElements), x, order, weights, out, first, rows);
+}
+extern "C" void dsv41_mxfp4_scatter_fp16_launch(void *stream, uint32_t blocks, uint8_t *x,
+                                                uint8_t *order, uint8_t *weights, uint8_t *out,
+                                                int64_t first, int64_t rows, int64_t hidden,
+                                                int64_t topk) {
+    route_entry(Stage::ScatterFp16, hidden, topk, blocks)
         .launch_persistent(stream, uint64_t(rows) * ((hidden + mxfp4_prefill::kRowCapacityElements - 1) /
             mxfp4_prefill::kRowCapacityElements), x, order, weights, out, first, rows);
 }

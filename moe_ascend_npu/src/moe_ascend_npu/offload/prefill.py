@@ -500,7 +500,8 @@ class _GroupedCoResidencyWorkspace(_Workspace):
                         topk = weights.shape[1]
                         packed_tokens = live_order // topk
                         if self.is_mxfp4:
-                            act_inputs = inputs[0]
+                            # Cast once per layer (1x M*H) instead of per-expert (topk*M*H) and gather bitwise 16-bit rows.
+                            act_inputs = inputs[0].to(torch.float16).view(torch.bfloat16)
                             packed_scales = None
                         else:
                             qx, scales = inputs
@@ -782,7 +783,7 @@ class StreamedMoE:
             if topk is not None and topk not in self.workspace.prepared_topk:
                 ops = self.workspace.ops
                 prepare = ops.library.precompile_mxfp4_prefill
-                prepare("scatter", ops.cores, 0, 0, [], hidden, topk)
+                prepare("scatter_fp16" if use_mxfp4_grouped else "scatter", ops.cores, 0, 0, [], hidden, topk)
                 gather_width = hidden if weight_format == "mxfp4" else hidden // 2
                 prepare("gather", ops.cores, 0, 0, [], gather_width, topk)
                 if weight_format == "mxfp4" and not use_mxfp4_grouped:

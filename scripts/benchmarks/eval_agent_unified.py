@@ -88,12 +88,15 @@ class ModelSuiteSpec:
     spec_draft_tokens: int = 4
     mem_fraction_static: float = 0.72
     default_cache_slots: int = 2048
+    offload_quant_type: str = "quarot_g32"
+    npu_prefill_min_tokens: int = 512
+    default_chat_template_kwargs: Optional[Dict[str, Any]] = None
 
 
 MODEL_SUITES: Dict[str, ModelSuiteSpec] = {
     "qwen4_35b": ModelSuiteSpec(
         suite_id="qwen4_35b",
-        model_path="/mnt/models/Qwen4-35B-A3B-quarot-int4-g32",
+        model_path="/mnt/models/Qwen4-35B-A3B-quarot-int4-g32-v2",
         reasoning_parser="qwen4",
         tool_call_parser="qwen4",
         context_length=262144,
@@ -104,10 +107,12 @@ MODEL_SUITES: Dict[str, ModelSuiteSpec] = {
         spec_draft_tokens=4,
         mem_fraction_static=0.72,
         default_cache_slots=2048,
+        offload_quant_type="quarot_g32",
+        npu_prefill_min_tokens=512,
     ),
     "qwen38_next": ModelSuiteSpec(
         suite_id="qwen38_next",
-        model_path="/mnt/models/Qwen3.8-Flash-Next-quarot-int4-g32",
+        model_path="/mnt/models/Qwen3.8-Flash-Next-quarot-int4-g32-v2",
         reasoning_parser="qwen4",
         tool_call_parser="qwen4",
         context_length=262144,
@@ -118,10 +123,12 @@ MODEL_SUITES: Dict[str, ModelSuiteSpec] = {
         spec_draft_tokens=4,
         mem_fraction_static=0.84,
         default_cache_slots=12288,
+        offload_quant_type="quarot_g32",
+        npu_prefill_min_tokens=512,
     ),
-    "dsv41": ModelSuiteSpec(
-        suite_id="dsv41",
-        model_path="/mnt/models/DeepSeek-V4.1-Flash-1017-quarot-int4-g32",
+    "dsv41_mxfp4": ModelSuiteSpec(
+        suite_id="dsv41_mxfp4",
+        model_path="/mnt/models/DeepSeek-V4.1-Flash-1017",
         reasoning_parser="deepseek-v41",
         tool_call_parser="deepseekv41",
         context_length=1048576,
@@ -132,6 +139,26 @@ MODEL_SUITES: Dict[str, ModelSuiteSpec] = {
         spec_draft_tokens=6,
         mem_fraction_static=0.84,
         default_cache_slots=1280,
+        offload_quant_type="mxfp4",
+        npu_prefill_min_tokens=3072,
+        default_chat_template_kwargs={"thinking": True},
+    ),
+    "dsv41": ModelSuiteSpec(
+        suite_id="dsv41",
+        model_path="/mnt/models/DeepSeek-V4.1-Flash-1017-quarot-int4-g32-v2",
+        reasoning_parser="deepseek-v41",
+        tool_call_parser="deepseekv41",
+        context_length=1048576,
+        max_total_tokens=163840,
+        chunked_prefill_size=32768,
+        spec_algorithm="DSPARK",
+        spec_max_steps=5,
+        spec_draft_tokens=6,
+        mem_fraction_static=0.84,
+        default_cache_slots=1280,
+        offload_quant_type="quarot_g32",
+        npu_prefill_min_tokens=3072,
+        default_chat_template_kwargs={"thinking": True},
     ),
 }
 
@@ -208,16 +235,17 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
         ]
         spec_adaptive_args = list(spec_fixed_args)
 
+    is_dsv41 = suite_id.startswith("dsv41")
     offload_env = {
         "MOE_CPU_OFFLOAD": "1",
         "MOE_CPU_OFFLOAD_NPU_PREFILL": "1",
-        "DSV41_NPU_PREFILL_MIN_TOKENS": "512",
+        "DSV41_NPU_PREFILL_MIN_TOKENS": str(spec.npu_prefill_min_tokens),
         "NANOVLLM_TP_SIZE": "2" if suite_id == "qwen4_35b" else "4",
         "NANOVLLM_TP_THREADS_PER_NODE": "20",
         "SGLANG_QUAROT_G32_DENSE_W8A16": "1",
         "SGLANG_QUAROT_G32_MTP_W8A16": "1",
     }
-    if suite_id == "dsv41":
+    if is_dsv41:
         offload_env.update(
             {
                 "ASCEND_DEVICE_ID": "0",
@@ -236,17 +264,37 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
         "--enable-moe-offload",
         "--disable-shared-experts-fusion",
         "--moe-offload-quant-type",
-        "quarot_g32",
+        spec.offload_quant_type,
     ]
 
     cases: List[Dict[str, Any]] = []
     if suite_id == "qwen4_35b":
         cases.append(
             {
+                "name": "qwen4_35b_full_npu_no_spec",
+                "module": "sglang.launch_server",
+                "args": common_args,
+                "env": {"SGLANG_QUAROT_G32_DENSE_W8A16": "1", "SGLANG_QUAROT_G32_MTP_W8A16": "1"},
+            }
+        )
+        cases.append(
+            {
+                "name": "qwen4_35b_full_npu_fixed_spec",
+                "module": "sglang.launch_server",
+                "args": common_args + spec_fixed_args,
+                "env": {"SGLANG_QUAROT_G32_DENSE_W8A16": "1", "SGLANG_QUAROT_G32_MTP_W8A16": "1"},
+            }
+        )
+        cases.append(
+            {
                 "name": "qwen4_35b_full_npu_adaptive",
                 "module": "sglang.launch_server",
                 "args": common_args + spec_adaptive_args,
-                "env": {"SGLANG_ADAPTIVE_SPEC_POLICY": "hetero_moe"},
+                "env": {
+                    "SGLANG_ADAPTIVE_SPEC_POLICY": "hetero_moe",
+                    "SGLANG_QUAROT_G32_DENSE_W8A16": "1",
+                    "SGLANG_QUAROT_G32_MTP_W8A16": "1",
+                },
             }
         )
         bf16_common = [
@@ -263,6 +311,16 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
         )
         cases.append(
             {
+                "name": "qwen4_35b_pure_cpu_4numa_no_spec",
+                "module": "moe_ascend_npu.serve",
+                "args": common_args
+                + offload_base_args
+                + ["--moe-cache-slots", "0", "--moe-cache-policy", "off"],
+                "env": {**offload_env, "NANOVLLM_TP_SIZE": "4"},
+            }
+        )
+        cases.append(
+            {
                 "name": "qwen4_35b_pure_cpu_4numa_fixed_spec",
                 "module": "moe_ascend_npu.serve",
                 "args": common_args
@@ -272,13 +330,67 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
                 "env": {**offload_env, "NANOVLLM_TP_SIZE": "4"},
             }
         )
+        cases.append(
+            {
+                "name": f"qwen4_35b_cache{spec.default_cache_slots}_4numa_no_spec",
+                "module": "moe_ascend_npu.serve",
+                "args": common_args
+                + offload_base_args
+                + [
+                    "--moe-cache-slots",
+                    str(spec.default_cache_slots),
+                    "--moe-cache-policy",
+                    "cost_aware",
+                    "--moe-prefill-warmstart",
+                ],
+                "env": {**offload_env, "NANOVLLM_TP_SIZE": "4"},
+            }
+        )
+        cases.append(
+            {
+                "name": f"qwen4_35b_cache{spec.default_cache_slots}_4numa_fixed_spec",
+                "module": "moe_ascend_npu.serve",
+                "args": common_args
+                + offload_base_args
+                + [
+                    "--moe-cache-slots",
+                    str(spec.default_cache_slots),
+                    "--moe-cache-policy",
+                    "cost_aware",
+                    "--moe-prefill-warmstart",
+                ]
+                + spec_fixed_args,
+                "env": {**offload_env, "NANOVLLM_TP_SIZE": "4"},
+            }
+        )
+        cases.append(
+            {
+                "name": f"qwen4_35b_cache{spec.default_cache_slots}_4numa_adaptive",
+                "module": "moe_ascend_npu.serve",
+                "args": common_args
+                + offload_base_args
+                + [
+                    "--moe-cache-slots",
+                    str(spec.default_cache_slots),
+                    "--moe-cache-policy",
+                    "cost_aware",
+                    "--moe-prefill-warmstart",
+                ]
+                + spec_adaptive_args,
+                "env": {
+                    **offload_env,
+                    "NANOVLLM_TP_SIZE": "4",
+                    "SGLANG_ADAPTIVE_SPEC_POLICY": "hetero_moe",
+                },
+            }
+        )
 
     host_mapped_env = {
         "SGLANG_QUAROT_G32_HOST_MAPPED_VRAM": "1",
         "SGLANG_QUAROT_G32_DENSE_W8A16": "1",
         "SGLANG_QUAROT_G32_MTP_W8A16": "1",
     }
-    if suite_id == "dsv41":
+    if is_dsv41:
         host_mapped_env.update(
             {
                 "ASCEND_DEVICE_ID": "0",
@@ -288,8 +400,18 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
                 "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True,per_process_memory_fraction:0.94",
                 "SGLANG_RAGGED_VERIFY_MODE": "static",
                 "SGLANG_DSPARK_USE_GREEDY_DRAFT": "1",
+                "SGLANG_DSPARK_HETERO_ADAPTIVE": "0",
             }
         )
+
+    dspark_fixed_env = (
+        {
+            "SGLANG_DSPARK_HETERO_ADAPTIVE": "0",
+            "SGLANG_DSPARK_HETERO_CANDIDATE_STEPS": str(spec.spec_max_steps),
+        }
+        if spec.spec_algorithm == "DSPARK"
+        else {}
+    )
 
     cases.extend(
         [
@@ -320,14 +442,21 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
                 + offload_base_args
                 + ["--moe-cache-slots", "0", "--moe-cache-policy", "off"]
                 + spec_fixed_args,
-                "env": {
-                    **offload_env,
-                    **(
-                        {"SGLANG_DSPARK_HETERO_CANDIDATE_STEPS": str(spec.spec_max_steps)}
-                        if spec.spec_algorithm == "DSPARK"
-                        else {}
-                    ),
-                },
+                "env": {**offload_env, **dspark_fixed_env},
+            },
+            {
+                "name": f"{suite_id}_cache{spec.default_cache_slots}_warmstart_no_spec",
+                "module": "moe_ascend_npu.serve",
+                "args": common_args
+                + offload_base_args
+                + [
+                    "--moe-cache-slots",
+                    str(spec.default_cache_slots),
+                    "--moe-cache-policy",
+                    "cost_aware",
+                    "--moe-prefill-warmstart",
+                ],
+                "env": dict(offload_env),
             },
             {
                 "name": f"{suite_id}_cache{spec.default_cache_slots}_warmstart_fixed_spec",
@@ -341,16 +470,9 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
                     "cost_aware",
                     "--moe-prefill-warmstart",
                 ]
-                + (["--moe-keep-dspark-on-npu"] if suite_id == "dsv41" else [])
+                + (["--moe-keep-dspark-on-npu"] if is_dsv41 else [])
                 + spec_fixed_args,
-                "env": {
-                    **offload_env,
-                    **(
-                        {"SGLANG_DSPARK_HETERO_CANDIDATE_STEPS": str(spec.spec_max_steps)}
-                        if spec.spec_algorithm == "DSPARK"
-                        else {}
-                    ),
-                },
+                "env": {**offload_env, **dspark_fixed_env},
             },
             {
                 "name": f"{suite_id}_4pillar_cache{spec.default_cache_slots}_adaptive",
@@ -364,7 +486,7 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
                     "cost_aware",
                     "--moe-prefill-warmstart",
                 ]
-                + (["--moe-keep-dspark-on-npu"] if suite_id == "dsv41" else [])
+                + (["--moe-keep-dspark-on-npu"] if is_dsv41 else [])
                 + spec_adaptive_args,
                 "env": {
                     **offload_env,
@@ -1294,7 +1416,7 @@ def evaluate_tracks_against_url(
                     base_url,
                     model=model_name,
                     messages=hydrated["messages"],
-                    max_tokens=int(longctx_max_tokens or hydrated.get("max_tokens", 512)),
+                    max_tokens=int(longctx_max_tokens or max(1536, int(hydrated.get("max_tokens", 1536)))),
                     temperature=0.0,
                     chat_template_kwargs=chat_template_kwargs,
                 )
@@ -1320,7 +1442,7 @@ def evaluate_tracks_against_url(
                 ]
                 tools = hydrated["tools"]
                 turn_results: List[Dict[str, Any]] = []
-                max_toks = int(hydrated.get("max_tokens_per_turn", 768))
+                max_toks = max(1024, int(hydrated.get("max_tokens_per_turn", 1024)))
 
                 for turn in hydrated["turns"]:
                     turn_trace_start = count_trace_lines(trace_path)
@@ -1447,6 +1569,24 @@ def evaluate_tracks_against_url(
     return results_by_track
 
 
+def _is_buffered_sse_turn(m: Dict[str, Any], g: Optional[Dict[str, Any]] = None) -> bool:
+    """Detect single-chunk SSE tool-call parser bursts whose decode_s does not reflect true TPOT."""
+    ct = int(m.get("completion_tokens") or 0)
+    ds = float(m.get("decode_s") or 0.0)
+    rt = int(m.get("reasoning_tokens") or 0)
+    sse = int(m.get("sse_events") or 0)
+    emitted = int((g or {}).get("total_emitted_calls") or 0)
+    return (rt <= 1 and sse <= 6 and emitted > 0) or (ds <= 0.05) or (ct < 8)
+
+
+def _micro_json_valid_rate(grades: Sequence[Dict[str, Any]]) -> Tuple[Optional[float], int, int]:
+    """Compute micro-averaged JSON parse validity strictly across actual emitted tool calls."""
+    valid = sum(int(g.get("json_valid_calls") or 0) for g in grades)
+    emitted = sum(int(g.get("total_emitted_calls") or 0) for g in grades)
+    rate = round(valid / float(emitted), 4) if emitted > 0 else None
+    return rate, valid, emitted
+
+
 def summarize_track(track: str, samples: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """Compute clean aggregate performance and quality metrics for one track."""
     if not samples:
@@ -1464,22 +1604,21 @@ def summarize_track(track: str, samples: Sequence[Dict[str, Any]]) -> Dict[str, 
         all_g = [t["grade"] for t in all_turns]
         clean_tok = 0
         clean_sec = 0.0
+        clean_tps_list: List[float] = []
         buffered_turns = 0
         for t in all_turns:
             m = t["metrics"]
             g = t["grade"]
-            ct = int(m.get("completion_tokens") or 0)
-            ds = float(m.get("decode_s") or 0.0)
-            rt = int(m.get("reasoning_tokens") or 0)
-            sse = int(m.get("sse_events") or 0)
-            emitted = int(g.get("total_emitted_calls") or 0)
-            is_buffered = (rt <= 1 and sse <= 6 and emitted > 0) or (ds <= 0.05) or (ct < 8)
-            if is_buffered:
+            if _is_buffered_sse_turn(m, g):
                 buffered_turns += 1
             else:
+                ct = int(m.get("completion_tokens") or 0)
+                ds = float(m.get("decode_s") or 0.0)
                 clean_tok += max(1, ct - 1)
                 clean_sec += ds
+                clean_tps_list.append(float(m["decode_tok_s"]))
         clean_weighted_tps = round(clean_tok / clean_sec, 4) if clean_sec > 0 else None
+        json_rate, json_valid_n, emitted_n = _micro_json_valid_rate(all_g)
         return {
             "num_trajectories": len(samples),
             "num_turns": len(all_turns),
@@ -1488,33 +1627,56 @@ def summarize_track(track: str, samples: Sequence[Dict[str, Any]]) -> Dict[str, 
             "turn1_cold_prefill_tok_s_mean": _mean_or_none([m["prefill_tok_s"] for m in t1_metrics]),
             "radix_incremental_ttft_s_mean": _mean_or_none([m["ttft_s"] for m in inc_metrics]),
             "radix_cached_tokens_mean": _mean_or_none([m["cached_tokens"] for m in inc_metrics]),
-            "decode_tok_s_mean": _mean_or_none([m["decode_tok_s"] for m in all_m]),
+            "decode_tok_s_mean": _mean_or_none(clean_tps_list) if clean_tps_list else _mean_or_none([m["decode_tok_s"] for m in all_m]),
+            "decode_tok_s_mean_raw": _mean_or_none([m["decode_tok_s"] for m in all_m]),
             "decode_tok_s_weighted_clean": clean_weighted_tps,
             "reasoning_tpot_ms_mean": _mean_or_none([m["reasoning_tpot_ms"] for m in all_m]),
             "answer_tpot_ms_mean": _mean_or_none([m["answer_tpot_ms"] for m in all_m]),
-            "tool_json_parse_valid_rate": _mean_or_none([g["json_parse_valid_rate"] for g in all_g]),
+            "tool_json_valid_calls": json_valid_n,
+            "tool_total_emitted_calls": emitted_n,
+            "tool_json_parse_valid_rate": json_rate,
             "tool_name_accuracy": _mean_or_none([1.0 if g["tool_name_match"] else 0.0 for g in all_g]),
             "tool_exact_pass_rate": _mean_or_none([1.0 if g["exact_pass"] else 0.0 for g in all_g]),
         }
 
     all_m = [s["metrics"] for s in samples]
     all_g = [s["grade"] for s in samples]
+    clean_tps_list = []
+    clean_tok = 0
+    clean_sec = 0.0
+    buffered_samples = 0
+    for m, g in zip(all_m, all_g):
+        if track == "tool_call" and _is_buffered_sse_turn(m, g):
+            buffered_samples += 1
+        else:
+            ct = int(m.get("completion_tokens") or 0)
+            ds = float(m.get("decode_s") or 0.0)
+            if ct > 1 and ds > 0:
+                clean_tok += max(1, ct - 1)
+                clean_sec += ds
+            clean_tps_list.append(float(m["decode_tok_s"]))
+
     base: Dict[str, Any] = {
         "num_samples": len(samples),
         "ttft_s_mean": _mean_or_none([m["ttft_s"] for m in all_m]),
         "prefill_tok_s_mean": _mean_or_none([m["prefill_tok_s"] for m in all_m]),
-        "decode_tok_s_mean": _mean_or_none([m["decode_tok_s"] for m in all_m]),
+        "decode_tok_s_mean": _mean_or_none(clean_tps_list) if clean_tps_list else _mean_or_none([m["decode_tok_s"] for m in all_m]),
+        "decode_tok_s_weighted_clean": round(clean_tok / clean_sec, 4) if clean_sec > 0 else None,
         "reasoning_tpot_ms_mean": _mean_or_none([m["reasoning_tpot_ms"] for m in all_m]),
         "reasoning_tok_s_mean": _mean_or_none([m["reasoning_tok_s"] for m in all_m]),
         "answer_tpot_ms_mean": _mean_or_none([m["answer_tpot_ms"] for m in all_m]),
         "answer_tok_s_mean": _mean_or_none([m["answer_tok_s"] for m in all_m]),
+        "exact_pass_count": sum(1 for g in all_g if g.get("exact_pass")),
         "exact_pass_rate": _mean_or_none([1.0 if g.get("exact_pass") else 0.0 for g in all_g]),
     }
 
     if track == "tool_call":
-        base["tool_json_parse_valid_rate"] = _mean_or_none(
-            [g["json_parse_valid_rate"] for g in all_g]
-        )
+        json_rate, json_valid_n, emitted_n = _micro_json_valid_rate(all_g)
+        base["buffered_tool_samples"] = buffered_samples
+        base["decode_tok_s_mean_raw"] = _mean_or_none([m["decode_tok_s"] for m in all_m])
+        base["tool_json_valid_calls"] = json_valid_n
+        base["tool_total_emitted_calls"] = emitted_n
+        base["tool_json_parse_valid_rate"] = json_rate
         base["tool_name_accuracy"] = _mean_or_none(
             [1.0 if g["tool_name_match"] else 0.0 for g in all_g]
         )
@@ -1768,8 +1930,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--warmup-prefill-tokens",
         type=int,
-        default=0,
-        help="Untimed prefill warmup prompt length (e.g. 32768) followed by /flush_cache before long_context/coding_agent.",
+        default=None,
+        help="Untimed prefill warmup prompt length (defaults to 32768 in managed mode, 0 in --url mode).",
     )
     parser.add_argument(
         "--longctx-max-tokens",
@@ -1783,7 +1945,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     suite_spec = MODEL_SUITES[args.suite]
-    ct_kwargs = json.loads(args.chat_template_kwargs) if args.chat_template_kwargs else None
+    ct_kwargs = (
+        json.loads(args.chat_template_kwargs)
+        if args.chat_template_kwargs
+        else (dict(suite_spec.default_chat_template_kwargs) if suite_spec.default_chat_template_kwargs else None)
+    )
+    warmup_prefill_tokens = (
+        int(args.warmup_prefill_tokens)
+        if args.warmup_prefill_tokens is not None
+        else (0 if args.url else 32768)
+    )
 
     # Best-effort load real HF tokenizer for exact 32K/64K/128K hydration.
     tokenizer = None
@@ -1838,7 +2009,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_samples_per_track=args.max_samples_per_track,
             chat_template_kwargs=ct_kwargs,
             on_progress=_prog,
-            warmup_prefill_tokens=args.warmup_prefill_tokens,
+            warmup_prefill_tokens=warmup_prefill_tokens,
             longctx_max_tokens=args.longctx_max_tokens,
         )
         rec["tracks"] = tracks_res
@@ -1868,7 +2039,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_samples_per_track=args.max_samples_per_track,
             chat_template_kwargs=ct_kwargs,
             on_case_update=_upsert_case,
-            warmup_prefill_tokens=args.warmup_prefill_tokens,
+            warmup_prefill_tokens=warmup_prefill_tokens,
             longctx_max_tokens=args.longctx_max_tokens,
         )
     return 0

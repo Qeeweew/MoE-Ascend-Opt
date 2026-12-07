@@ -298,8 +298,17 @@ void repack_npu_grouped_tiles(const PackedWeights& source, uint8_t* packed_dst,
     //   E>=114: 4*(E-113); subnormal 104<=E<114: 4*(E-113)+168).
     static constexpr uint8_t grouped_rank[16] =
         {0, 1, 2, 3, 4, 5, 6, 7, 0, 15, 14, 13, 12, 11, 10, 9};
+    static constexpr uint8_t tr4x4_idx[16] =
+        {0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15};
     const auto rank_lut = vld1q_u8(grouped_rank);
+    const auto tr4x4 = vld1q_u8(tr4x4_idx);
     const auto low_mask = vdupq_n_u8(15);
+    const auto c22 = vdupq_n_u8(22);
+    const auto c104 = vdupq_n_u8(104);
+    const auto c113 = vdupq_n_u8(113);
+    const auto c114 = vdupq_n_u8(114);
+    const auto c143 = vdupq_n_u8(143);
+    const auto c168 = vdupq_n_u8(168);
 
     thread_local std::vector<uint8_t> tile_packed;
     thread_local std::vector<uint8_t> tile_scales;
@@ -311,50 +320,62 @@ void repack_npu_grouped_tiles(const PackedWeights& source, uint8_t* packed_dst,
     auto* out_p = tile_packed.data();
     auto* out_s = tile_scales.data();
 
+    auto pack_half = [&](const uint8_t* st, uint8x16_t& lo_out, uint8x16_t& hi_out) {
+        const uint8x16_t r0 = vld1q_u8(st);
+        const uint8x16_t r1 = vld1q_u8(st + 16);
+        const uint8x16_t l0t = vqtbl1q_u8(vqtbl1q_u8(rank_lut, vandq_u8(r0, low_mask)), tr4x4);
+        const uint8x16_t l1t = vqtbl1q_u8(vqtbl1q_u8(rank_lut, vandq_u8(r1, low_mask)), tr4x4);
+        const uint8x16_t h0t = vqtbl1q_u8(vqtbl1q_u8(rank_lut, vshrq_n_u8(r0, 4)), tr4x4);
+        const uint8x16_t h1t = vqtbl1q_u8(vqtbl1q_u8(rank_lut, vshrq_n_u8(r1, 4)), tr4x4);
+        const uint8x16_t lp = vorrq_u8(vuzp1q_u8(l0t, l1t), vshlq_n_u8(vuzp2q_u8(l0t, l1t), 4));
+        const uint8x16_t hp = vorrq_u8(vuzp1q_u8(h0t, h1t), vshlq_n_u8(vuzp2q_u8(h0t, h1t), 4));
+        lo_out = vreinterpretq_u8_u16(
+            vzip1q_u16(vreinterpretq_u16_u8(lp), vreinterpretq_u16_u8(vextq_u8(lp, lp, 8))));
+        hi_out = vreinterpretq_u8_u16(
+            vzip1q_u16(vreinterpretq_u16_u8(hp), vreinterpretq_u16_u8(vextq_u8(hp, hp, 8))));
+    };
+
     for (size_t nt = tile_begin; nt < tile_end; ++nt) {
         const size_t p0 = nt * 2;
         const size_t p1 = p0 + 1;
+        const uint8_t* s0_base = source.scales.data() + p0 * groups * 8;
+        const uint8_t* s1_base = source.scales.data() + p1 * groups * 8;
+        const uint8_t* v0_base = source.values.data() + p0 * groups * 128;
+        const uint8_t* v1_base = source.values.data() + p1 * groups * 128;
+        uint8x16_t any_bad = vdupq_n_u8(0);
         for (size_t g = 0; g < groups; ++g) {
-            for (int half = 0; half < 2; ++half) {
-                const size_t p = half == 0 ? p0 : p1;
-                const uint8_t* src_v = source.values.data() + (p * groups + g) * 128;
-                const uint8_t* src_s = source.scales.data() + (p * groups + g) * 8;
-                for (int j = 0; j < 8; ++j) {
-                    const uint8_t enc = src_s[j];
-                    const uint8_t e = uint8_t(((enc << 1) | (enc >> 7)) - 22);
-                    if (e < 104 || e > 143) {
-                        throw std::invalid_argument(
-                            "MXFP4 grouped NPU scale exponent out of [104, 143]: " + std::to_string(e));
-                    }
-                    const int s2 = e >= 114 ? (4 * (int(e) - 113)) : (4 * (int(e) - 113) + 168);
-                    out_s[g * 16 + half * 8 + j] = uint8_t(s2);
-                }
-                for (int step = 0; step < 4; ++step) {
-                    // Load 8 rows x 4 bytes = 32 bytes (2x 16-byte NEON loads).
-                    // Row j bytes [0..3] hold k = g*32 + step*8 + [0..3] (lo) and +4..+7 (hi).
-                    const uint8_t* st = src_v + step * 32;
-                    uint8x16_t v0 = vld1q_u8(st);       // rows 0..3
-                    uint8x16_t v1 = vld1q_u8(st + 16);  // rows 4..7
-                    uint8x16_t lo0 = vqtbl1q_u8(rank_lut, vandq_u8(v0, low_mask));
-                    uint8x16_t hi0 = vqtbl1q_u8(rank_lut, vshrq_n_u8(v0, 4));
-                    uint8x16_t lo1 = vqtbl1q_u8(rank_lut, vandq_u8(v1, low_mask));
-                    uint8x16_t hi1 = vqtbl1q_u8(rank_lut, vshrq_n_u8(v1, 4));
-                    alignas(16) uint8_t lbuf[32], hbuf[32];
-                    vst1q_u8(lbuf, lo0);
-                    vst1q_u8(lbuf + 16, lo1);
-                    vst1q_u8(hbuf, hi0);
-                    vst1q_u8(hbuf + 16, hi1);
-                    for (int i = 0; i < 4; ++i) {
-                        uint8_t* dst_lo = out_p + (g * 32 + step * 8 + i) * 8 + half * 4;
-                        uint8_t* dst_hi = out_p + (g * 32 + step * 8 + i + 4) * 8 + half * 4;
-                        dst_lo[0] = uint8_t(lbuf[0 * 4 + i] | (lbuf[1 * 4 + i] << 4));
-                        dst_lo[1] = uint8_t(lbuf[2 * 4 + i] | (lbuf[3 * 4 + i] << 4));
-                        dst_lo[2] = uint8_t(lbuf[4 * 4 + i] | (lbuf[5 * 4 + i] << 4));
-                        dst_lo[3] = uint8_t(lbuf[6 * 4 + i] | (lbuf[7 * 4 + i] << 4));
-                        dst_hi[0] = uint8_t(hbuf[0 * 4 + i] | (hbuf[1 * 4 + i] << 4));
-                        dst_hi[1] = uint8_t(hbuf[2 * 4 + i] | (hbuf[3 * 4 + i] << 4));
-                        dst_hi[2] = uint8_t(hbuf[4 * 4 + i] | (hbuf[5 * 4 + i] << 4));
-                        dst_hi[3] = uint8_t(hbuf[6 * 4 + i] | (hbuf[7 * 4 + i] << 4));
+            const uint8x16_t enc = vcombine_u8(vld1_u8(s0_base + g * 8), vld1_u8(s1_base + g * 8));
+            const uint8x16_t e = vsubq_u8(vorrq_u8(vshlq_n_u8(enc, 1), vshrq_n_u8(enc, 7)), c22);
+            any_bad = vorrq_u8(any_bad, vorrq_u8(vcltq_u8(e, c104), vcgtq_u8(e, c143)));
+            const uint8x16_t s2 = vaddq_u8(
+                vshlq_n_u8(vsubq_u8(e, c113), 2), vandq_u8(vcltq_u8(e, c114), c168));
+            vst1q_u8(out_s + g * 16, s2);
+
+            for (int step = 0; step < 4; ++step) {
+                uint8x16_t lo_a, hi_a, lo_b, hi_b;
+                pack_half(v0_base + g * 128 + step * 32, lo_a, hi_a);
+                pack_half(v1_base + g * 128 + step * 32, lo_b, hi_b);
+                const uint32x4_t la = vreinterpretq_u32_u8(lo_a), lb = vreinterpretq_u32_u8(lo_b);
+                const uint32x4_t ha = vreinterpretq_u32_u8(hi_a), hb = vreinterpretq_u32_u8(hi_b);
+                uint8_t* dst_lo = out_p + (g * 32 + step * 8) * 8;
+                uint8_t* dst_hi = dst_lo + 32;
+                vst1q_u32(reinterpret_cast<uint32_t*>(dst_lo), vzip1q_u32(la, lb));
+                vst1q_u32(reinterpret_cast<uint32_t*>(dst_lo + 16), vzip2q_u32(la, lb));
+                vst1q_u32(reinterpret_cast<uint32_t*>(dst_hi), vzip1q_u32(ha, hb));
+                vst1q_u32(reinterpret_cast<uint32_t*>(dst_hi + 16), vzip2q_u32(ha, hb));
+            }
+        }
+        if (vmaxvq_u8(any_bad) != 0) {
+            for (size_t g = 0; g < groups; ++g) {
+                for (int half = 0; half < 2; ++half) {
+                    const uint8_t* src_s = (half == 0 ? s0_base : s1_base) + g * 8;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t enc = src_s[j];
+                        const uint8_t e = uint8_t(((enc << 1) | (enc >> 7)) - 22);
+                        if (e < 104 || e > 143) {
+                            throw std::invalid_argument(
+                                "MXFP4 grouped NPU scale exponent out of [104, 143]: " + std::to_string(e));
+                        }
                     }
                 }
             }
@@ -457,9 +478,63 @@ void store_activation_block(PackedActivations& a, int row, int g, const int8_t* 
 
 void pack_quantized_rows(PackedActivations& a, int m, int k, const int8_t* q, const float* d, const int* rows) {
     resize_activations(a, m, k);
-    for (int r = 0; r < m; ++r)
-        for (int g = 0; g < k / 32; ++g)
-            store_activation_block(a, r, g, q + size_t(rows[r]) * k + g * 32,
-                                   d[size_t(rows[r]) * (k / 32) + g]);
+    const int groups = k / 32;
+    auto* dst_q = a.values.data();
+    auto* dst_d = a.scales.data();
+    for (int tile = 0; tile < m; tile += 4) {
+        const int cnt = std::min(4, m - tile);
+        if (cnt == 1) {
+            const size_t src_row = size_t(rows[tile]);
+            std::memcpy(dst_q + size_t(tile) * k, q + src_row * k, size_t(k));
+            std::memcpy(dst_d + size_t(tile) * groups, d + src_row * groups, size_t(groups) * sizeof(float));
+        } else if (cnt == 2) {
+            const int8_t* r0 = q + size_t(rows[tile]) * k;
+            const int8_t* r1 = q + size_t(rows[tile + 1]) * k;
+            const float* d0 = d + size_t(rows[tile]) * groups;
+            const float* d1 = d + size_t(rows[tile + 1]) * groups;
+            int8_t* out_q = dst_q + size_t(tile) * k;
+            float* out_d = dst_d + size_t(tile) * groups;
+            for (int g = 0; g < groups; ++g) {
+                out_d[g * 2] = d0[g];
+                out_d[g * 2 + 1] = d1[g];
+                uint32x4x2_t w0, w1;
+                w0.val[0] = vreinterpretq_u32_s8(vld1q_s8(r0 + g * 32));
+                w0.val[1] = vreinterpretq_u32_s8(vld1q_s8(r1 + g * 32));
+                w1.val[0] = vreinterpretq_u32_s8(vld1q_s8(r0 + g * 32 + 16));
+                w1.val[1] = vreinterpretq_u32_s8(vld1q_s8(r1 + g * 32 + 16));
+                vst2q_u32(reinterpret_cast<uint32_t*>(out_q + g * 64), w0);
+                vst2q_u32(reinterpret_cast<uint32_t*>(out_q + g * 64 + 32), w1);
+            }
+        } else {
+            const int8_t* r0 = q + size_t(rows[tile]) * k;
+            const int8_t* r1 = q + size_t(rows[tile + 1]) * k;
+            const int8_t* r2 = q + size_t(rows[tile + 2]) * k;
+            const int8_t* r3 = cnt == 4 ? q + size_t(rows[tile + 3]) * k : nullptr;
+            const float* d0 = d + size_t(rows[tile]) * groups;
+            const float* d1 = d + size_t(rows[tile + 1]) * groups;
+            const float* d2 = d + size_t(rows[tile + 2]) * groups;
+            const float* d3 = cnt == 4 ? d + size_t(rows[tile + 3]) * groups : nullptr;
+            int8_t* out_q = dst_q + size_t(tile) * k;
+            float* out_d = dst_d + size_t(tile) * groups;
+            const uint32x4_t zero = vdupq_n_u32(0);
+            for (int g = 0; g < groups; ++g) {
+                out_d[g * 4] = d0[g];
+                out_d[g * 4 + 1] = d1[g];
+                out_d[g * 4 + 2] = d2[g];
+                out_d[g * 4 + 3] = d3 ? d3[g] : 0.f;
+                uint32x4x4_t w0, w1;
+                w0.val[0] = vreinterpretq_u32_s8(vld1q_s8(r0 + g * 32));
+                w0.val[1] = vreinterpretq_u32_s8(vld1q_s8(r1 + g * 32));
+                w0.val[2] = vreinterpretq_u32_s8(vld1q_s8(r2 + g * 32));
+                w0.val[3] = r3 ? vreinterpretq_u32_s8(vld1q_s8(r3 + g * 32)) : zero;
+                w1.val[0] = vreinterpretq_u32_s8(vld1q_s8(r0 + g * 32 + 16));
+                w1.val[1] = vreinterpretq_u32_s8(vld1q_s8(r1 + g * 32 + 16));
+                w1.val[2] = vreinterpretq_u32_s8(vld1q_s8(r2 + g * 32 + 16));
+                w1.val[3] = r3 ? vreinterpretq_u32_s8(vld1q_s8(r3 + g * 32 + 16)) : zero;
+                vst4q_u32(reinterpret_cast<uint32_t*>(out_q + g * 128), w0);
+                vst4q_u32(reinterpret_cast<uint32_t*>(out_q + g * 128 + 64), w1);
+            }
+        }
+    }
 }
 }  // namespace mxfp4

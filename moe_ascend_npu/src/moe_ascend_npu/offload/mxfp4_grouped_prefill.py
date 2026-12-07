@@ -105,12 +105,10 @@ class MXFP4GroupedPrefillExecution(GroupedPrefillExecutionBase):
             )
             ws_elems = mxfp4_quant_gmm_workspace_elements(ops.dsv41, ops.h, ops.i, dev.index)
             self.workspace = torch.empty(ws_elems, dtype=torch.float16, device=dev)
-            self.x_bf16 = torch.empty((self.tile, ops.h), dtype=torch.bfloat16, device=dev)
             self.x_f16 = torch.empty((self.tile, ops.h), dtype=torch.float16, device=dev)
             self.gu_f16 = torch.empty((self.tile, 2 * ops.i), dtype=torch.float16, device=dev)
             self.mid_f16 = torch.empty((self.tile, ops.i), dtype=torch.float16, device=dev)
             self.y_f16 = torch.empty((self.tile, ops.h), dtype=torch.float16, device=dev)
-            self.y_bf16 = torch.empty((self.tile, ops.h), dtype=torch.bfloat16, device=dev)
 
             p = self.panels[0]
             plan1 = self.meta[1]
@@ -125,7 +123,7 @@ class MXFP4GroupedPrefillExecution(GroupedPrefillExecutionBase):
 
     @property
     def workspace_bytes(self) -> int:
-        own = (self.workspace, self.x_bf16, self.x_f16, self.gu_f16, self.mid_f16, self.y_f16, self.y_bf16)
+        own = (self.workspace, self.x_f16, self.gu_f16, self.mid_f16, self.y_f16)
         return self._base_workspace_bytes() + sum(t.nbytes for t in own)
 
     def _select_bm(self, k: int, n: int, rows: int, tile_entries) -> int:
@@ -156,10 +154,9 @@ class MXFP4GroupedPrefillExecution(GroupedPrefillExecutionBase):
         w13_p, w13_s, w2_p, w2_s = panels
         ops = self.ops
         dsv41 = ops.dsv41
-        g_bf16 = self.x_bf16[:rows]
-        ops.library.mxfp4_gather(act_inputs, packed_order, g_bf16, offset)
+        # act_inputs is pre-cast to FP16 once per layer (viewed as BF16 for bitwise 16-bit gather).
         x_f16 = self.x_f16[:rows]
-        x_f16.copy_(g_bf16)
+        ops.library.mxfp4_gather(act_inputs, packed_order, x_f16.view(torch.bfloat16), offset)
 
         gu_slice = self.gu_f16[:rows]
         dsv41.quant_gmm(
@@ -175,9 +172,7 @@ class MXFP4GroupedPrefillExecution(GroupedPrefillExecutionBase):
             self._select_bm(ops.i, ops.h, rows, tile_entries),
         )
         if len(tile_entries) == 1:
-            y_bf16 = self.y_bf16[:rows]
-            y_bf16.copy_(y_f16)
-            ops.library.mxfp4_scatter(y_bf16, packed_order, weights, output, offset)
+            ops.library.mxfp4_scatter(y_f16, packed_order, weights, output, offset)
         else:
             weighted = y_f16 * packed_weights[offset : offset + rows].unsqueeze(1)
             output.index_add_(0, packed_tokens[offset : offset + rows], weighted)

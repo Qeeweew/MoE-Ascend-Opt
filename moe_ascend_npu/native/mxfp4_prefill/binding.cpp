@@ -138,7 +138,8 @@ void mxfp4_activate(const at::Tensor &gu, const at::Tensor &out, double limit) {
 void mxfp4_scatter(const at::Tensor &x, const at::Tensor &order, const at::Tensor &weights,
                    const at::Tensor &out, int64_t first) {
     const auto device = x.device();
-    check(x, at::kBFloat16, device);
+    const bool is_fp16 = (x.scalar_type() == at::kHalf);
+    check(x, is_fp16 ? at::kHalf : at::kBFloat16, device);
     check(order, at::kInt, device);
     check(weights, at::kFloat, device);
     check(out, at::kFloat, device);
@@ -163,8 +164,13 @@ void mxfp4_scatter(const at::Tensor &x, const at::Tensor &order, const at::Tenso
     track(order, stream);
     track(weights, stream);
     track(out, stream);
-    dsv41_mxfp4_scatter_launch(stream.stream(), u32(blocks), ptr(x), ptr(order), ptr(weights),
-                               ptr(out), first, rows, hidden, topk);
+    if (is_fp16) {
+        dsv41_mxfp4_scatter_fp16_launch(stream.stream(), u32(blocks), ptr(x), ptr(order),
+                                        ptr(weights), ptr(out), first, rows, hidden, topk);
+    } else {
+        dsv41_mxfp4_scatter_launch(stream.stream(), u32(blocks), ptr(x), ptr(order), ptr(weights),
+                                   ptr(out), first, rows, hidden, topk);
+    }
 }
 } // namespace
 TORCH_LIBRARY_FRAGMENT(moe_offload, m) {
@@ -183,12 +189,15 @@ TORCH_LIBRARY_FRAGMENT(moe_offload, m) {
               } else {
                   const auto capacity = core_count(device);
                   TORCH_CHECK(workers >= 0 && workers <= capacity && width > 0 &&
-                                  ((stage == "gather" || stage == "scatter") ? topk > 0
-                                                                             : stage == "activate"),
+                                  ((stage == "gather" || stage == "scatter" ||
+                                    stage == "scatter_fp16")
+                                       ? topk > 0
+                                       : stage == "activate"),
                               "invalid actual prefill route geometry");
-                  const auto operation = stage == "gather"    ? mxfp4_prefill::Stage::Gather
-                                         : stage == "scatter" ? mxfp4_prefill::Stage::Scatter
-                                                              : mxfp4_prefill::Stage::Activate;
+                  const auto operation = stage == "gather"         ? mxfp4_prefill::Stage::Gather
+                                         : stage == "scatter"      ? mxfp4_prefill::Stage::Scatter
+                                         : stage == "scatter_fp16" ? mxfp4_prefill::Stage::ScatterFp16
+                                                                   : mxfp4_prefill::Stage::Activate;
                   mxfp4_prefill::route_entry(operation, width, stage == "activate" ? 0 : topk,
                                              u32(workers ? workers : capacity))
                       .prepare();
