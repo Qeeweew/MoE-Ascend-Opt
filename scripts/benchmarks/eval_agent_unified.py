@@ -258,6 +258,7 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
                 "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True,per_process_memory_fraction:0.94",
                 "SGLANG_RAGGED_VERIFY_MODE": "static",
                 "SGLANG_DSPARK_USE_GREEDY_DRAFT": "1",
+                "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "0",
             }
         )
 
