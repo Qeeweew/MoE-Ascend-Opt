@@ -244,6 +244,7 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
         "NANOVLLM_TP_THREADS_PER_NODE": "20",
         "SGLANG_QUAROT_G32_DENSE_W8A16": "1",
         "SGLANG_QUAROT_G32_MTP_W8A16": "1",
+        "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     }
     if is_dsv41:
         offload_env.update(
@@ -389,6 +390,7 @@ def build_suite_cases(suite_id: str) -> List[Dict[str, Any]]:
         "SGLANG_QUAROT_G32_HOST_MAPPED_VRAM": "1",
         "SGLANG_QUAROT_G32_DENSE_W8A16": "1",
         "SGLANG_QUAROT_G32_MTP_W8A16": "1",
+        "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     }
     if is_dsv41:
         host_mapped_env.update(
